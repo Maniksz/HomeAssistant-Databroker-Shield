@@ -1,0 +1,36 @@
+[project]
+name = "databroker-shield"
+version = "0.1.0"
+description = "Manages GDPR access and deletion requests to data brokers."
+requires-python = ">=3.14,<3.15"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "coverage>=7.18",
+    "mutmut>=3.10",
+    "pylint",
+    "pytest>=9.2",
+    "ruff>=0.17",
+]
+
+[build-system]
+requires = ["uv_build>=0.10,<0.11"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.coverage.run]
+branch = true
+source = ["databroker_shield"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["E", "F", "B", "UP", "C901"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
