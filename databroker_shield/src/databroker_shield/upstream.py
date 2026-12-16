@@ -30,6 +30,8 @@ class RecordKind(StrEnum):
     DEAD_ADDRESS = "dead_address"
     FOUND_CONTACT = "found_contact"
     LEFT_OUT = "left_out"
+    PLACE = "place"
+    LAW = "law"
 
 
 type RecordKey = tuple[RecordKind, str]
@@ -82,7 +84,24 @@ class LeftOut(_Record):
     why: str | None
 
 
-type Record = BrokerEntry | DeadAddress | FoundContact | LeftOut
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class Place(_Record):
+    """Where a person lives, and the law key that place's requests cite."""
+
+    label: str
+    law: str
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class Law(_Record):
+    name: str
+    text: str
+    regulator_name: str | None
+    regulator_route: str
+    deadline_days: int
+
+
+type Record = BrokerEntry | DeadAddress | FoundContact | LeftOut | Place | Law
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
