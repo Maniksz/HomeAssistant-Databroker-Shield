@@ -218,7 +218,7 @@ def _text(raw: dict, name: str) -> str | None:
 
 
 def _flag(raw: dict, name: str) -> bool:
-    value = raw.get(name, False)
+    value = raw.get(name)
     if value is None:
         return False
     if not isinstance(value, bool):

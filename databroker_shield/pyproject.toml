@@ -34,3 +34,14 @@ select = ["E", "F", "B", "UP", "C901"]
 
 [tool.ruff.lint.mccabe]
 max-complexity = 10
+
+[tool.mutmut]
+source_paths = ["src"]
+do_not_mutate = [
+    "src/databroker_shield/__init__.py",
+    "src/databroker_shield/__main__.py",
+    "src/databroker_shield/cli.py",
+    "src/databroker_shield/fetch.py",
+    "src/databroker_shield/store.py",
+]
+also_copy = ["tests"]

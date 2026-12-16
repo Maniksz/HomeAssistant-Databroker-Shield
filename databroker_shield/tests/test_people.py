@@ -23,15 +23,16 @@ class EmailTest(unittest.TestCase):
         self.assertEqual(people.parse_email(" Anna@Example.COM ").address, "anna@example.com")
 
     def test_malformed_addresses_are_rejected(self) -> None:
-        for text in (
-            "a@b",
-            "a@@b.example",
-            "@b.example",
-            "anna@",
-            "an na@example.com",
-            "a@.example",
-        ):
-            with self.subTest(text), self.assertRaises(InvalidValue):
+        cases = {
+            "a@b": "needs a dot",
+            "a@@b.example": "exactly one @",
+            "@b.example": "nothing before the @",
+            "anna@": "needs a dot",
+            "an na@example.com": "no spaces",
+            "a@.example": "not a valid domain name",
+        }
+        for text, reason in cases.items():
+            with self.subTest(text), self.assertRaisesRegex(InvalidValue, reason):
                 people.parse_email(text)
 
     def test_internationalized_domain_is_stored_idna_encoded(self) -> None:
@@ -40,7 +41,9 @@ class EmailTest(unittest.TestCase):
         self.assertEqual(email.address, "jürgen@xn--bcher-kva.example")
 
     def test_domain_that_idna_encoding_would_change_is_rejected(self) -> None:
-        with self.assertRaisesRegex(InvalidValue, "straße"):
+        with self.assertRaisesRegex(
+            InvalidValue, "'straße.example'.*; enter the domain in its xn-- form$"
+        ):
             people.parse_email("a@straße.example")
 
 
@@ -59,13 +62,18 @@ class PhoneTest(unittest.TestCase):
     def test_numbers_that_are_not_international_e164_are_rejected(self) -> None:
         cases = {
             "030 1234567": "international",
-            "+12345": "8 to 15",
+            "+1234567": "8 to 15",
             "+1234567890123456": "8 to 15",
             "+49 30 12x4567": "only digits",
         }
         for text, reason in cases.items():
             with self.subTest(text), self.assertRaisesRegex(InvalidValue, reason):
                 people.parse_phone(text)
+
+    def test_shortest_and_longest_numbers_are_accepted(self) -> None:
+        for text in ("+12345678", "+123456789012345"):
+            with self.subTest(text):
+                self.assertEqual(people.parse_phone(text).number, text)
 
 
 class PostalAddressTest(unittest.TestCase):
@@ -77,14 +85,14 @@ class PostalAddressTest(unittest.TestCase):
         self.assertEqual((address.street, address.country), ("Musterweg 1", "DE"))
 
     def test_incomplete_address_or_bad_country_is_rejected(self) -> None:
-        cases = {
-            "missing city": {"city": "  "},
-            "missing street": {"street": ""},
-            "three-letter country": {"country": "DEU"},
-            "digit in country": {"country": "D1"},
-        }
-        for label, change in cases.items():
-            with self.subTest(label), self.assertRaises(InvalidValue):
+        cases = [
+            ({"city": "  "}, "missing: city$"),
+            ({"street": "", "city": ""}, "missing: street, city$"),
+            ({"country": "DEU"}, "'DEU' must be a two-letter code"),
+            ({"country": "D1"}, "'D1' must be a two-letter code"),
+        ]
+        for change, reason in cases:
+            with self.subTest(reason), self.assertRaisesRegex(InvalidValue, reason):
                 people.parse_postal_address(**{**ADDRESS, **change})
 
     def test_normalized_form_ignores_case_and_spacing(self) -> None:
@@ -115,7 +123,7 @@ class PeopleStoreTestCase(unittest.TestCase):
 
 class PersonTest(PeopleStoreTestCase):
     def test_blank_name_is_rejected(self) -> None:
-        with self.assertRaises(InvalidValue):
+        with self.assertRaisesRegex(InvalidValue, "^a person needs a name$"):
             self.add_person("   ")
 
         self.assertEqual(self.count("person"), 0)
@@ -205,12 +213,19 @@ class IdentityTest(PeopleStoreTestCase):
 
     def test_email_starts_unverified_and_only_email_can_be_verified(self) -> None:
         person_id = self.add_person()
-        self.add(person_id, people.parse_email("anna@example.com"))
+        email = self.add(person_id, people.parse_email("anna@example.com"))
         phone = self.add(person_id, people.parse_phone("+49 30 1234567"))
+        [before] = people.list_persons(self.conn)
+        self.conn.execute(
+            "UPDATE identity SET verified_at = '2026-12-17T09:00:00+00:00' WHERE id = ?",
+            (email.id,),
+        )
 
-        [person] = people.list_persons(self.conn)
+        [after] = people.list_persons(self.conn)
 
-        self.assertIsNone(person.identities[0].verified_at)
+        self.assertEqual([identity.id for identity in after.identities], [email.id, phone.id])
+        self.assertIsNone(before.identities[0].verified_at)
+        self.assertEqual(after.identities[0].verified_at, "2026-12-17T09:00:00+00:00")
         with self.assertRaises(sqlite3.IntegrityError):
             self.conn.execute(
                 "UPDATE identity SET verified_at = '2026-12-17T09:00:00+00:00' WHERE id = ?",
@@ -226,15 +241,16 @@ class IdentityTest(PeopleStoreTestCase):
 
     def test_unknown_ids_raise_lookup_error(self) -> None:
         email = people.parse_email("anna@example.com")
-        calls = {
-            "set status": lambda: people.set_identity_status(self.conn, 99, IdentityStatus.FORMER),
-            "delete identity": lambda: people.delete_identity(self.conn, 99),
-            "delete person": lambda: people.delete_person(self.conn, 99),
-            "add identity": lambda: self.add(99, email),
-        }
-        for label, call in calls.items():
-            with self.subTest(label), self.assertRaises(LookupError):
+        calls = [
+            (lambda: people.set_identity_status(self.conn, 99, IdentityStatus.FORMER), "identity"),
+            (lambda: people.delete_identity(self.conn, 99), "identity"),
+            (lambda: people.delete_person(self.conn, 99), "person"),
+            (lambda: self.add(99, email), "person"),
+        ]
+        for call, what in calls:
+            with self.subTest(what), self.assertRaises(LookupError) as raised:
                 call()
+            self.assertEqual(str(raised.exception), f"{what} 99 does not exist")
 
 
 if __name__ == "__main__":

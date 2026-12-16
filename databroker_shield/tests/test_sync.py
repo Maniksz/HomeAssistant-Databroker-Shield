@@ -115,10 +115,13 @@ class LifecycleTest(unittest.TestCase):
 
     def test_invalid_entry_is_never_removed(self) -> None:
         before = _stored(_snapshot({"ca-1": {"name": "Acme"}}))
-        after = _snapshot({"ca-1": {"name": ""}})
+        after = _snapshot({"ca-1": {"name": ""}, "ca-2": {"name": "Beta"}})
 
         self.assertIn((BROKER, "ca-1"), after.invalid)
-        self.assertEqual(diff(before, after), [])
+        self.assertEqual(
+            [(change.key, change.type) for change in diff(before, after)],
+            [("ca-2", ChangeType.ADDED)],
+        )
 
     def test_empty_snapshot_removes_every_active_record(self) -> None:
         before = _stored(_snapshot({f"ca-{n}": {"name": f"Broker {n}"} for n in range(1000)}))

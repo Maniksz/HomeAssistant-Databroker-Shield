@@ -103,7 +103,7 @@ def _change_type(
     stored: StoredRecord | None, new_fields: Mapping[str, object] | None
 ) -> ChangeType | None:
     if stored is None:
-        return ChangeType.ADDED if new_fields is not None else None
+        return ChangeType.ADDED  # a key comes from the store or the snapshot, never neither
     if new_fields is None:
         return None if stored.removed else ChangeType.REMOVED
     if stored.removed:

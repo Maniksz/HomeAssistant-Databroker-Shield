@@ -113,17 +113,32 @@ class WarningsAndInvalidEntriesTest(unittest.TestCase):
                     "ca-1": {"name": "   "},
                     "ca-2": {"name": "Beta", "only": "eu"},
                     "ca-3": {"name": "Gamma"},
+                    "ca-4": "just text",
+                    "ca-5": {"name": 5},
+                    "ca-6": {"name": "Zeta", "business": "yes"},
                 }
             )
         )
 
         self.assertEqual(
-            set(snapshot.invalid),
-            {(RecordKind.BROKER, "ca-1"), (RecordKind.BROKER, "ca-2")},
+            {key: reason for (_, key), reason in snapshot.invalid.items()},
+            {
+                "ca-1": "field 'name' is required",
+                "ca-2": "field 'only' must be a list of text",
+                "ca-4": "entry is not an object",
+                "ca-5": "field 'name' must be text",
+                "ca-6": "field 'business' must be true or false",
+            },
         )
-        self.assertIn("name", snapshot.invalid[(RecordKind.BROKER, "ca-1")])
-        self.assertIn("only", snapshot.invalid[(RecordKind.BROKER, "ca-2")])
         self.assertEqual(list(snapshot.records), [(RecordKind.BROKER, "ca-3")])
+
+    def test_null_flag_means_false_and_blank_regions_are_dropped(self) -> None:
+        snapshot = parse_snapshot(
+            *_bodies({"ca-1": {"name": "Acme", "business": None, "only": ["eu", " "]}})
+        )
+
+        broker = snapshot.records[(RecordKind.BROKER, "ca-1")]
+        self.assertEqual((broker.business, broker.only), (False, ("eu",)))
 
     def test_alias_to_missing_broker_is_kept_with_a_warning(self) -> None:
         snapshot = parse_snapshot(*_bodies({"tx-1": {"name": "Acme", "same_as": "ca-404"}}))
@@ -141,16 +156,35 @@ class WarningsAndInvalidEntriesTest(unittest.TestCase):
 class StructuralErrorTest(unittest.TestCase):
     def test_broken_top_level_structures_raise(self) -> None:
         _, more = _bodies({})
-        cases = {
-            "brokers missing": (b"{}", more),
-            "brokers is a list": (b'{"brokers": []}', more),
-            "not json": (b"<html>rate limited</html>", more),
-            "truncated": (b'{"brokers": {"ca-1": {"name": "Ac', more),
-            "corrections missing": (b'{"brokers": {}}', b'{"dead": {}}'),
-        }
-        for label, (brokers_body, more_body) in cases.items():
-            with self.subTest(label), self.assertRaises(ParseError):
-                parse_snapshot(brokers_body, more_body)
+        empty = b'{"brokers": {}}'
+        cases = [
+            (b"{}", more, "brokers.json must hold an object named 'brokers'"),
+            (b'{"brokers": []}', more, "brokers.json must hold an object named 'brokers'"),
+            (b"<html>rate limited</html>", more, "brokers.json is not valid JSON"),
+            (b'{"brokers": {"ca-1": {"name": "Ac', more, "brokers.json is not valid JSON"),
+            (b"[]", more, "brokers.json must hold a JSON object at the top level"),
+            (empty, b"[]", "more_brokers.json must hold a JSON object at the top level"),
+            (
+                empty,
+                b'{"found": {}, "left_out": {}}',
+                "more_brokers.json must hold an object named 'dead'",
+            ),
+            (
+                empty,
+                b'{"dead": {}, "left_out": {}}',
+                "more_brokers.json must hold an object named 'found'",
+            ),
+            (
+                empty,
+                b'{"dead": {}, "found": {}}',
+                "more_brokers.json must hold an object named 'left_out'",
+            ),
+        ]
+        for brokers_body, more_body, message in cases:
+            with self.subTest(message, brokers_body=brokers_body, more_body=more_body):
+                with self.assertRaises(ParseError) as raised:
+                    parse_snapshot(brokers_body, more_body)
+                self.assertTrue(str(raised.exception).startswith(message), raised.exception)
 
 
 if __name__ == "__main__":
