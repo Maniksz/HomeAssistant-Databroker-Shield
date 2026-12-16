@@ -84,6 +84,19 @@ class SyncCommandTest(CliTestCase):
         self.assertEqual(code, 0)
         self.assertIn('changed  broker  ca-1  "Acme"  fields: email', out)
 
+    def test_entry_that_turns_invalid_is_kept_as_stored(self) -> None:
+        for folder_name, entry in (("valid", '{"name": "Acme"}'), ("invalid", '{"name": 7}')):
+            folder = self.tmp / folder_name
+            folder.mkdir()
+            (folder / "brokers.json").write_text(f'{{"brokers": {{"ca-1": {entry}}}}}')
+            (folder / "more_brokers.json").write_text('{"dead": {}, "found": {}, "left_out": {}}')
+            code, out, err = self.run_cli("sync", "--from-dir", str(folder))
+
+        self.assertEqual(code, 0)
+        self.assertIn("warning: invalid broker entry 'ca-1' kept as stored: ", err)
+        self.assertNotIn("removed", out)
+        self.assertIn("Active: 1 brokers", out)
+
     def test_control_characters_from_upstream_are_shown_escaped(self) -> None:
         folder = self.tmp / "hostile"
         folder.mkdir()
