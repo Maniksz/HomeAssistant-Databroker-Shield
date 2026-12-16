@@ -1,6 +1,6 @@
 # databroker-shield – Konzept
 
-Stand: 16.12.2026. Ergebnis des Brainstormings. Scheibe 1 (Broker-Abgleich, Personen und Identitäten, Kommandozeile) ist gebaut.
+Stand: 16.12.2026. Ergebnis des Brainstormings. Scheibe 1 (Broker-Abgleich, Personen und Identitäten, Kommandozeile) und Scheibe 1b (Rechtsregionen) sind gebaut.
 
 ## Ziel
 
@@ -19,15 +19,16 @@ In der EU gibt es keinen Index, in dem man nachschlagen kann, wer welche Daten h
 | Plattform | Home-Assistant-App (früher „Add-on“) in der HA-OS-VM auf Proxmox. Ein Docker-Image, eigenes App-Repository. Von Anfang an so gebaut, dass andere das Repository einbinden können: keine Haushaltsdaten und keine Ländervorgaben im Code, Upstream-Quelle einstellbar. |
 | Ressourcen | HA-VM hat nur ca. 2 GB RAM: Python + SQLite, kein Headless-Browser, Texterkennung erst später und optional. |
 | HA-Anbindung | Zuerst ohne eigene Integration: Sensoren und Benachrichtigungen über die Core-API (`homeassistant_api: true`). Eine Integration (HACS) nur, wenn nötig. |
-| Oberfläche | Eigene Oberfläche über Ingress (Seitenleiste). Personen pro HA-Nutzer über `X-Remote-User-Id`. |
+| Oberfläche | Eigene Oberfläche über Ingress (Seitenleiste). Personen pro HA-Nutzer über `X-Remote-User-Id`. Aufteilung: Stand und Fortschritt als native HA-Entitäten auf Standard-Karten, Formulare auf der Ingress-Seite im HA-Stil. |
 | Nutzer | Ich, Freunde, Familie: Personen sind ab Scheibe 1 im Modell. |
 | Arbeits-Postfach | Ein eigenes Postfach sendet Anträge und liest Antworten. Start: neues Gmail-Konto mit App-Passwort über IMAP/SMTP. Das Postfach ist nur eine Einstellung, ein Wechsel (EU-Anbieter, INWX-Subdomain, eigener Server) kostet nichts. |
 | Schutz | Jede hinzugefügte Mailadresse wird geschützt, nach Bestätigung per Code. Die Adresse des Arbeits-Postfachs ist selbst geschützt und dient als Köder: Wer außer Brokern an sie schreibt, hat sie von einem Broker. |
 | Personendaten | Name (Pflicht), bestätigte Mailadressen (mind. eine), Postanschriften inkl. früherer (optional), Telefon (optional). Nie Geburtsdatum oder Ausweis. |
+| Rechtsregion | Eine Person wird in einer oder mehreren Rechtsregionen geschützt, ohne Vorgabe. Auswahl ist die Ortsliste aus Upstreams `laws.py` (z. B. `eu`, `uk`, `california`, `other`); Norwegen, Island und Liechtenstein fallen unter `eu`. Die Region entscheidet, welche Broker gelten (`only`) und welches Gesetz ein Antrag zitiert. Ohne Gesetz oder vor Inkrafttreten heißt die Grundlage „freiwillig“, nie ein geratenes Gesetz. |
 | Datensparsamkeit | Die Postanschrift geht nur an Broker der Kategorie Adresshändler oder an Broker, die ausdrücklich danach fragen. Welches Feld an wen geht, entscheidet eine Stelle im Code. |
 | Auslöser | Ein neuer Nachweis. Optional ein monatlicher Lauf mit Mindestabstand pro Broker (Vorgabe 6 Monate, Warnung bei weniger), wegen Art. 12 Abs. 5 DSGVO („exzessiv“). |
 | Wiederholung | Fester Baustein: Jede Runde verweist auf die vorige (Datum, Aktenzeichen). Mit jedem Antrag geht ein Widerspruch nach Art. 21 mit. |
-| Broker-Liste | Aktualisiert sich selbst aus gary23w/f-ck_data_brokers (MIT), immer beide Dateien aus demselben Commit. `brokers.json` enthält die „more“-Liste schon mit; `more_brokers.json` liefert nur die Korrekturen `dead`, `found` und `left_out`. Eigener Kern, kein Wrapper um das Tool. Jeder Abgleich protokolliert hinzugefügt, entfernt, wieder da und geändert; entfernte Einträge bleiben gespeichert. Ein neuer Broker wird gegen die Nachweise geprüft, nicht blind angeschrieben. |
+| Broker-Liste | Aktualisiert sich selbst aus gary23w/f-ck_data_brokers (MIT), immer alle drei Dateien (`brokers.json`, `more_brokers.json`, `laws.py`) aus demselben Commit. `laws.py` wird nur als Daten gelesen, nie ausgeführt. `brokers.json` enthält die „more“-Liste schon mit; `more_brokers.json` liefert nur die Korrekturen `dead`, `found` und `left_out`. Eigener Kern, kein Wrapper um das Tool. Jeder Abgleich protokolliert hinzugefügt, entfernt, wieder da und geändert; entfernte Einträge bleiben gespeichert. Ein neuer Broker wird gegen die Nachweise geprüft, nicht blind angeschrieben. |
 | Fortschritt | Das Dashboard zeigt pro Antrag den Stand: gesendet, beantwortet, Fristen, Eskalation. |
 
 ## Nachweis-Quellen
@@ -73,6 +74,7 @@ Jede Scheibe endet in einem prüfbaren Zustand.
 | # | Scheibe | Prüfbar durch |
 |---|---|---|
 | 1 | Datenmodell (Broker, Person, Identität) und Broker-Abgleich in SQLite | Anzahl Broker und Änderungsprotokoll stimmen |
+| 1b | Rechtsregionen pro Person, Gesetzestabelle aus Upstream, welche Broker mit welcher Rechtsgrundlage gelten | Nur-Gesetzes-Änderung wird übernommen; Person in `eu` und `california` bekommt GDPR und CCPA |
 | 2 | Postfach-Scan, nur lesend | Test gegen nachgebauten IMAP-Server findet eine bekannte Broker-Mail |
 | 3 | App aus der Vorlage `home-assistant/apps-example`, lokal unter `local_apps` | App startet in HA |
 | 4 | Ingress-Oberfläche: Postfach einrichten (Verbindungstest), Personen pro HA-Nutzer | Personen sind nur für ihren HA-Nutzer sichtbar |

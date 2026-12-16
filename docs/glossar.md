@@ -11,10 +11,18 @@ Ein Begriff, eine Bedeutung. Im Code stehen die englischen Namen.
 | Adresshändler | `BrokerCategory.ADDRESS_TRADER` | Broker, der Postanschriften handelt. Nur er bekommt die Postanschrift. |
 | Broker-Liste | `BrokerList` | Die abgeglichene Liste aller Broker, gespeist aus f-ck_data_brokers. |
 | Abgleich | `sync_upstream`, `SyncResult` (Tabelle `sync_run`) | Ein Lauf, der die Broker-Liste mit Upstream abgleicht. Hält Quelle, Commit und Prüfsummen fest. Dieselben Dateien ein zweites Mal ergeben keinen neuen Abgleich. |
-| Upstream-Eintrag | `RecordKind`, `BrokerEntry`, `StoredRecord` (Tabelle `upstream_record`) | Ein Datensatz aus Upstream: Broker, tote Adresse, gefundener Kontakt oder ausgelassener Eintrag. Wird nie gelöscht, nur als entfernt markiert. |
+| Upstream-Eintrag | `RecordKind`, `BrokerEntry`, `StoredRecord` (Tabelle `upstream_record`) | Ein Datensatz aus Upstream: Broker, tote Adresse, gefundener Kontakt, ausgelassener Eintrag, Ort oder Gesetz. Wird nie gelöscht, nur als entfernt markiert. |
+| Gesetzestabelle | `parse_laws`, `LawTable` | Upstreams `laws.py`, gelesen als Daten, nie ausgeführt. Kommt im selben Abgleich und aus demselben Commit wie die Broker-Liste. |
+| Ort, Ortsliste | `Place` (`RecordKind.PLACE`) | Ein Eintrag der Gesetzestabelle: Code (z. B. `eu`, `california`, `other`), Bezeichnung und das Gesetz, das Anträge dort zitieren. Die Ortsliste ist die Auswahl für Rechtsregionen. |
+| Gesetz | `Law` (`RecordKind.LAW`) | Name, Antragstext, Aufsicht und Frist eines Gesetzes aus der Gesetzestabelle. `policy` heißt: kein Gesetz, Bitte nach Datenschutzerklärung. |
 | Korrektur | `DeadAddress`, `FoundContact`, `LeftOut` | Nachträge aus `more_brokers.json`: tote Adresse, besserer Kontakt, bewusst ausgelassener Eintrag. |
 | Änderung | `Change`, `ChangeType` (Tabelle `change_log`) | Eine Zeile pro geändertem Upstream-Eintrag in einem Abgleich: hinzugefügt, entfernt, wieder da oder geändert, mit alt → neu je Feld. |
 | Summen | `Totals` | Aktive Broker, Plattformen (`app-*` oder Plattform-Quelle) und Aliase (`same_as`). Ausgelassene Einträge zählen nicht. |
+| Rechtsregion | `RegionCode`, `PersonRegion`, `add_region` (Tabelle `person_region`) | Ein Ort, in dem eine Person geschützt werden will. Mehrere pro Person, keine Vorgabe. Ohne Rechtsregion bekommt eine Person keine Anträge. Fällt der Ort upstream weg, bleibt die Zuordnung und wird markiert. |
+| Rechtsgrundlage | `Basis`, `BasisKind` | Worauf sich ein Antrag an einen Broker stützt: `statutory` (Gesetz gilt), `voluntary` (kein Gesetz, noch nicht in Kraft, oder `us_other`) oder `unknown_region` (Ort nicht mehr gelistet). Nie ein geratenes Gesetz. |
+| Stichtag | Gate-Tabelle in `applicability` | Ein Gesetz, das ab oder bis zu einem Datum gilt (Paraguay, Indien, Montenegro), nach dem Ortsdatum. Spiegelt Upstreams Datumslogik; ändert die sich, warnt der Abgleich. |
+| Anwendbarkeit | `applicable_entries`, `Applicability`, `Reason` | Welche Broker für eine Person gelten und mit welcher Rechtsgrundlage. Plattformen und Firmendaten stehen getrennt. |
+| Eintragsrolle | `EntryRole`, `classify_entries` | Was ein aktiver Broker-Listen-Eintrag ist: Alias, ausgelassen, Plattform oder Broker. Eine Stelle für Summen und Anwendbarkeit. |
 | Nachweis | `Evidence` | Ein Beleg, dass ein Broker eine Identität hat. Hat Quelle, Datum und Stärke. |
 | Fundstelle | `Finding` | Ein Broker zusammen mit allen Nachweisen zu einer Person. |
 | Herkunft | `Origin` | Von wem ein Broker die Daten hat, laut Auskunft nach Art. 15 Abs. 1 lit. g DSGVO. |

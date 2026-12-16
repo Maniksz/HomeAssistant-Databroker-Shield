@@ -4,7 +4,8 @@ databroker-shield downloads its list of data brokers at runtime from
 [gary23w/f-ck_data_brokers](https://github.com/gary23w/f-ck_data_brokers),
 published under the MIT licence. The test fixtures in
 `databroker_shield/tests/fixtures/upstream/` are copies of that project's files
-`brokers.json` and `more_brokers.json`.
+`brokers.json`, `more_brokers.json` and `laws.py`. The law table `laws.py` is
+read at runtime as data only; its code is never run.
 
 The upstream list credits its sources as follows:
 
