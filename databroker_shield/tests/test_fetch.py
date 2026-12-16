@@ -154,9 +154,7 @@ class RequestFailureTest(unittest.TestCase):
         )
 
     def test_connection_dropped_mid_body_fails_with_one_line_reason(self) -> None:
-        self.assertIn(
-            "IncompleteRead", self.assert_fetch_fails(http.client.IncompleteRead(b"par"))
-        )
+        self.assertIn("IncompleteRead", self.assert_fetch_fails(http.client.IncompleteRead(b"par")))
 
 
 class EndlessResponse(FakeResponse):

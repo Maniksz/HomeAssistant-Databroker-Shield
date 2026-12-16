@@ -31,6 +31,8 @@ class Change:
     kind: RecordKind
     key: str
     type: ChangeType
+    name: str | None
+    """The record's name, new if present, else old; ``None`` for kinds without one."""
     fields: Mapping[str, tuple[object, object]]
     """Each affected field as (old value, new value); absent is ``None``."""
 
@@ -56,6 +58,7 @@ def diff(current: Mapping[RecordKey, StoredRecord], snapshot: Snapshot) -> list[
                 kind=record_key[0],
                 key=record_key[1],
                 type=change_type,
+                name=(new_fields or old_fields).get("name"),
                 fields=_field_changes(old_fields, new_fields),
             )
         )
