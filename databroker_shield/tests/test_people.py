@@ -1,0 +1,241 @@
+"""Tests for persons and their identities (email, postal address, phone)."""
+
+import sqlite3
+import tempfile
+import unittest
+from datetime import UTC, datetime
+from pathlib import Path
+
+from databroker_shield import people, store
+from databroker_shield.people import IdentityKind, IdentityStatus, InvalidValue
+
+NOW = datetime(2026, 12, 17, 9, 0, tzinfo=UTC)
+ADDRESS = {
+    "street": "Musterweg 1",
+    "postal_code": "12345",
+    "city": "Musterstadt",
+    "country": "DE",
+}
+
+
+class EmailTest(unittest.TestCase):
+    def test_address_is_trimmed_and_lowercased(self) -> None:
+        self.assertEqual(people.parse_email(" Anna@Example.COM ").address, "anna@example.com")
+
+    def test_malformed_addresses_are_rejected(self) -> None:
+        for text in (
+            "a@b",
+            "a@@b.example",
+            "@b.example",
+            "anna@",
+            "an na@example.com",
+            "a@.example",
+        ):
+            with self.subTest(text), self.assertRaises(InvalidValue):
+                people.parse_email(text)
+
+    def test_internationalized_domain_is_stored_idna_encoded(self) -> None:
+        email = people.parse_email("jürgen@bücher.example")
+
+        self.assertEqual(email.address, "jürgen@xn--bcher-kva.example")
+
+    def test_domain_that_idna_encoding_would_change_is_rejected(self) -> None:
+        with self.assertRaisesRegex(InvalidValue, "straße"):
+            people.parse_email("a@straße.example")
+
+
+class PhoneTest(unittest.TestCase):
+    def test_international_numbers_are_normalized(self) -> None:
+        cases = {
+            "+49 (0)30 1234567": "+49301234567",
+            "+1 (555) 010-0000": "+15550100000",
+            "+49 30 1234567": "+49301234567",
+            "+44.20/7946.0000": "+442079460000",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text):
+                self.assertEqual(people.parse_phone(text).number, expected)
+
+    def test_numbers_that_are_not_international_e164_are_rejected(self) -> None:
+        cases = {
+            "030 1234567": "international",
+            "+12345": "8 to 15",
+            "+1234567890123456": "8 to 15",
+            "+49 30 12x4567": "only digits",
+        }
+        for text, reason in cases.items():
+            with self.subTest(text), self.assertRaisesRegex(InvalidValue, reason):
+                people.parse_phone(text)
+
+
+class PostalAddressTest(unittest.TestCase):
+    def test_parts_are_trimmed_and_country_uppercased(self) -> None:
+        address = people.parse_postal_address(
+            **{**ADDRESS, "street": " Musterweg 1 ", "country": "de"}
+        )
+
+        self.assertEqual((address.street, address.country), ("Musterweg 1", "DE"))
+
+    def test_incomplete_address_or_bad_country_is_rejected(self) -> None:
+        cases = {
+            "missing city": {"city": "  "},
+            "missing street": {"street": ""},
+            "three-letter country": {"country": "DEU"},
+            "digit in country": {"country": "D1"},
+        }
+        for label, change in cases.items():
+            with self.subTest(label), self.assertRaises(InvalidValue):
+                people.parse_postal_address(**{**ADDRESS, **change})
+
+    def test_normalized_form_ignores_case_and_spacing(self) -> None:
+        a = people.parse_postal_address(**{**ADDRESS, "street": "Musterweg  1"})
+        b = people.parse_postal_address(
+            **{**ADDRESS, "street": "musterweg 1", "city": "MUSTERSTADT"}
+        )
+
+        self.assertEqual(a.normalized, b.normalized)
+
+
+class PeopleStoreTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.conn = store.connect(Path(directory.name) / "test.sqlite3")
+        self.addCleanup(self.conn.close)
+
+    def add_person(self, name: str = "Anna Beispiel") -> int:
+        return people.add_person(self.conn, name, now=NOW)
+
+    def add(self, person_id: int, value) -> people.AddedIdentity:
+        return people.add_identity(self.conn, person_id, value, now=NOW)
+
+    def count(self, table: str) -> int:
+        return self.conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+
+
+class PersonTest(PeopleStoreTestCase):
+    def test_blank_name_is_rejected(self) -> None:
+        with self.assertRaises(InvalidValue):
+            self.add_person("   ")
+
+        self.assertEqual(self.count("person"), 0)
+
+    def test_person_with_only_a_name_is_listed(self) -> None:
+        person_id = self.add_person("  Anna Beispiel ")
+
+        [person] = people.list_persons(self.conn)
+
+        self.assertEqual(
+            (person.id, person.display_name, person.identities), (person_id, "Anna Beispiel", ())
+        )
+
+    def test_deleting_a_person_removes_their_identities(self) -> None:
+        person_id = self.add_person()
+        self.add(person_id, people.parse_email("anna@example.com"))
+
+        people.delete_person(self.conn, person_id)
+
+        self.assertEqual((self.count("person"), self.count("identity")), (0, 0))
+
+
+class IdentityTest(PeopleStoreTestCase):
+    def test_only_three_identity_kinds_exist(self) -> None:
+        self.assertEqual(
+            {kind.value for kind in IdentityKind}, {"email", "postal_address", "phone"}
+        )
+        person_id = self.add_person()
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.conn.execute(
+                "INSERT INTO identity (person_id, kind, value, normalized, status, created_at)"
+                " VALUES (?, 'birth_date', '{}', 'x', 'current', 'now')",
+                (person_id,),
+            )
+
+    def test_same_email_twice_returns_the_same_identity(self) -> None:
+        person_id = self.add_person()
+
+        first = self.add(person_id, people.parse_email("anna@example.com"))
+        second = self.add(person_id, people.parse_email(" ANNA@example.com"))
+
+        self.assertEqual((first.id, first.created, second.created), (second.id, True, False))
+        self.assertEqual(self.count("identity"), 1)
+
+    def test_shared_postal_address_is_stored_twice_without_warning(self) -> None:
+        address = people.parse_postal_address(**ADDRESS)
+
+        results = [self.add(self.add_person(name), address) for name in ("Anna", "Ben")]
+
+        self.assertEqual([result.warnings for result in results], [(), ()])
+        self.assertEqual(self.count("identity"), 2)
+
+    def test_shared_email_is_stored_with_a_warning(self) -> None:
+        email = people.parse_email("family@example.org")
+        self.add(self.add_person("Anna"), email)
+
+        second = self.add(self.add_person("Ben"), email)
+
+        self.assertTrue(second.created)
+        [warning] = second.warnings
+        self.assertIn("family@example.org", warning)
+
+    def test_listing_returns_values_with_status(self) -> None:
+        person_id = self.add_person()
+        phone = people.parse_phone("+49 30 1234567")
+        address = people.parse_postal_address(**ADDRESS)
+        self.add(person_id, phone)
+        self.add(person_id, address)
+
+        [person] = people.list_persons(self.conn)
+
+        self.assertEqual(
+            [(identity.value, identity.status) for identity in person.identities],
+            [(phone, IdentityStatus.CURRENT), (address, IdentityStatus.CURRENT)],
+        )
+
+    def test_status_moves_between_current_and_former(self) -> None:
+        identity = self.add(self.add_person(), people.parse_email("anna@example.com"))
+
+        seen = []
+        for status in (IdentityStatus.FORMER, IdentityStatus.FORMER, IdentityStatus.CURRENT):
+            people.set_identity_status(self.conn, identity.id, status)
+            [person] = people.list_persons(self.conn)
+            seen.append(person.identities[0].status)
+
+        self.assertEqual(seen, ["former", "former", "current"])
+
+    def test_email_starts_unverified_and_only_email_can_be_verified(self) -> None:
+        person_id = self.add_person()
+        self.add(person_id, people.parse_email("anna@example.com"))
+        phone = self.add(person_id, people.parse_phone("+49 30 1234567"))
+
+        [person] = people.list_persons(self.conn)
+
+        self.assertIsNone(person.identities[0].verified_at)
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.conn.execute(
+                "UPDATE identity SET verified_at = '2026-12-17T09:00:00+00:00' WHERE id = ?",
+                (phone.id,),
+            )
+
+    def test_deleting_an_identity(self) -> None:
+        identity = self.add(self.add_person(), people.parse_email("anna@example.com"))
+
+        people.delete_identity(self.conn, identity.id)
+
+        self.assertEqual(self.count("identity"), 0)
+
+    def test_unknown_ids_raise_lookup_error(self) -> None:
+        email = people.parse_email("anna@example.com")
+        calls = {
+            "set status": lambda: people.set_identity_status(self.conn, 99, IdentityStatus.FORMER),
+            "delete identity": lambda: people.delete_identity(self.conn, 99),
+            "delete person": lambda: people.delete_person(self.conn, 99),
+            "add identity": lambda: self.add(99, email),
+        }
+        for label, call in calls.items():
+            with self.subTest(label), self.assertRaises(LookupError):
+                call()
+
+
+if __name__ == "__main__":
+    unittest.main()

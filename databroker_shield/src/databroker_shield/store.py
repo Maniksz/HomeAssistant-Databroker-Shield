@@ -133,10 +133,10 @@ def sync_upstream(
     now: datetime,
 ) -> SyncResult:
     """Apply one upstream snapshot. Raises before writing anything on bad input."""
-    applied_at = _utc_iso(now)
+    applied_at = utc_iso(now)
     run_key = (_sha256(brokers_body), _sha256(more_body), PARSER_VERSION)
     snapshot = parse_snapshot(brokers_body, more_body)
-    with _transaction(conn):
+    with transaction(conn):
         if _last_run_key(conn) == run_key:
             return _result(snapshot, applied=False, changes=[], totals=_totals(conn))
         changes = diff(_load_current(conn), snapshot)
@@ -152,7 +152,7 @@ def sync_upstream(
 
 
 @contextlib.contextmanager
-def _transaction(conn: sqlite3.Connection) -> Iterator[None]:
+def transaction(conn: sqlite3.Connection) -> Iterator[None]:
     conn.execute("BEGIN IMMEDIATE")
     try:
         yield
@@ -180,14 +180,14 @@ def _refuse_newer_schema(conn: sqlite3.Connection) -> None:
 def _migrate(conn: sqlite3.Connection) -> None:
     if _user_version(conn) == len(_MIGRATIONS):
         return
-    with _transaction(conn):
+    with transaction(conn):
         version = _user_version(conn)
         for number, script in enumerate(_MIGRATIONS[version:], start=version + 1):
             conn.executescript(script)
             conn.execute(f"PRAGMA user_version = {number}")
 
 
-def _utc_iso(now: datetime) -> str:
+def utc_iso(now: datetime) -> str:
     if now.utcoffset() is None:
         raise ValueError("the clock must return a timezone-aware datetime")
     return now.astimezone(UTC).isoformat()
@@ -197,7 +197,7 @@ def _sha256(body: bytes) -> str:
     return hashlib.sha256(body).hexdigest()
 
 
-def _canonical(value: object) -> str:
+def canonical_json(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
@@ -229,12 +229,12 @@ def _write_change(
         "kind": change.kind.value,
         "key": change.key,
         "run": run_id,
-        "fields": None if record is None else _canonical(record.fields()),
+        "fields": None if record is None else canonical_json(record.fields()),
     }
     conn.execute(_RECORD_WRITES[change.type], params)
     conn.execute(
         "INSERT INTO change_log (run_id, kind, key, change, fields) VALUES (?, ?, ?, ?, ?)",
-        (run_id, change.kind.value, change.key, change.type.value, _canonical(change.fields)),
+        (run_id, change.kind.value, change.key, change.type.value, canonical_json(change.fields)),
     )
 
 
