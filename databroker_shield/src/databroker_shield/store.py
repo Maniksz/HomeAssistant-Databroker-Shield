@@ -1,9 +1,10 @@
 """SQLite database: connection, schema migrations, shared write helpers and the upstream sync.
 
-The schema holds every table, including ``person`` and ``identity`` whose rules
-live in ``people``. One sync is one ``BEGIN IMMEDIATE`` transaction: it applies
-completely or leaves the database untouched. The decision what to change lives
-in the pure ``sync.diff``; this module only writes it.
+The schema holds every table, including ``person``, ``identity`` and
+``person_region`` whose rules live in ``people``. One sync is one
+``BEGIN IMMEDIATE`` transaction: it applies completely or leaves the database
+untouched. The decision what to change lives in the pure ``sync.diff``; this
+module only writes it.
 """
 
 import contextlib
@@ -15,6 +16,7 @@ import sqlite3
 from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime
 
+from databroker_shield.lawtable import parse_laws
 from databroker_shield.sync import Change, ChangeType, StoredRecord, Totals, count_totals, diff
 from databroker_shield.upstream import (
     PARSER_VERSION,
@@ -24,7 +26,9 @@ from databroker_shield.upstream import (
     parse_snapshot,
 )
 
+# Migrations are history: each keeps the kind list it was written with.
 _KINDS = "'broker', 'dead_address', 'found_contact', 'left_out'"
+_KINDS_WITH_LAWS = f"{_KINDS}, 'place', 'law'"
 
 # Index n holds the script that raises the schema from version n to n + 1.
 _MIGRATIONS = (
@@ -78,6 +82,49 @@ _MIGRATIONS = (
 
     CREATE INDEX identity_by_value ON identity (kind, normalized);
     """,
+    # SQLite cannot alter a CHECK, so the two tables with a kind list are rebuilt.
+    # Nothing references them, so dropping the old table keeps every foreign key valid.
+    f"""
+    CREATE TABLE upstream_record_v2 (
+        kind TEXT NOT NULL CHECK (kind IN ({_KINDS_WITH_LAWS})),
+        key TEXT NOT NULL,
+        fields TEXT NOT NULL,
+        first_seen_run INTEGER NOT NULL REFERENCES sync_run (id),
+        last_changed_run INTEGER NOT NULL REFERENCES sync_run (id),
+        removed_run INTEGER REFERENCES sync_run (id),
+        PRIMARY KEY (kind, key)
+    ) STRICT;
+    INSERT INTO upstream_record_v2
+        (kind, key, fields, first_seen_run, last_changed_run, removed_run)
+        SELECT kind, key, fields, first_seen_run, last_changed_run, removed_run
+        FROM upstream_record;
+    DROP TABLE upstream_record;
+    ALTER TABLE upstream_record_v2 RENAME TO upstream_record;
+
+    CREATE TABLE change_log_v2 (
+        id INTEGER PRIMARY KEY,
+        run_id INTEGER NOT NULL REFERENCES sync_run (id),
+        kind TEXT NOT NULL CHECK (kind IN ({_KINDS_WITH_LAWS})),
+        key TEXT NOT NULL,
+        change TEXT NOT NULL CHECK (change IN ('added', 'removed', 'readded', 'changed')),
+        fields TEXT NOT NULL
+    ) STRICT;
+    INSERT INTO change_log_v2 (id, run_id, kind, key, change, fields)
+        SELECT id, run_id, kind, key, change, fields FROM change_log;
+    DROP TABLE change_log;
+    ALTER TABLE change_log_v2 RENAME TO change_log;
+
+    -- NULL on runs from before laws.py was synced, so no such run matches a new one.
+    ALTER TABLE sync_run ADD COLUMN laws_sha256 TEXT;
+
+    -- code is no foreign key: an assignment outlives its place being removed upstream.
+    CREATE TABLE person_region (
+        person_id INTEGER NOT NULL REFERENCES person (id) ON DELETE CASCADE,
+        code TEXT NOT NULL,
+        added_at TEXT NOT NULL,
+        PRIMARY KEY (person_id, code)
+    ) STRICT;
+    """,
 )
 
 _RECORD_WRITES = {
@@ -98,6 +145,14 @@ class SchemaTooNewError(Exception):
     """The database was written by a newer version of this app."""
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class OrphanedRegion:
+    """A person's region whose place upstream no longer lists."""
+
+    person_id: int
+    code: str
+
+
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class SyncResult:
     applied: bool
@@ -106,6 +161,8 @@ class SyncResult:
     totals: Totals
     warnings: tuple[str, ...]
     invalid: Mapping[RecordKey, str]
+    orphaned: tuple[OrphanedRegion, ...]
+    """Person regions without an active place once this sync is done, by person and code."""
 
 
 def connect(path: str | os.PathLike) -> sqlite3.Connection:
@@ -129,27 +186,28 @@ def sync_upstream(
     *,
     brokers_body: bytes,
     more_body: bytes,
+    laws_body: bytes,
     source: str,
     commit_sha: str | None,
     now: datetime,
 ) -> SyncResult:
     """Apply one upstream snapshot. Raises before writing anything on bad input."""
     applied_at = utc_iso(now)
-    run_key = (_sha256(brokers_body), _sha256(more_body), PARSER_VERSION)
-    snapshot = parse_snapshot(brokers_body, more_body)
+    run_key = (_sha256(brokers_body), _sha256(more_body), _sha256(laws_body), PARSER_VERSION)
+    snapshot = _with_laws(parse_snapshot(brokers_body, more_body), laws_body)
     with transaction(conn):
         if _last_run_key(conn) == run_key:
-            return _result(snapshot, applied=False, changes=[], totals=_totals(conn))
+            return _result(conn, snapshot, applied=False, changes=[])
         changes = diff(_load_current(conn), snapshot)
         run_id = conn.execute(
-            "INSERT INTO sync_run"
-            " (applied_at, source, commit_sha, brokers_sha256, more_sha256, parser_version)"
-            " VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO sync_run (applied_at, source, commit_sha,"
+            " brokers_sha256, more_sha256, laws_sha256, parser_version)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
             (applied_at, source, commit_sha, *run_key),
         ).lastrowid
         for change in changes:
             _write_change(conn, run_id, change, snapshot)
-        return _result(snapshot, applied=True, changes=changes, totals=_totals(conn))
+        return _result(conn, snapshot, applied=True, changes=changes)
 
 
 @contextlib.contextmanager
@@ -202,9 +260,20 @@ def canonical_json(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def _last_run_key(conn: sqlite3.Connection) -> tuple[str, str, int] | None:
+def _with_laws(snapshot: Snapshot, laws_body: bytes) -> Snapshot:
+    """Join the law table's place and law records to the broker snapshot."""
+    laws = parse_laws(laws_body)
+    return Snapshot(
+        records={**snapshot.records, **laws.records},
+        invalid=snapshot.invalid,
+        warnings=snapshot.warnings + laws.warnings,
+    )
+
+
+def _last_run_key(conn: sqlite3.Connection) -> tuple[str, str, str | None, int] | None:
     return conn.execute(
-        "SELECT brokers_sha256, more_sha256, parser_version FROM sync_run ORDER BY id DESC LIMIT 1"
+        "SELECT brokers_sha256, more_sha256, laws_sha256, parser_version"
+        " FROM sync_run ORDER BY id DESC LIMIT 1"
     ).fetchone()
 
 
@@ -239,13 +308,24 @@ def _write_change(
     )
 
 
+def _orphaned(conn: sqlite3.Connection) -> tuple[OrphanedRegion, ...]:
+    rows = conn.execute(
+        "SELECT person_id, code FROM person_region WHERE NOT EXISTS"
+        " (SELECT 1 FROM upstream_record"
+        " WHERE kind = 'place' AND key = code AND removed_run IS NULL)"
+        " ORDER BY person_id, code"
+    )
+    return tuple(OrphanedRegion(person_id, code) for person_id, code in rows)
+
+
 def _result(
-    snapshot: Snapshot, *, applied: bool, changes: list[Change], totals: Totals
+    conn: sqlite3.Connection, snapshot: Snapshot, *, applied: bool, changes: list[Change]
 ) -> SyncResult:
     return SyncResult(
         applied=applied,
         changes=changes,
-        totals=totals,
+        totals=_totals(conn),
         warnings=snapshot.warnings,
         invalid=snapshot.invalid,
+        orphaned=_orphaned(conn),
     )

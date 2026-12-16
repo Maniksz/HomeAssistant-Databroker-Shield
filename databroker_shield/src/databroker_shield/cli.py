@@ -123,6 +123,7 @@ def _sync(args: argparse.Namespace, conn: sqlite3.Connection, env: _Env) -> int:
         conn,
         brokers_body=files.brokers_body,
         more_body=files.more_body,
+        laws_body=files.laws_body,
         source=files.source,
         commit_sha=files.commit_sha,
         now=env.clock(),

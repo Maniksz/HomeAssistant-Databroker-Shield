@@ -1,5 +1,6 @@
 """Tests for the SQLite store: schema, migrations and atomic sync."""
 
+import hashlib
 import json
 import sqlite3
 import tempfile
@@ -9,13 +10,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from unittest import mock
 
-from databroker_shield import store
-from databroker_shield.sync import Totals
-from databroker_shield.upstream import ParseError
+from databroker_shield import people, store
+from databroker_shield.sync import ChangeType, Totals
+from databroker_shield.upstream import ParseError, RecordKind
 
 FIXTURES = Path(__file__).parent / "fixtures" / "upstream"
 NOW = datetime(2026, 12, 17, 9, 0, tzinfo=UTC)
-TABLES = ("sync_run", "upstream_record", "change_log", "person", "identity")
+TABLES = ("sync_run", "upstream_record", "change_log", "person", "identity", "person_region")
 
 
 def _bodies(folder: str) -> dict:
@@ -23,9 +24,18 @@ def _bodies(folder: str) -> dict:
     return {
         "brokers_body": (base / "brokers.json").read_bytes(),
         "more_body": (base / "more_brokers.json").read_bytes(),
+        "laws_body": (base / "laws.py").read_bytes(),
         "source": f"dir:{base}",
         "commit_sha": None,
     }
+
+
+def _without_place(laws_body: bytes, code: str) -> bytes:
+    """The law table with the ``PLACES`` line of ``code`` dropped."""
+    lines = laws_body.splitlines(keepends=True)
+    kept = [line for line in lines if not line.startswith(f"    '{code}': ".encode())]
+    assert len(kept) == len(lines) - 1, f"exactly one PLACES line for {code!r}"
+    return b"".join(kept)
 
 
 class StoreTestCase(unittest.TestCase):
@@ -54,13 +64,13 @@ class StoreTestCase(unittest.TestCase):
 
 
 class SchemaTest(StoreTestCase):
-    def test_fresh_database_has_version_one_and_foreign_keys(self) -> None:
-        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone(), (1,))
+    def test_fresh_database_has_version_two_and_foreign_keys(self) -> None:
+        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone(), (2,))
         self.assertEqual(self.conn.execute("PRAGMA foreign_keys").fetchone(), (1,))
         self.assertEqual(self.conn.execute("PRAGMA journal_mode").fetchone(), ("wal",))
 
     def test_database_from_newer_code_is_refused_and_untouched(self) -> None:
-        self.conn.execute("PRAGMA user_version = 99")
+        self.conn.execute("PRAGMA user_version = 3")
         self.conn.close()
         before = self.path.read_bytes()
 
@@ -74,8 +84,58 @@ class SchemaTest(StoreTestCase):
         self.conn.close()
 
         with closing(store.connect(self.path)) as reopened:
-            self.assertEqual(reopened.execute("PRAGMA user_version").fetchone(), (1,))
+            self.assertEqual(reopened.execute("PRAGMA user_version").fetchone(), (2,))
             self.assertEqual(reopened.execute("SELECT count(*) FROM sync_run").fetchone(), (1,))
+
+
+class UpgradeTest(unittest.TestCase):
+    """A database written by Slice 1 (schema version 1) moves to version 2."""
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "slice1.sqlite3"
+        old = _bodies("old")
+        with closing(sqlite3.connect(self.path, autocommit=True)) as v1:
+            v1.executescript(store._MIGRATIONS[0])
+            v1.execute("PRAGMA user_version = 1")
+            v1.executescript(
+                f"""
+                INSERT INTO sync_run VALUES (1, '2026-12-01T09:00:00+00:00', 'dir:old', NULL,
+                    '{hashlib.sha256(old["brokers_body"]).hexdigest()}',
+                    '{hashlib.sha256(old["more_body"]).hexdigest()}', 1);
+                INSERT INTO upstream_record
+                    VALUES ('broker', 'ca-1', '{{"name":"Acme"}}', 1, 1, NULL);
+                INSERT INTO change_log VALUES (1, 1, 'broker', 'ca-1', 'added', '{{}}');
+                INSERT INTO person VALUES (1, 'Alex Example', '2026-12-01T09:00:00+00:00');
+                INSERT INTO identity VALUES (1, 1, 'email', 'alex@example.org', 'alex@example.org',
+                    'current', NULL, '2026-12-01T09:00:00+00:00');
+                """
+            )
+            self.v1_rows = {
+                table: v1.execute(f"SELECT * FROM {table}").fetchall() for table in TABLES[:5]
+            }
+
+    def test_slice_one_database_is_migrated_and_keeps_its_rows(self) -> None:
+        with closing(store.connect(self.path)) as conn:
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (2,))
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+            rows = {
+                table: conn.execute(f"SELECT * FROM {table}").fetchall() for table in TABLES[:5]
+            }
+            # The added sync_run column is NULL on the run from before the upgrade.
+            rows["sync_run"] = [row[:-1] for row in rows["sync_run"]]
+            self.assertEqual(rows, self.v1_rows)
+            self.assertEqual(conn.execute("SELECT laws_sha256 FROM sync_run").fetchall(), [(None,)])
+            self.assertEqual(conn.execute("SELECT * FROM person_region").fetchall(), [])
+
+    def test_first_sync_after_the_upgrade_is_applied_with_unchanged_broker_files(self) -> None:
+        """Covers Slice 1b R4."""
+        with closing(store.connect(self.path)) as conn:
+            result = store.sync_upstream(conn, now=NOW, **_bodies("old"))
+
+            self.assertTrue(result.applied)
+            self.assertEqual(conn.execute("SELECT count(*) FROM sync_run").fetchone(), (2,))
 
 
 class SyncTest(StoreTestCase):
@@ -84,7 +144,7 @@ class SyncTest(StoreTestCase):
         result = self.sync("old")
 
         self.assertTrue(result.applied)
-        expected = 1742 + 14 + 16 + 19
+        expected = 1742 + 14 + 16 + 19 + 68 + 62
         stored = self.conn.execute("SELECT count(*) FROM upstream_record").fetchone()
         self.assertEqual(stored, (expected,))
         self.assertEqual(
@@ -94,8 +154,8 @@ class SyncTest(StoreTestCase):
         self.assertEqual(self.conn.execute("SELECT count(*) FROM sync_run").fetchone(), (1,))
         self.assertEqual(result.totals, Totals(brokers=916, platforms=61, aliases=752))
 
-    def test_second_sync_with_same_bodies_writes_nothing(self) -> None:
-        """Covers AE3."""
+    def test_second_sync_with_same_three_files_writes_nothing(self) -> None:
+        """Covers AE3 and Slice 1b R4."""
         self.sync("new")
         before = self.dump()
 
@@ -136,7 +196,7 @@ class SyncTest(StoreTestCase):
             self.conn.execute(
                 "SELECT count(*) FROM upstream_record WHERE removed_run IS NULL"
             ).fetchone(),
-            (1742 + 14 + 16 + 19,),
+            (1742 + 14 + 16 + 19 + 68 + 62,),
         )
 
     def test_change_log_holds_old_and_new_values(self) -> None:
@@ -157,8 +217,8 @@ class SyncTest(StoreTestCase):
         store.sync_upstream(self.conn, now=NOW, **bodies)
 
         row = self.conn.execute(
-            "SELECT applied_at, source, commit_sha, brokers_sha256, more_sha256, parser_version"
-            " FROM sync_run"
+            "SELECT applied_at, source, commit_sha,"
+            " brokers_sha256, more_sha256, laws_sha256, parser_version FROM sync_run"
         ).fetchone()
         self.assertEqual(
             row,
@@ -168,6 +228,7 @@ class SyncTest(StoreTestCase):
                 "a" * 40,
                 "77acbc80ff112b10a300b78a0bcf20cab46a9c24745922810c2501491ca0da6f",
                 "030154f5a1c6d29b352397c082afde850749707f33f4622dd87793cf3ddfe313",
+                "bb8606d784600e3398dee82a93edbd26348e6b9e597f5f22ac8da03addac7b2e",
                 1,
             ),
         )
@@ -183,6 +244,116 @@ class SyncTest(StoreTestCase):
         self.assertEqual(self.conn.execute("SELECT count(*) FROM sync_run").fetchone(), (2,))
 
 
+class LawSyncTest(StoreTestCase):
+    def test_sync_where_only_laws_changed_is_applied(self) -> None:
+        """Covers Slice 1b AE1."""
+        self.sync("old")
+        bodies = _bodies("old")
+        bodies["laws_body"] = _bodies("new")["laws_body"]
+
+        result = store.sync_upstream(self.conn, now=NOW, **bodies)
+
+        self.assertTrue(result.applied)
+        self.assertEqual([c for c in result.changes if c.kind is RecordKind.BROKER], [])
+        added = {(c.kind, c.key) for c in result.changes if c.type is ChangeType.ADDED}
+        self.assertEqual(added, {(RecordKind.PLACE, "philippines"), (RecordKind.LAW, "ph_dpa")})
+        self.assertEqual(self.log("philippines"), ["added"])
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM sync_run").fetchone(), (2,))
+
+    def test_place_removed_upstream_is_marked_and_later_readded(self) -> None:
+        """Covers Slice 1b R3."""
+        self.sync("old")
+        bodies = _bodies("old")
+        bodies["laws_body"] = _without_place(bodies["laws_body"], "belize")
+
+        removed = store.sync_upstream(self.conn, now=NOW, **bodies)
+        marked = self.belize()
+        readded = self.sync("old")
+
+        self.assertEqual(
+            [(c.kind, c.key, c.type) for c in removed.changes],
+            [(RecordKind.PLACE, "belize", ChangeType.REMOVED)],
+        )
+        self.assertEqual(marked, ("Belize", 2))
+        self.assertEqual(
+            [(c.kind, c.key, c.type) for c in readded.changes],
+            [(RecordKind.PLACE, "belize", ChangeType.READDED)],
+        )
+        self.assertEqual(self.belize(), ("Belize", None))
+        self.assertEqual(self.log("belize"), ["added", "removed", "readded"])
+
+    def belize(self) -> tuple:
+        return self.conn.execute(
+            "SELECT json_extract(fields, '$.label'), removed_run FROM upstream_record"
+            " WHERE kind = 'place' AND key = 'belize'"
+        ).fetchone()
+
+    def test_law_table_warnings_join_the_broker_warnings(self) -> None:
+        laws = _bodies("new")["laws_body"]
+        changed_date_logic = laws.replace(b"return 'policy'", b"return 'ley_7593'")
+        self.assertNotEqual(changed_date_logic, laws)
+
+        result = store.sync_upstream(
+            self.conn,
+            now=NOW,
+            brokers_body=b'{"brokers": {"ca-1": {"name": "Acme", "same_as": "ca-2"}}}',
+            more_body=b'{"dead": {}, "found": {}, "left_out": {}}',
+            laws_body=changed_date_logic,
+            source="dir:invented",
+            commit_sha=None,
+        )
+
+        broker_warning, laws_warning = result.warnings
+        self.assertIn("alias of missing 'ca-2'", broker_warning)
+        self.assertIn("date logic", laws_warning)
+
+
+class RegionTest(StoreTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.person_id = people.add_person(self.conn, "Alex Example", now=NOW)
+        self.conn.execute(
+            "INSERT INTO person_region (person_id, code, added_at) VALUES (?, 'eu', ?)",
+            (self.person_id, store.utc_iso(NOW)),
+        )
+
+    def test_region_whose_place_is_listed_is_not_orphaned(self) -> None:
+        result = self.sync("old")
+
+        self.assertEqual(result.orphaned, ())
+
+    def test_sync_without_the_place_lists_the_orphaned_region(self) -> None:
+        """Covers Slice 1b AE5."""
+        self.sync("old")
+        bodies = _bodies("old")
+        bodies["laws_body"] = _without_place(bodies["laws_body"], "eu")
+
+        result = store.sync_upstream(self.conn, now=NOW, **bodies)
+
+        self.assertTrue(result.applied)
+        self.assertEqual(result.orphaned, (store.OrphanedRegion(self.person_id, "eu"),))
+        self.assertEqual(
+            self.conn.execute("SELECT person_id, code FROM person_region").fetchall(),
+            [(self.person_id, "eu")],
+        )
+
+    def test_up_to_date_sync_still_lists_the_orphaned_region(self) -> None:
+        bodies = _bodies("old")
+        bodies["laws_body"] = _without_place(bodies["laws_body"], "eu")
+        store.sync_upstream(self.conn, now=NOW, **bodies)
+
+        result = store.sync_upstream(self.conn, now=NOW, **bodies)
+
+        self.assertFalse(result.applied)
+        self.assertEqual(result.orphaned, (store.OrphanedRegion(self.person_id, "eu"),))
+
+    def test_deleting_a_person_deletes_their_regions(self) -> None:
+        """Covers Slice 1b R9."""
+        people.delete_person(self.conn, self.person_id)
+
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM person_region").fetchone(), (0,))
+
+
 class AtomicityTest(StoreTestCase):
     def test_clock_without_timezone_is_refused_before_writing(self) -> None:
         with self.assertRaises(ValueError):
@@ -195,6 +366,19 @@ class AtomicityTest(StoreTestCase):
         before = self.dump()
         bodies = _bodies("new")
         bodies["brokers_body"] = b'{"brokers": {"ca-1": {"name": "Tru'
+
+        with self.assertRaises(ParseError):
+            store.sync_upstream(self.conn, now=NOW, **bodies)
+
+        self.assertEqual(self.dump(), before)
+        self.assertFalse(self.conn.in_transaction)
+
+    def test_laws_parse_error_writes_nothing(self) -> None:
+        """Covers Slice 1b R2."""
+        self.sync("old")
+        before = self.dump()
+        bodies = _bodies("new")
+        bodies["laws_body"] = b"PLACES = 1"
 
         with self.assertRaises(ParseError):
             store.sync_upstream(self.conn, now=NOW, **bodies)
