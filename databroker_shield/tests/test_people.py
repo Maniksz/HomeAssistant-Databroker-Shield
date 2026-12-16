@@ -46,6 +46,20 @@ class EmailTest(unittest.TestCase):
         ):
             people.parse_email("a@straße.example")
 
+    def test_domain_already_in_xn_form_is_accepted_as_given(self) -> None:
+        for text, address in (
+            ("a@XN--bcher-kva.example", "a@xn--bcher-kva.example"),
+            ("a@xn--strae-oqa.example", "a@xn--strae-oqa.example"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(people.parse_email(text).address, address)
+
+    def test_xn_form_and_unicode_form_are_the_same_value(self) -> None:
+        self.assertEqual(
+            people.parse_email("a@xn--bcher-kva.example"),
+            people.parse_email("a@bücher.example"),
+        )
+
 
 class PhoneTest(unittest.TestCase):
     def test_international_numbers_are_normalized(self) -> None:

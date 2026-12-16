@@ -119,7 +119,8 @@ def _encode_domain(domain: str) -> str:
         encoded = domain.encode("idna").decode("ascii")
     except UnicodeError as error:
         raise InvalidValue(f"email domain {domain!r} is not a valid domain name") from error
-    if encoded.encode("ascii").decode("idna") != domain:
+    # An ASCII domain is already in wire form, xn-- labels included: only Unicode can change.
+    if not domain.isascii() and encoded.encode("ascii").decode("idna") != domain:
         raise InvalidValue(
             f"email domain {domain!r} would become {encoded!r} when encoded;"
             " enter the domain in its xn-- form"
