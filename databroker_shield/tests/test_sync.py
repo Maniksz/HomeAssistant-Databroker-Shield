@@ -5,7 +5,7 @@ import unittest
 from collections import Counter
 from pathlib import Path
 
-from databroker_shield.sync import ChangeType, StoredRecord, diff
+from databroker_shield.sync import ChangeType, StoredRecord, Totals, count_totals, diff
 from databroker_shield.upstream import RecordKind, parse_snapshot
 
 FIXTURES = Path(__file__).parent / "fixtures" / "upstream"
@@ -126,6 +126,30 @@ class LifecycleTest(unittest.TestCase):
         changes = diff(before, _snapshot({}))
 
         self.assertEqual(_tally(changes), Counter({(BROKER, ChangeType.REMOVED): 1000}))
+
+
+class TotalsTest(unittest.TestCase):
+    def test_counting_rules(self) -> None:
+        more = {
+            "dead": {},
+            "found": {},
+            "left_out": {"ca-3": {"name": "Gone"}},
+        }
+        brokers = {
+            "ca-1": {"name": "Broker"},
+            "ca-2": {"name": "Removed broker"},
+            "ca-3": {"name": "Left out"},
+            "tx-1": {"name": "Alias", "same_as": "ca-1"},
+            "app-x": {"name": "Platform by id"},
+            "more-y": {"name": "Platform by source", "source": "platform, read on its own pages"},
+        }
+        snapshot = parse_snapshot(
+            json.dumps({"brokers": brokers}).encode(), json.dumps(more).encode()
+        )
+
+        totals = count_totals(_stored(snapshot, removed=frozenset({(BROKER, "ca-2")})))
+
+        self.assertEqual(totals, Totals(brokers=1, platforms=2, aliases=1))
 
 
 if __name__ == "__main__":
