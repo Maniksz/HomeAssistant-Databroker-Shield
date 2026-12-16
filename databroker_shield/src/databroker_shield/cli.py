@@ -70,7 +70,9 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
 
     sync = commands.add_parser("sync", help="update the broker list from upstream")
-    sync.add_argument("--from-dir", help="read brokers.json and more_brokers.json from here")
+    sync.add_argument(
+        "--from-dir", help="read brokers.json, more_brokers.json and laws.py from here"
+    )
     sync.add_argument("--repo", help=f"GitHub repository (default {fetch.DEFAULT_REPO})")
     sync.add_argument("--ref", help=f"branch, tag or commit (default {fetch.DEFAULT_REF})")
     sync.set_defaults(handler=_sync)

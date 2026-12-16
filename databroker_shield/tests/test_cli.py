@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import shutil
 import tempfile
 import unittest
 from datetime import UTC, datetime
@@ -12,6 +13,11 @@ from databroker_shield.cli import main
 FIXTURES = Path(__file__).parent / "fixtures" / "upstream"
 NOW = datetime(2026, 12, 17, 9, 0, tzinfo=UTC)
 NEW_SHA = "e75fc42a943f09aa49124b6d1567dce327319e15"
+
+
+def _copy_laws(folder: Path) -> None:
+    """Every --from-dir directory needs laws.py; copy the upstream one unchanged."""
+    shutil.copyfile(FIXTURES / "new" / "laws.py", folder / "laws.py")
 
 
 def _no_network(request, timeout):
@@ -79,6 +85,7 @@ class SyncCommandTest(CliTestCase):
                 f'{{"brokers": {{"ca-1": {{"name": "Acme", "email": "{email}"}}}}}}'
             )
             (folder / "more_brokers.json").write_text('{"dead": {}, "found": {}, "left_out": {}}')
+            _copy_laws(folder)
             code, out, _ = self.run_cli("sync", "--from-dir", str(folder))
 
         self.assertEqual(code, 0)
@@ -90,6 +97,7 @@ class SyncCommandTest(CliTestCase):
             folder.mkdir()
             (folder / "brokers.json").write_text(f'{{"brokers": {{"ca-1": {entry}}}}}')
             (folder / "more_brokers.json").write_text('{"dead": {}, "found": {}, "left_out": {}}')
+            _copy_laws(folder)
             code, out, err = self.run_cli("sync", "--from-dir", str(folder))
 
         self.assertEqual(code, 0)
@@ -105,6 +113,7 @@ class SyncCommandTest(CliTestCase):
             ' {"name": "x\\u001b]0;t\\u0007", "same_as": "z\\u001b"}}}'
         )
         (folder / "more_brokers.json").write_text('{"dead": {}, "found": {}, "left_out": {}}')
+        _copy_laws(folder)
 
         code, out, err = self.run_cli("sync", "--from-dir", str(folder))
 
@@ -125,12 +134,29 @@ class SyncCommandTest(CliTestCase):
         (broken / "more_brokers.json").write_bytes(
             (FIXTURES / "new" / "more_brokers.json").read_bytes()
         )
+        _copy_laws(broken)
 
         code, out, err = self.run_cli("sync", "--from-dir", str(broken))
 
         self.assertEqual((code, out), (1, ""))
         self.assertEqual(len(err.splitlines()), 1)
         self.assertTrue(err.startswith("error: "))
+        _, after, _ = self.sync("new")
+        self.assertIn("broker: 32 added, 1 removed", after)
+
+    def test_directory_without_laws_file_exits_1_and_keeps_the_previous_state(self) -> None:
+        self.sync("old")
+        lawless = self.tmp / "lawless"
+        lawless.mkdir()
+        for name in ("brokers.json", "more_brokers.json"):
+            shutil.copyfile(FIXTURES / "new" / name, lawless / name)
+
+        code, out, err = self.run_cli("sync", "--from-dir", str(lawless))
+
+        self.assertEqual((code, out), (1, ""))
+        self.assertEqual(len(err.splitlines()), 1)
+        self.assertTrue(err.startswith("error: "))
+        self.assertIn("laws.py", err)
         _, after, _ = self.sync("new")
         self.assertIn("broker: 32 added, 1 removed", after)
 

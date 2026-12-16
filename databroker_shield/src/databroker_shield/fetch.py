@@ -1,4 +1,4 @@
-"""Fetch the two upstream broker files, from GitHub pinned to one commit or from a directory.
+"""Fetch the three upstream files, from GitHub pinned to one commit or from a directory.
 
 All network access goes through an injectable opener so tests never touch the network.
 """
@@ -13,9 +13,11 @@ from pathlib import Path
 
 DEFAULT_REPO = "gary23w/f-ck_data_brokers"
 DEFAULT_REF = "main"
-DATA_PATH = "src/fuck_data_brokers/data"
+PACKAGE_PATH = "src/fuck_data_brokers"
+DATA_PATH = f"{PACKAGE_PATH}/data"
 BROKERS_FILE = "brokers.json"
 MORE_FILE = "more_brokers.json"
+LAWS_FILE = "laws.py"
 TIMEOUT_SECONDS = 30
 MAX_BODY_BYTES = 10 * 1024 * 1024
 
@@ -30,10 +32,11 @@ _RATE_LIMIT_STATUSES = (403, 429)
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class FetchedFiles:
-    """The two upstream file bodies and where they came from."""
+    """The three upstream file bodies and where they came from."""
 
     brokers_body: bytes
     more_body: bytes
+    laws_body: bytes
     source: str
     commit_sha: str | None
 
@@ -45,25 +48,27 @@ class FetchError(Exception):
 def fetch_from_github(
     repo: str = DEFAULT_REPO, ref: str = DEFAULT_REF, *, opener=urllib.request.urlopen
 ) -> FetchedFiles:
-    """Resolve ``ref`` to one commit SHA, then fetch both data files at that SHA."""
+    """Resolve ``ref`` to one commit SHA, then fetch all three files at that SHA."""
     _validate_repo(repo)
     _validate_ref(ref)
     sha_body = _get(opener, f"{_API_PREFIX}{repo}/commits/{ref}", accept=_SHA_MEDIA_TYPE)
     commit_sha = _parse_commit_sha(sha_body)
     return FetchedFiles(
-        brokers_body=_get(opener, _raw_url(repo, commit_sha, BROKERS_FILE)),
-        more_body=_get(opener, _raw_url(repo, commit_sha, MORE_FILE)),
+        brokers_body=_get(opener, _raw_url(repo, commit_sha, f"{DATA_PATH}/{BROKERS_FILE}")),
+        more_body=_get(opener, _raw_url(repo, commit_sha, f"{DATA_PATH}/{MORE_FILE}")),
+        laws_body=_get(opener, _raw_url(repo, commit_sha, f"{PACKAGE_PATH}/{LAWS_FILE}")),
         source=f"github:{repo}@{ref}",
         commit_sha=commit_sha,
     )
 
 
 def read_from_dir(path: str | os.PathLike) -> FetchedFiles:
-    """Read both data files from a local directory; there is no commit SHA."""
+    """Read all three files from one flat local directory; there is no commit SHA."""
     directory = Path(path).resolve()
     return FetchedFiles(
         brokers_body=_read_file(directory, BROKERS_FILE),
         more_body=_read_file(directory, MORE_FILE),
+        laws_body=_read_file(directory, LAWS_FILE),
         source=f"dir:{directory}",
         commit_sha=None,
     )
@@ -115,8 +120,8 @@ def _one_line(text: object) -> str:
     return " ".join(str(text).split())
 
 
-def _raw_url(repo: str, sha: str, filename: str) -> str:
-    return f"{_RAW_PREFIX}{repo}/{sha}/{DATA_PATH}/{filename}"
+def _raw_url(repo: str, sha: str, path: str) -> str:
+    return f"{_RAW_PREFIX}{repo}/{sha}/{path}"
 
 
 def _get(opener, url: str, *, accept: str | None = None) -> bytes:

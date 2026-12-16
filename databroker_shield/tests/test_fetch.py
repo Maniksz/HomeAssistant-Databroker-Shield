@@ -1,4 +1,4 @@
-"""Tests for fetching the two upstream broker files, from GitHub or a local directory."""
+"""Tests for fetching the three upstream files, from GitHub or a local directory."""
 
 import email.message
 import http.client
@@ -12,6 +12,7 @@ from databroker_shield import fetch
 SHA = "e75fc42" + "0" * 33
 BROKERS_BODY = b'{"brokers": []}'
 MORE_BODY = b'{"more": []}'
+LAWS_BODY = b"PLACES = {}\n"
 
 
 class FakeResponse:
@@ -57,7 +58,7 @@ class FakeOpener:
 
 class FetchFromGitHubTest(unittest.TestCase):
     def test_raw_files_are_fetched_at_the_resolved_sha_not_the_ref(self) -> None:
-        opener = FakeOpener(SHA.encode() + b"\n", BROKERS_BODY, MORE_BODY)
+        opener = FakeOpener(SHA.encode() + b"\n", BROKERS_BODY, MORE_BODY, LAWS_BODY)
 
         fetched = fetch.fetch_from_github("owner/repo", "main", opener=opener)
 
@@ -67,15 +68,17 @@ class FetchFromGitHubTest(unittest.TestCase):
                 "https://api.github.com/repos/owner/repo/commits/main",
                 f"https://raw.githubusercontent.com/owner/repo/{SHA}/{fetch.DATA_PATH}/brokers.json",
                 f"https://raw.githubusercontent.com/owner/repo/{SHA}/{fetch.DATA_PATH}/more_brokers.json",
+                f"https://raw.githubusercontent.com/owner/repo/{SHA}/src/fuck_data_brokers/laws.py",
             ],
         )
         self.assertEqual(fetched.brokers_body, BROKERS_BODY)
         self.assertEqual(fetched.more_body, MORE_BODY)
+        self.assertEqual(fetched.laws_body, LAWS_BODY)
         self.assertEqual(fetched.commit_sha, SHA)
         self.assertEqual(fetched.source, "github:owner/repo@main")
 
     def test_defaults_point_at_the_public_upstream_repository(self) -> None:
-        opener = FakeOpener(SHA.encode(), BROKERS_BODY, MORE_BODY)
+        opener = FakeOpener(SHA.encode(), BROKERS_BODY, MORE_BODY, LAWS_BODY)
 
         fetched = fetch.fetch_from_github(opener=opener)
 
@@ -85,7 +88,7 @@ class FetchFromGitHubTest(unittest.TestCase):
         )
 
     def test_requests_send_generic_headers_and_the_timeout(self) -> None:
-        opener = FakeOpener(SHA.encode(), BROKERS_BODY, MORE_BODY)
+        opener = FakeOpener(SHA.encode(), BROKERS_BODY, MORE_BODY, LAWS_BODY)
 
         fetch.fetch_from_github("owner/repo", "main", opener=opener)
 
@@ -93,7 +96,7 @@ class FetchFromGitHubTest(unittest.TestCase):
         self.assertEqual(sha_request.get_header("Accept"), "application/vnd.github.sha")
         for request in opener.requests:
             self.assertEqual(request.get_header("User-agent"), "databroker-shield")
-        self.assertEqual(opener.timeouts, [30, 30, 30])
+        self.assertEqual(opener.timeouts, [30, 30, 30, 30])
 
 
 class ShaResponseTest(unittest.TestCase):
@@ -156,6 +159,15 @@ class RequestFailureTest(unittest.TestCase):
     def test_connection_dropped_mid_body_fails_with_one_line_reason(self) -> None:
         self.assertIn("IncompleteRead", self.assert_fetch_fails(http.client.IncompleteRead(b"par")))
 
+    def test_http_error_on_the_laws_file_fails_the_whole_fetch(self) -> None:
+        opener = FakeOpener(SHA.encode(), BROKERS_BODY, MORE_BODY, http_error(404))
+
+        with self.assertRaises(fetch.FetchError) as caught:
+            fetch.fetch_from_github("owner/repo", "main", opener=opener)
+
+        self.assertIn("laws.py", str(caught.exception))
+        self.assertIn("404", str(caught.exception))
+
 
 class EndlessResponse(FakeResponse):
     """A body that never ends: every read returns as many bytes as asked for."""
@@ -183,7 +195,7 @@ class BodyCapTest(unittest.TestCase):
 
     def test_body_of_exactly_the_cap_is_accepted(self) -> None:
         body_at_cap = b"x" * fetch.MAX_BODY_BYTES
-        opener = FakeOpener(SHA.encode(), body_at_cap, MORE_BODY)
+        opener = FakeOpener(SHA.encode(), body_at_cap, MORE_BODY, LAWS_BODY)
 
         fetched = fetch.fetch_from_github("owner/repo", "main", opener=opener)
 
@@ -222,7 +234,7 @@ class InputValidationTest(unittest.TestCase):
                 self.assertEqual(opener.requests, [])
 
     def test_ref_with_slashes_is_accepted(self) -> None:
-        opener = FakeOpener(SHA.encode(), BROKERS_BODY, MORE_BODY)
+        opener = FakeOpener(SHA.encode(), BROKERS_BODY, MORE_BODY, LAWS_BODY)
 
         fetched = fetch.fetch_from_github("owner/repo", "release/v1.2", opener=opener)
 
@@ -236,14 +248,16 @@ class ReadFromDirTest(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.directory = Path(self._tmp.name)
 
-    def test_reads_both_files_without_a_commit_sha(self) -> None:
+    def test_reads_all_three_files_without_a_commit_sha(self) -> None:
         (self.directory / "brokers.json").write_bytes(BROKERS_BODY)
         (self.directory / "more_brokers.json").write_bytes(MORE_BODY)
+        (self.directory / "laws.py").write_bytes(LAWS_BODY)
 
         fetched = fetch.read_from_dir(self.directory)
 
         self.assertEqual(fetched.brokers_body, BROKERS_BODY)
         self.assertEqual(fetched.more_body, MORE_BODY)
+        self.assertEqual(fetched.laws_body, LAWS_BODY)
         self.assertIsNone(fetched.commit_sha)
         self.assertEqual(fetched.source, f"dir:{self.directory.resolve()}")
 
@@ -254,6 +268,16 @@ class ReadFromDirTest(unittest.TestCase):
             fetch.read_from_dir(str(self.directory))
 
         self.assertIn("more_brokers.json", str(caught.exception))
+        self.assertNotIn("\n", str(caught.exception))
+
+    def test_missing_laws_file_fails_naming_it(self) -> None:
+        (self.directory / "brokers.json").write_bytes(BROKERS_BODY)
+        (self.directory / "more_brokers.json").write_bytes(MORE_BODY)
+
+        with self.assertRaises(fetch.FetchError) as caught:
+            fetch.read_from_dir(self.directory)
+
+        self.assertIn("laws.py", str(caught.exception))
         self.assertNotIn("\n", str(caught.exception))
 
     def test_unreadable_file_fails_naming_it(self) -> None:
