@@ -1,6 +1,6 @@
 # databroker-shield – Konzept
 
-Stand: 16.12.2026. Ergebnis des Brainstormings, noch kein Code.
+Stand: 16.12.2026. Ergebnis des Brainstormings. Scheibe 1 (Broker-Abgleich, Personen und Identitäten, Kommandozeile) ist gebaut.
 
 ## Ziel
 
@@ -16,7 +16,7 @@ In der EU gibt es keinen Index, in dem man nachschlagen kann, wer welche Daten h
 
 | Thema | Entscheidung |
 |---|---|
-| Plattform | Home-Assistant-App (früher „Add-on“) in der HA-OS-VM auf Proxmox. Ein Docker-Image, eigenes App-Repository. |
+| Plattform | Home-Assistant-App (früher „Add-on“) in der HA-OS-VM auf Proxmox. Ein Docker-Image, eigenes App-Repository. Von Anfang an so gebaut, dass andere das Repository einbinden können: keine Haushaltsdaten und keine Ländervorgaben im Code, Upstream-Quelle einstellbar. |
 | Ressourcen | HA-VM hat nur ca. 2 GB RAM: Python + SQLite, kein Headless-Browser, Texterkennung erst später und optional. |
 | HA-Anbindung | Zuerst ohne eigene Integration: Sensoren und Benachrichtigungen über die Core-API (`homeassistant_api: true`). Eine Integration (HACS) nur, wenn nötig. |
 | Oberfläche | Eigene Oberfläche über Ingress (Seitenleiste). Personen pro HA-Nutzer über `X-Remote-User-Id`. |
@@ -27,7 +27,7 @@ In der EU gibt es keinen Index, in dem man nachschlagen kann, wer welche Daten h
 | Datensparsamkeit | Die Postanschrift geht nur an Broker der Kategorie Adresshändler oder an Broker, die ausdrücklich danach fragen. Welches Feld an wen geht, entscheidet eine Stelle im Code. |
 | Auslöser | Ein neuer Nachweis. Optional ein monatlicher Lauf mit Mindestabstand pro Broker (Vorgabe 6 Monate, Warnung bei weniger), wegen Art. 12 Abs. 5 DSGVO („exzessiv“). |
 | Wiederholung | Fester Baustein: Jede Runde verweist auf die vorige (Datum, Aktenzeichen). Mit jedem Antrag geht ein Widerspruch nach Art. 21 mit. |
-| Broker-Liste | Aktualisiert sich selbst aus `brokers.json` und `more_brokers.json` von gary23w/f-ck_data_brokers (MIT). Eigener Kern, kein Wrapper um das Tool. Änderungen werden protokolliert. Ein neuer Broker wird gegen die Nachweise geprüft, nicht blind angeschrieben. |
+| Broker-Liste | Aktualisiert sich selbst aus gary23w/f-ck_data_brokers (MIT), immer beide Dateien aus demselben Commit. `brokers.json` enthält die „more“-Liste schon mit; `more_brokers.json` liefert nur die Korrekturen `dead`, `found` und `left_out`. Eigener Kern, kein Wrapper um das Tool. Jeder Abgleich protokolliert hinzugefügt, entfernt, wieder da und geändert; entfernte Einträge bleiben gespeichert. Ein neuer Broker wird gegen die Nachweise geprüft, nicht blind angeschrieben. |
 | Fortschritt | Das Dashboard zeigt pro Antrag den Stand: gesendet, beantwortet, Fristen, Eskalation. |
 
 ## Nachweis-Quellen
@@ -50,7 +50,9 @@ Siehe auch [Glossar](glossar.md).
 |---|---|
 | Person | Name, HA-Nutzer (wer sie sieht) |
 | Identität | Person, Art (Mail, Postanschrift, Telefon), Wert, bestätigt am, aktuell oder früher |
-| Broker | Name, Domains, Kontakt (Mail oder Formular), Kategorie, Regionen, zuletzt gesehen, entfernt am |
+| Broker | Name, Domains, Kontakt (Mail oder Formular), Kategorie, Regionen, erster Abgleich, letzte Änderung, entfernt in Abgleich |
+| Abgleich | Zeitpunkt, Quelle, Commit, Prüfsummen beider Dateien, Parser-Version |
+| Änderung | Abgleich, Art, Schlüssel, Typ (hinzugefügt, entfernt, wieder da, geändert), alt → neu je Feld |
 | Nachweis | Identität, Broker, Quelle, Datum, Stärke |
 | Antrag | Person, Broker, Runde, vorige Runde, Auslöser, Status, Frist, Aktenzeichen |
 | Ereignis | Antrag, Zeitpunkt, Art |
