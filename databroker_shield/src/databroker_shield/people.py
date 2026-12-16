@@ -1,13 +1,19 @@
-"""Persons and their identities: email address, postal address or phone number.
+"""Persons, their identities and their legal regions.
 
-Values are parsed and normalized here, where they enter. Nothing assumes
-a country: a postal address carries an ISO 3166-1 alpha-2 code, and a phone
-number must be given in international form. No other kind of identity exists,
-so birth dates or ID numbers cannot be stored.
+An identity is an email address, postal address or phone number. Values are
+parsed and normalized here, where they enter. Nothing assumes a country:
+a postal address carries an ISO 3166-1 alpha-2 code, and a phone number must
+be given in international form. No other kind of identity exists, so birth
+dates or ID numbers cannot be stored.
+
+A legal region is a place code from the synced upstream law table, such as
+``eu`` or ``california``. A person holds none by default. A region stays
+assigned when upstream stops listing it; it is then marked as not listed.
 """
 
 import dataclasses
 import json
+import re
 import sqlite3
 from datetime import datetime
 from enum import StrEnum
@@ -17,7 +23,7 @@ from databroker_shield.store import canonical_json, transaction, utc_iso
 
 
 class InvalidValue(ValueError):
-    """A name or identity value was rejected; the message says why."""
+    """A name, identity value or region code was rejected; the message says why."""
 
 
 class IdentityKind(StrEnum):
@@ -77,6 +83,7 @@ _VALUE_TYPES: dict[IdentityKind, type[IdentityValue]] = {
     value_type.kind: value_type for value_type in (Email, Phone, PostalAddress)
 }
 _PHONE_SEPARATORS = str.maketrans("", "", " -./()")
+_REGION_CODE = re.compile(r"[a-z][a-z_]*")
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -96,10 +103,25 @@ class StoredIdentity:
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class RegionCode:
+    """A legal region code such as ``eu`` or ``california``. Create with ``parse_region_code``."""
+
+    code: str
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class PersonRegion:
+    code: str
+    listed: bool
+    """False when upstream no longer lists the region as a place."""
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class Person:
     id: int
     display_name: str
     identities: tuple[StoredIdentity, ...]
+    regions: tuple[PersonRegion, ...]
 
 
 def parse_email(text: str) -> Email:
@@ -154,6 +176,16 @@ def parse_postal_address(
     return PostalAddress(**parts, country=code)
 
 
+def parse_region_code(text: str) -> RegionCode:
+    code = text.strip().lower()
+    if not _REGION_CODE.fullmatch(code):
+        raise InvalidValue(
+            f"region code {text.strip()!r} may contain only letters and underscores,"
+            " starting with a letter"
+        )
+    return RegionCode(code=code)
+
+
 def add_person(conn: sqlite3.Connection, display_name: str, *, now: datetime) -> int:
     name = display_name.strip()
     if not name:
@@ -164,7 +196,7 @@ def add_person(conn: sqlite3.Connection, display_name: str, *, now: datetime) ->
 
 
 def delete_person(conn: sqlite3.Connection, person_id: int) -> None:
-    """Delete a person; their identities go with them."""
+    """Delete a person; their identities and regions go with them."""
     _require_one(conn.execute("DELETE FROM person WHERE id = ?", (person_id,)), "person", person_id)
 
 
@@ -174,8 +206,7 @@ def add_identity(
     """Add a value to a person. Adding a value the person already has changes nothing."""
     created_at = utc_iso(now)
     with transaction(conn):
-        if conn.execute("SELECT 1 FROM person WHERE id = ?", (person_id,)).fetchone() is None:
-            raise LookupError(f"person {person_id} does not exist")
+        _require_person(conn, person_id)
         existing = conn.execute(
             "SELECT id FROM identity WHERE person_id = ? AND kind = ? AND normalized = ?",
             (person_id, value.kind.value, value.normalized),
@@ -211,6 +242,37 @@ def delete_identity(conn: sqlite3.Connection, identity_id: int) -> None:
     _require_one(cursor, "identity", identity_id)
 
 
+def add_region(conn: sqlite3.Connection, person_id: int, code_text: str, *, now: datetime) -> bool:
+    """Give a person a region upstream lists. Returns False when they already held it."""
+    region = parse_region_code(code_text)
+    added_at = utc_iso(now)
+    with transaction(conn):
+        _require_person(conn, person_id)
+        places = _listed_places(conn)
+        if not places:
+            raise LookupError("no legal regions known yet; run sync first")
+        if region.code not in places:
+            raise LookupError(f"unknown legal region {region.code!r}; see 'region list'")
+        cursor = conn.execute(
+            "INSERT INTO person_region (person_id, code, added_at) VALUES (?, ?, ?)"
+            " ON CONFLICT DO NOTHING",
+            (person_id, region.code, added_at),
+        )
+        return cursor.rowcount == 1
+
+
+def remove_region(conn: sqlite3.Connection, person_id: int, code_text: str) -> None:
+    """Take a region from a person, also one upstream no longer lists."""
+    region = parse_region_code(code_text)
+    with transaction(conn):
+        _require_person(conn, person_id)
+        cursor = conn.execute(
+            "DELETE FROM person_region WHERE person_id = ? AND code = ?", (person_id, region.code)
+        )
+        if cursor.rowcount == 0:
+            raise LookupError(f"person {person_id} has no region {region.code!r}")
+
+
 def list_persons(conn: sqlite3.Connection) -> list[Person]:
     identities: dict[int, list[StoredIdentity]] = {}
     rows = conn.execute(
@@ -225,8 +287,19 @@ def list_persons(conn: sqlite3.Connection) -> list[Person]:
                 verified_at=verified_at,
             )
         )
+    places = _listed_places(conn)
+    regions: dict[int, list[PersonRegion]] = {}
+    for person_id, code in conn.execute(
+        "SELECT person_id, code FROM person_region ORDER BY person_id, code"
+    ):
+        regions.setdefault(person_id, []).append(PersonRegion(code=code, listed=code in places))
     return [
-        Person(id=person_id, display_name=name, identities=tuple(identities.get(person_id, ())))
+        Person(
+            id=person_id,
+            display_name=name,
+            identities=tuple(identities.get(person_id, ())),
+            regions=tuple(regions.get(person_id, ())),
+        )
         for person_id, name in conn.execute("SELECT id, display_name FROM person ORDER BY id")
     ]
 
@@ -244,6 +317,18 @@ def _shared_email_warnings(
     if not others:
         return ()
     return (f"{value.address} is also stored for {others} other person(s)",)
+
+
+def _listed_places(conn: sqlite3.Connection) -> frozenset[str]:
+    rows = conn.execute(
+        "SELECT key FROM upstream_record WHERE kind = 'place' AND removed_run IS NULL"
+    )
+    return frozenset(code for (code,) in rows)
+
+
+def _require_person(conn: sqlite3.Connection, person_id: int) -> None:
+    if conn.execute("SELECT 1 FROM person WHERE id = ?", (person_id,)).fetchone() is None:
+        raise LookupError(f"person {person_id} does not exist")
 
 
 def _require_one(cursor: sqlite3.Cursor, what: str, row_id: int) -> None:

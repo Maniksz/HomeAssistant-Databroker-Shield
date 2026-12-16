@@ -1,13 +1,13 @@
-"""Tests for persons and their identities (email, postal address, phone)."""
+"""Tests for persons, their identities (email, postal address, phone) and legal regions."""
 
 import sqlite3
 import tempfile
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from databroker_shield import people, store
-from databroker_shield.people import IdentityKind, IdentityStatus, InvalidValue
+from databroker_shield.people import IdentityKind, IdentityStatus, InvalidValue, PersonRegion
 
 NOW = datetime(2026, 12, 17, 9, 0, tzinfo=UTC)
 ADDRESS = {
@@ -16,6 +16,7 @@ ADDRESS = {
     "city": "Musterstadt",
     "country": "DE",
 }
+UPSTREAM = Path(__file__).parent / "fixtures" / "upstream" / "new"
 
 
 class EmailTest(unittest.TestCase):
@@ -265,6 +266,150 @@ class IdentityTest(PeopleStoreTestCase):
             with self.subTest(what), self.assertRaises(LookupError) as raised:
                 call()
             self.assertEqual(str(raised.exception), f"{what} 99 does not exist")
+
+
+class RegionCodeTest(unittest.TestCase):
+    def test_code_is_trimmed_and_lowercased(self) -> None:
+        for text, code in ((" EU ", "eu"), ("US_Other", "us_other")):
+            with self.subTest(text):
+                self.assertEqual(people.parse_region_code(text).code, code)
+
+    def test_code_that_is_not_letters_and_underscores_is_rejected(self) -> None:
+        for text in ("New-Jersey", "", "  ", "7x", "_eu", "eu1", "é"):
+            with self.subTest(text), self.assertRaisesRegex(InvalidValue, "^region code "):
+                people.parse_region_code(text)
+
+
+class RegionTest(PeopleStoreTestCase):
+    def sync(self, *, without: str | None = None) -> None:
+        laws = (UPSTREAM / "laws.py").read_bytes()
+        if without is not None:
+            lines = laws.splitlines(keepends=True)
+            kept = [line for line in lines if not line.startswith(f"    '{without}': ".encode())]
+            self.assertEqual(len(kept), len(lines) - 1)
+            laws = b"".join(kept)
+        store.sync_upstream(
+            self.conn,
+            brokers_body=(UPSTREAM / "brokers.json").read_bytes(),
+            more_body=(UPSTREAM / "more_brokers.json").read_bytes(),
+            laws_body=laws,
+            source="dir:fixture",
+            commit_sha=None,
+            now=NOW,
+        )
+
+    def add_region(self, person_id: int, text: str, *, now: datetime = NOW) -> bool:
+        return people.add_region(self.conn, person_id, text, now=now)
+
+    def regions(self) -> list[tuple]:
+        return self.conn.execute(
+            "SELECT person_id, code, added_at FROM person_region ORDER BY 1, 2"
+        ).fetchall()
+
+    def test_code_is_stored_normalized(self) -> None:
+        self.sync()
+        person_id = self.add_person()
+
+        added = self.add_region(person_id, " EU ")
+
+        self.assertTrue(added)
+        self.assertEqual(self.regions(), [(person_id, "eu", store.utc_iso(NOW))])
+
+    def test_adding_a_held_region_again_changes_nothing(self) -> None:
+        self.sync()
+        person_id = self.add_person()
+        self.add_region(person_id, "eu")
+
+        again = self.add_region(person_id, "EU", now=NOW + timedelta(days=1))
+
+        self.assertFalse(again)
+        self.assertEqual(self.regions(), [(person_id, "eu", store.utc_iso(NOW))])
+
+    def test_adding_before_any_sync_asks_for_a_sync(self) -> None:
+        person_id = self.add_person()
+
+        with self.assertRaisesRegex(LookupError, "^no legal regions known yet; run sync first$"):
+            self.add_region(person_id, "eu")
+
+        self.assertEqual(self.regions(), [])
+
+    def test_adding_an_unknown_or_removed_code_names_it(self) -> None:
+        self.sync(without="belize")
+        person_id = self.add_person()
+
+        for code in ("germany", "belize"):
+            with (
+                self.subTest(code),
+                self.assertRaisesRegex(
+                    LookupError, f"^unknown legal region '{code}'; see 'region list'$"
+                ),
+            ):
+                self.add_region(person_id, code)
+
+        self.assertEqual(self.regions(), [])
+
+    def test_unknown_person_is_reported_before_any_region_check(self) -> None:
+        for synced in (False, True):
+            if synced:
+                self.sync()
+            with self.subTest(synced=synced), self.assertRaises(LookupError) as raised:
+                self.add_region(99, "germany")
+            self.assertEqual(str(raised.exception), "person 99 does not exist")
+
+    def test_removing_a_region(self) -> None:
+        self.sync()
+        person_id = self.add_person()
+        self.add_region(person_id, "eu")
+        self.add_region(person_id, "california")
+
+        people.remove_region(self.conn, person_id, " EU")
+
+        self.assertEqual(self.regions(), [(person_id, "california", store.utc_iso(NOW))])
+
+    def test_removing_a_region_upstream_no_longer_lists(self) -> None:
+        self.sync()
+        person_id = self.add_person()
+        self.add_region(person_id, "eu")
+        self.sync(without="eu")
+
+        people.remove_region(self.conn, person_id, "eu")
+
+        self.assertEqual(self.regions(), [])
+
+    def test_removing_fails_for_a_region_not_held_or_an_unknown_person(self) -> None:
+        person_id = self.add_person()
+        cases = [
+            (person_id, f"person {person_id} has no region 'eu'"),
+            (99, "person 99 does not exist"),
+        ]
+        for target, message in cases:
+            with self.subTest(message), self.assertRaises(LookupError) as raised:
+                people.remove_region(self.conn, target, "eu")
+            self.assertEqual(str(raised.exception), message)
+
+    def test_removing_rejects_a_malformed_code(self) -> None:
+        with self.assertRaisesRegex(InvalidValue, "^region code 'New-Jersey'"):
+            people.remove_region(self.conn, self.add_person(), "New-Jersey")
+
+    def test_listing_shows_regions_in_code_order_and_marks_unlisted_ones(self) -> None:
+        self.sync()
+        person_id = self.add_person("Anna")
+        self.add_person("Ben")
+        for code in ("eu", "uk", "california"):
+            self.add_region(person_id, code)
+        self.sync(without="uk")
+
+        anna, ben = people.list_persons(self.conn)
+
+        self.assertEqual(
+            anna.regions,
+            (
+                PersonRegion(code="california", listed=True),
+                PersonRegion(code="eu", listed=True),
+                PersonRegion(code="uk", listed=False),
+            ),
+        )
+        self.assertEqual(ben.regions, ())
 
 
 if __name__ == "__main__":
