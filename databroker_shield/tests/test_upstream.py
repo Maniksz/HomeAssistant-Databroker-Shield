@@ -116,6 +116,8 @@ class WarningsAndInvalidEntriesTest(unittest.TestCase):
                     "ca-4": "just text",
                     "ca-5": {"name": 5},
                     "ca-6": {"name": "Zeta", "business": "yes"},
+                    "ca-7": {"name": "Eta", "only": []},
+                    "ca-8": {"name": "Theta", "only": ["  "]},
                 }
             )
         )
@@ -128,6 +130,8 @@ class WarningsAndInvalidEntriesTest(unittest.TestCase):
                 "ca-4": "entry is not an object",
                 "ca-5": "field 'name' must be text",
                 "ca-6": "field 'business' must be true or false",
+                "ca-7": "field 'only' lists no region",
+                "ca-8": "field 'only' lists no region",
             },
         )
         self.assertEqual(list(snapshot.records), [(RecordKind.BROKER, "ca-3")])

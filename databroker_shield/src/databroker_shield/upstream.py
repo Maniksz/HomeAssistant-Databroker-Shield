@@ -232,7 +232,12 @@ def _text_set(raw: dict, name: str) -> tuple[str, ...]:
         return ()
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         raise _InvalidEntry(f"field '{name}' must be a list of text")
-    return tuple(sorted({item.strip() for item in value} - {""}))
+    items = tuple(sorted({item.strip() for item in value} - {""}))
+    # Absent means everyone; a given list with nothing in it means nobody, which
+    # the stored form cannot say, so the entry is refused instead.
+    if not items:
+        raise _InvalidEntry(f"field '{name}' lists no region")
+    return items
 
 
 def _missing_alias_warnings(records: Mapping[RecordKey, Record]) -> list[str]:
