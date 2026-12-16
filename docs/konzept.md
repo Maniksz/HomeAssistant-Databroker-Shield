@@ -90,6 +90,18 @@ Quelle: https://contributors.home-assistant.io/apps/
 - Ziel Sicherheitsstufe 8: Ingress, eigenes AppArmor-Profil, keine offenen Ports, kein Host-Netzwerk.
 - Optionen nur für Grundeinstellungen (Typ `password` für das App-Passwort). Personen und Adressen liegen in der eigenen Datenbank.
 
+## Geheimnisse
+
+Das App-Passwort des Arbeits-Postfachs muss im Klartext an Gmail gehen. Es lässt sich nicht hashen. Selbst verschlüsseln bringt nichts, weil der Schlüssel daneben auf derselben Platte läge. Der Schutz kommt aus fünf Regeln:
+
+1. **Kleiner Schaden:** eigenes Konto nur für Broker-Post, App-Passwort statt Hauptpasswort, Zwei-Faktor an. Wenn es leakt, wird es im Google-Konto widerrufen und neu erzeugt.
+2. **Eine Kopie:** Das Passwort liegt nur in den App-Optionen (`/data/options.json`, Typ `password`). Es steht nie in der Datenbank, in Logs, in Fehlermeldungen oder im Repo. Tests belegen das, sobald das Postfach angebunden ist (Scheibe 2).
+3. **Backups verschlüsselt:** HA-Backups enthalten die Optionen. Den Backup-Schlüssel im Passwortmanager ablegen.
+4. **Host abgesichert:** Wer root auf Proxmox oder der HA-VM hat, kann die Optionen lesen. Deshalb SSH nur mit Schlüssel und Zwei-Faktor für HA-Admins.
+5. **Nicht sichtbar:** Die Oberfläche zeigt das Feld nur maskiert, das Dashboard nie.
+
+Später optional: OAuth statt App-Passwort. Das Token ist genauso ein Geheimnis auf der Platte und lohnt sich nur, wenn ein Hotmail-Postfach gescannt werden soll.
+
 ## Offen
 
 - Anmeldung von Freunden ohne HA-Zugang: nur per E-Mail (Einladung, Code, Freigabe per Mail) oder mit Link von außen.
