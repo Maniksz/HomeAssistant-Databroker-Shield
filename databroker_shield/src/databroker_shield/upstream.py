@@ -238,7 +238,7 @@ def _text_set(raw: dict, name: str) -> tuple[str, ...]:
 def _missing_alias_warnings(records: Mapping[RecordKey, Record]) -> list[str]:
     return [
         f"broker '{key}' is an alias of missing '{record.same_as}'"
-        for (kind, key), record in records.items()
+        for (_, key), record in records.items()
         if isinstance(record, BrokerEntry)
         and record.same_as is not None
         and (RecordKind.BROKER, record.same_as) not in records

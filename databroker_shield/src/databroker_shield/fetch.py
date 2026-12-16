@@ -46,10 +46,10 @@ def fetch_from_github(
     repo: str = DEFAULT_REPO, ref: str = DEFAULT_REF, *, opener=urllib.request.urlopen
 ) -> FetchedFiles:
     """Resolve ``ref`` to one commit SHA, then fetch both data files at that SHA."""
-    validate_repo(repo)
-    validate_ref(ref)
+    _validate_repo(repo)
+    _validate_ref(ref)
     sha_body = _get(opener, f"{_API_PREFIX}{repo}/commits/{ref}", accept=_SHA_MEDIA_TYPE)
-    commit_sha = parse_commit_sha(sha_body)
+    commit_sha = _parse_commit_sha(sha_body)
     return FetchedFiles(
         brokers_body=_get(opener, _raw_url(repo, commit_sha, BROKERS_FILE)),
         more_body=_get(opener, _raw_url(repo, commit_sha, MORE_FILE)),
@@ -78,14 +78,14 @@ def _read_file(directory: Path, filename: str) -> bytes:
         raise FetchError(f"cannot read {filename} in {directory}: {_one_line(error)}") from error
 
 
-def validate_repo(repo: str) -> None:
+def _validate_repo(repo: str) -> None:
     """Accept only ``owner/name``, so the repository can never change the URL's scheme or host."""
     segments = repo.split("/")
     if len(segments) != 2 or not _are_safe_segments(segments):
         raise FetchError(f"invalid repository {repo!r}: expected owner/name")
 
 
-def validate_ref(ref: str) -> None:
+def _validate_ref(ref: str) -> None:
     """Accept a branch, tag or SHA made of safe path segments."""
     if not _are_safe_segments(ref.split("/")):
         raise FetchError(f"invalid ref {ref!r}: use letters, digits, '.', '_', '-' and '/'")
@@ -95,7 +95,7 @@ def _are_safe_segments(segments: list[str]) -> bool:
     return all(_SEGMENT_PATTERN.fullmatch(segment) and segment.strip(".") for segment in segments)
 
 
-def parse_commit_sha(body: bytes) -> str:
+def _parse_commit_sha(body: bytes) -> str:
     """Return the 40-hex commit SHA in ``body`` or raise FetchError."""
     text = body.decode("ascii", errors="replace").strip()
     if _SHA_PATTERN.fullmatch(text) is None:
@@ -103,7 +103,7 @@ def parse_commit_sha(body: bytes) -> str:
     return text
 
 
-def http_error_message(url: str, status: int, retry_after: str | None) -> str:
+def _http_error_message(url: str, status: int, retry_after: str | None) -> str:
     """Describe a failed HTTP status in one line, naming Retry-After for rate limits."""
     message = f"request to {url} failed: HTTP {status}"
     if status in _RATE_LIMIT_STATUSES and retry_after:
@@ -129,7 +129,7 @@ def _get(opener, url: str, *, accept: str | None = None) -> bytes:
             body = response.read(MAX_BODY_BYTES + 1)
     except urllib.error.HTTPError as error:
         retry_after = error.headers.get("Retry-After") if error.headers else None
-        raise FetchError(http_error_message(url, error.code, retry_after)) from error
+        raise FetchError(_http_error_message(url, error.code, retry_after)) from error
     except urllib.error.URLError as error:
         raise FetchError(f"request to {url} failed: {_one_line(error.reason)}") from error
     except (OSError, http.client.HTTPException) as error:

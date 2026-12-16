@@ -1,8 +1,9 @@
-"""SQLite store for sync runs, upstream records and the change log.
+"""SQLite database: connection, schema migrations, shared write helpers and the upstream sync.
 
-One sync is one ``BEGIN IMMEDIATE`` transaction: it applies completely or
-leaves the database untouched. The decision what to change lives in the pure
-``sync.diff``; this module only writes it.
+The schema holds every table, including ``person`` and ``identity`` whose rules
+live in ``people``. One sync is one ``BEGIN IMMEDIATE`` transaction: it applies
+completely or leaves the database untouched. The decision what to change lives
+in the pure ``sync.diff``; this module only writes it.
 """
 
 import contextlib
@@ -238,7 +239,9 @@ def _write_change(
     )
 
 
-def _result(snapshot: Snapshot, *, applied: bool, changes: list[Change], totals: Totals):
+def _result(
+    snapshot: Snapshot, *, applied: bool, changes: list[Change], totals: Totals
+) -> SyncResult:
     return SyncResult(
         applied=applied,
         changes=changes,

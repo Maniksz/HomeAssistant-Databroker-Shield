@@ -77,32 +77,36 @@ def _parser() -> argparse.ArgumentParser:
 
     person = commands.add_parser("person", help="add, list or delete persons")
     person_commands = person.add_subparsers(dest="action", required=True)
-    add = person_commands.add_parser("add", help="add a person by name")
-    add.add_argument("name")
-    add.set_defaults(handler=_person_add)
+    person_add = person_commands.add_parser("add", help="add a person by name")
+    person_add.add_argument("name")
+    person_add.set_defaults(handler=_person_add)
     person_commands.add_parser("list", help="list persons with identities").set_defaults(
         handler=_person_list
     )
-    delete = person_commands.add_parser("delete", help="delete a person and their identities")
-    delete.add_argument("person_id", type=int)
-    delete.set_defaults(handler=_person_delete)
+    person_delete = person_commands.add_parser(
+        "delete", help="delete a person and their identities"
+    )
+    person_delete.add_argument("person_id", type=int)
+    person_delete.set_defaults(handler=_person_delete)
 
     identity = commands.add_parser("identity", help="add, retire or delete identities")
     identity_commands = identity.add_subparsers(dest="action", required=True)
-    add = identity_commands.add_parser("add", help="add an email, phone or postal address")
-    add.add_argument("person_id", type=int)
-    value = add.add_mutually_exclusive_group(required=True)
+    identity_add = identity_commands.add_parser("add", help="add an email, phone or postal address")
+    identity_add.add_argument("person_id", type=int)
+    value = identity_add.add_mutually_exclusive_group(required=True)
     value.add_argument("--email")
     value.add_argument("--phone", help="international form, e.g. +49 30 1234567")
     value.add_argument("--postal", nargs=4, metavar=("STREET", "POSTAL_CODE", "CITY", "COUNTRY"))
-    add.set_defaults(handler=_identity_add)
-    status = identity_commands.add_parser("status", help="mark an identity current or former")
-    status.add_argument("identity_id", type=int)
-    status.add_argument("status", choices=[status.value for status in people.IdentityStatus])
-    status.set_defaults(handler=_identity_status)
-    delete = identity_commands.add_parser("delete", help="delete an identity")
-    delete.add_argument("identity_id", type=int)
-    delete.set_defaults(handler=_identity_delete)
+    identity_add.set_defaults(handler=_identity_add)
+    identity_status = identity_commands.add_parser(
+        "status", help="mark an identity current or former"
+    )
+    identity_status.add_argument("identity_id", type=int)
+    identity_status.add_argument("status", choices=[s.value for s in people.IdentityStatus])
+    identity_status.set_defaults(handler=_identity_status)
+    identity_delete = identity_commands.add_parser("delete", help="delete an identity")
+    identity_delete.add_argument("identity_id", type=int)
+    identity_delete.set_defaults(handler=_identity_delete)
     return parser
 
 
@@ -139,8 +143,11 @@ def _change_lines(changes: list[Change]) -> list[str]:
     lines = [_change_line(change) for change in changes]
     counts = Counter((change.kind, change.type) for change in changes)
     for kind in RecordKind:
-        parts = [f"{counts[kind, kind_type]} {kind_type.value}" for kind_type in ChangeType]
-        shown = [part for part in parts if not part.startswith("0 ")]
+        shown = [
+            f"{count} {change_type.value}"
+            for change_type in ChangeType
+            if (count := counts[kind, change_type])
+        ]
         if shown:
             lines.append(f"{kind.value}: {', '.join(shown)}")
     return lines

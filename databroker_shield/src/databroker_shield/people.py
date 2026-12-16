@@ -1,6 +1,6 @@
 """Persons and their identities: email address, postal address or phone number.
 
-Values are parsed and normalized here, where they enter (R12). Nothing assumes
+Values are parsed and normalized here, where they enter. Nothing assumes
 a country: a postal address carries an ISO 3166-1 alpha-2 code, and a phone
 number must be given in international form. No other kind of identity exists,
 so birth dates or ID numbers cannot be stored.
@@ -74,9 +74,7 @@ class PostalAddress:
 type IdentityValue = Email | Phone | PostalAddress
 
 _VALUE_TYPES: dict[IdentityKind, type[IdentityValue]] = {
-    IdentityKind.EMAIL: Email,
-    IdentityKind.PHONE: Phone,
-    IdentityKind.POSTAL_ADDRESS: PostalAddress,
+    value_type.kind: value_type for value_type in (Email, Phone, PostalAddress)
 }
 _PHONE_SEPARATORS = str.maketrans("", "", " -./()")
 
@@ -185,12 +183,13 @@ def add_identity(
             return AddedIdentity(id=existing[0], created=False, warnings=())
         identity_id = conn.execute(
             "INSERT INTO identity (person_id, kind, value, normalized, status, created_at)"
-            " VALUES (?, ?, ?, ?, 'current', ?)",
+            " VALUES (?, ?, ?, ?, ?, ?)",
             (
                 person_id,
                 value.kind.value,
                 canonical_json(dataclasses.asdict(value)),
                 value.normalized,
+                IdentityStatus.CURRENT.value,
                 created_at,
             ),
         ).lastrowid
@@ -238,8 +237,8 @@ def _shared_email_warnings(
         return ()
     (others,) = conn.execute(
         "SELECT count(DISTINCT person_id) FROM identity"
-        " WHERE kind = 'email' AND normalized = ? AND person_id != ?",
-        (value.normalized, person_id),
+        " WHERE kind = ? AND normalized = ? AND person_id != ?",
+        (IdentityKind.EMAIL.value, value.normalized, person_id),
     ).fetchone()
     if not others:
         return ()

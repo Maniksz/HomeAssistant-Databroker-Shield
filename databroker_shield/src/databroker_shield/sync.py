@@ -37,6 +37,16 @@ class Change:
     """Each affected field as (old value, new value); absent is ``None``."""
 
 
+PLATFORM_SOURCE = "platform, read on its own pages"
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class Totals:
+    brokers: int
+    platforms: int
+    aliases: int
+
+
 def diff(current: Mapping[RecordKey, StoredRecord], snapshot: Snapshot) -> list[Change]:
     """Return the changes that turn ``current`` into ``snapshot``, ordered by kind and key.
 
@@ -63,16 +73,6 @@ def diff(current: Mapping[RecordKey, StoredRecord], snapshot: Snapshot) -> list[
             )
         )
     return changes
-
-
-PLATFORM_SOURCE = "platform, read on its own pages"
-
-
-@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
-class Totals:
-    brokers: int
-    platforms: int
-    aliases: int
 
 
 def count_totals(current: Mapping[RecordKey, StoredRecord]) -> Totals:
