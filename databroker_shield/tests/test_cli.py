@@ -84,6 +84,23 @@ class SyncCommandTest(CliTestCase):
         self.assertEqual(code, 0)
         self.assertIn('changed  broker  ca-1  "Acme"  fields: email', out)
 
+    def test_control_characters_from_upstream_are_shown_escaped(self) -> None:
+        folder = self.tmp / "hostile"
+        folder.mkdir()
+        (folder / "brokers.json").write_text(
+            '{"brokers": {"a\\u001b[2K\\rb":'
+            ' {"name": "x\\u001b]0;t\\u0007", "same_as": "z\\u001b"}}}'
+        )
+        (folder / "more_brokers.json").write_text('{"dead": {}, "found": {}, "left_out": {}}')
+
+        code, out, err = self.run_cli("sync", "--from-dir", str(folder))
+
+        self.assertEqual(code, 0)
+        self.assertIn('added  broker  a\\x1b[2K\\rb  "x\\x1b]0;t\\x07"', out)
+        self.assertIn("missing 'z\\x1b'", err)
+        for stream in (out, err):
+            self.assertFalse(any(char in stream for char in "\x1b\r\x07"))
+
     def test_truncated_file_exits_1_and_keeps_the_previous_state(self) -> None:
         """Covers R5."""
         self.sync("old")

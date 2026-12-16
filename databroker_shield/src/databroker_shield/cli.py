@@ -126,17 +126,28 @@ def _sync(args: argparse.Namespace, conn: sqlite3.Connection, env: _Env) -> int:
         now=env.clock(),
     )
     for (kind, key), reason in result.invalid.items():
-        print(f"warning: invalid {kind.value} entry {key!r} kept as stored: {reason}", file=env.err)
+        print(
+            _shown(f"warning: invalid {kind.value} entry {key!r} kept as stored: {reason}"),
+            file=env.err,
+        )
     for warning in result.warnings:
-        print(f"warning: {warning}", file=env.err)
+        print(_shown(f"warning: {warning}"), file=env.err)
     commit = f" (commit {files.commit_sha[:7]})" if files.commit_sha else ""
     print(f"Source: {files.source}{commit}", file=env.out)
     if not result.applied:
         print("Up to date: same upstream files as the last sync.", file=env.out)
     for line in _change_lines(result.changes):
-        print(line, file=env.out)
+        print(_shown(line), file=env.out)
     print(_totals_line(result.totals), file=env.out)
     return 0
+
+
+def _shown(text: str) -> str:
+    """Escape control characters so upstream text cannot steer the terminal."""
+    return "".join(
+        char if char.isprintable() else char.encode("unicode_escape").decode("ascii")
+        for char in text
+    )
 
 
 def _change_lines(changes: list[Change]) -> list[str]:
