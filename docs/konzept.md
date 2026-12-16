@@ -1,0 +1,95 @@
+# databroker-shield – Konzept
+
+Stand: 16.12.2026. Ergebnis des Brainstormings, noch kein Code.
+
+## Ziel
+
+Für mich, Freunde und Familie wissen, welche Firmen unsere Daten haben, und sie zum Löschen bringen. Danach soll sich niemand mehr darum kümmern müssen: Die App wird nur aktiv, wenn es einen neuen Nachweis gibt, und fragt nur, wenn eine Entscheidung nötig ist.
+
+Prüfbarer Endzustand: eine Liste aller Firmen, die Daten einer Person haben, mit Nachweis, Herkunft und Stand jedes Antrags.
+
+## Grundannahme
+
+In der EU gibt es keinen Index, in dem man nachschlagen kann, wer welche Daten hat. Auch Dienste wie Incogni scannen hier nicht, sondern schicken Anträge. **Der Antrag selbst ist der Scan.** Zusätzlich sammeln wir Nachweise aus eigenen Quellen.
+
+## Entscheidungen
+
+| Thema | Entscheidung |
+|---|---|
+| Plattform | Home-Assistant-App (früher „Add-on“) in der HA-OS-VM auf Proxmox. Ein Docker-Image, eigenes App-Repository. |
+| Ressourcen | HA-VM hat nur ca. 2 GB RAM: Python + SQLite, kein Headless-Browser, Texterkennung erst später und optional. |
+| HA-Anbindung | Zuerst ohne eigene Integration: Sensoren und Benachrichtigungen über die Core-API (`homeassistant_api: true`). Eine Integration (HACS) nur, wenn nötig. |
+| Oberfläche | Eigene Oberfläche über Ingress (Seitenleiste). Personen pro HA-Nutzer über `X-Remote-User-Id`. |
+| Nutzer | Ich, Freunde, Familie: Personen sind ab Scheibe 1 im Modell. |
+| Arbeits-Postfach | Ein eigenes Postfach sendet Anträge und liest Antworten. Start: neues Gmail-Konto mit App-Passwort über IMAP/SMTP. Das Postfach ist nur eine Einstellung, ein Wechsel (EU-Anbieter, INWX-Subdomain, eigener Server) kostet nichts. |
+| Schutz | Jede hinzugefügte Mailadresse wird geschützt, nach Bestätigung per Code. Die Adresse des Arbeits-Postfachs ist selbst geschützt und dient als Köder: Wer außer Brokern an sie schreibt, hat sie von einem Broker. |
+| Personendaten | Name (Pflicht), bestätigte Mailadressen (mind. eine), Postanschriften inkl. früherer (optional), Telefon (optional). Nie Geburtsdatum oder Ausweis. |
+| Datensparsamkeit | Die Postanschrift geht nur an Broker der Kategorie Adresshändler oder an Broker, die ausdrücklich danach fragen. Welches Feld an wen geht, entscheidet eine Stelle im Code. |
+| Auslöser | Ein neuer Nachweis. Optional ein monatlicher Lauf mit Mindestabstand pro Broker (Vorgabe 6 Monate, Warnung bei weniger), wegen Art. 12 Abs. 5 DSGVO („exzessiv“). |
+| Wiederholung | Fester Baustein: Jede Runde verweist auf die vorige (Datum, Aktenzeichen). Mit jedem Antrag geht ein Widerspruch nach Art. 21 mit. |
+| Broker-Liste | Aktualisiert sich selbst aus `brokers.json` und `more_brokers.json` von gary23w/f-ck_data_brokers (MIT). Eigener Kern, kein Wrapper um das Tool. Änderungen werden protokolliert. Ein neuer Broker wird gegen die Nachweise geprüft, nicht blind angeschrieben. |
+| Fortschritt | Das Dashboard zeigt pro Antrag den Stand: gesendet, beantwortet, Fristen, Eskalation. |
+
+## Nachweis-Quellen
+
+Passiv (es gehen keine Daten raus):
+1. Postfach-Abgleich: Absender-Domains gegen Broker-Domains, nur Absender und Datum, keine Inhalte.
+2. Alias-Leak: Mail an einen Alias von einem fremden Absender.
+3. Werbebrief: Nach Art. 14 DSGVO muss die Herkunft der Adresse drinstehen (Foto hochladen, später Texterkennung).
+4. Have I Been Pwned (kostenpflichtiger API-Schlüssel).
+
+Aktiv:
+1. Auskunft nach Art. 15: Die Antwort nennt die Herkunft (lit. g). Der Kette nachgehen, bis zur ursprünglichen Quelle.
+2. Antworten auf Löschanträge: „keine Daten“ heißt auch „nicht dort“.
+
+## Datenmodell
+
+Siehe auch [Glossar](glossar.md).
+
+| Objekt | Wichtigste Felder |
+|---|---|
+| Person | Name, HA-Nutzer (wer sie sieht) |
+| Identität | Person, Art (Mail, Postanschrift, Telefon), Wert, bestätigt am, aktuell oder früher |
+| Broker | Name, Domains, Kontakt (Mail oder Formular), Kategorie, Regionen, zuletzt gesehen, entfernt am |
+| Nachweis | Identität, Broker, Quelle, Datum, Stärke |
+| Antrag | Person, Broker, Runde, vorige Runde, Auslöser, Status, Frist, Aktenzeichen |
+| Ereignis | Antrag, Zeitpunkt, Art |
+| Herkunft | Broker A hat die Daten von Broker B, laut Auskunft nach Art. 15 |
+
+Status eines Antrags (nur diese Übergänge sind erlaubt):
+
+```
+Entwurf → freigegeben → gesendet → Eingang bestätigt → Ergebnis
+Ergebnis: gelöscht | keine Daten | Formular | Ausweis verlangt | abgelehnt
+ohne Antwort nach 1 Monat: Erinnerung → letzte Frist → Beschwerde
+```
+
+## Scheiben
+
+Jede Scheibe endet in einem prüfbaren Zustand.
+
+| # | Scheibe | Prüfbar durch |
+|---|---|---|
+| 1 | Datenmodell (Broker, Person, Identität) und Broker-Abgleich in SQLite | Anzahl Broker und Änderungsprotokoll stimmen |
+| 2 | Postfach-Scan, nur lesend | Test gegen nachgebauten IMAP-Server findet eine bekannte Broker-Mail |
+| 3 | App aus der Vorlage `home-assistant/apps-example`, lokal unter `local_apps` | App startet in HA |
+| 4 | Ingress-Oberfläche: Postfach einrichten (Verbindungstest), Personen pro HA-Nutzer | Personen sind nur für ihren HA-Nutzer sichtbar |
+| 5 | Sensoren und Handy-Benachrichtigungen über die Core-API | Sensor „X Broker haben dich“, Knopf löst einen Entwurf aus |
+| 6 | Versand und Antworten (Art. 15, 17, 21), Antworten erkennen | Ende-zu-Ende-Test mit dem echten Gmail-Konto |
+| 7 | Ausbau: Alias-Leaks, monatlicher Modus, Herkunftsketten, ggf. Integration | je Baustein |
+
+## Vorgaben aus der offiziellen App-Doku
+
+Quelle: https://contributors.home-assistant.io/apps/
+
+- Basis-Image `ghcr.io/home-assistant/base-python` mit fester Version, nur `amd64`.
+- Daten unter `/data` (sind in HA-Backups enthalten), Caches per `backup_exclude` ausnehmen.
+- Ingress: nur Anfragen von `172.30.32.2` annehmen, relative URLs, `homeassistant: "2026.12.0"` für `X-Forwarded-Prefix`.
+- Ziel Sicherheitsstufe 8: Ingress, eigenes AppArmor-Profil, keine offenen Ports, kein Host-Netzwerk.
+- Optionen nur für Grundeinstellungen (Typ `password` für das App-Passwort). Personen und Adressen liegen in der eigenen Datenbank.
+
+## Offen
+
+- Anmeldung von Freunden ohne HA-Zugang: nur per E-Mail (Einladung, Code, Freigabe per Mail) oder mit Link von außen.
+- Nachweis, dass eine gesuchte Adresse zum Antragsteller gehört, wenn der Antrag vom Arbeits-Postfach kommt (Art. 12 Abs. 6).
+- Ob die automatische Erkennung (Discovery) auch mit einer eigenen HACS-Integration funktioniert.
