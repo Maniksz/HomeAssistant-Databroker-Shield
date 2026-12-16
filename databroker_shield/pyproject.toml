@@ -28,6 +28,8 @@ source = ["databroker_shield"]
 [tool.ruff]
 line-length = 100
 target-version = "py314"
+# Upstream copies are test data: never lint or reformat them.
+extend-exclude = ["tests/fixtures"]
 
 [tool.ruff.lint]
 select = ["E", "F", "B", "UP", "C901"]
