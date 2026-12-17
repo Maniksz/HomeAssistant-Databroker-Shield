@@ -24,6 +24,7 @@ TABLES = (
     "identity",
     "person_region",
     "evidence",
+    "request",
 )
 
 
@@ -72,13 +73,13 @@ class StoreTestCase(unittest.TestCase):
 
 
 class SchemaTest(StoreTestCase):
-    def test_fresh_database_has_version_four_and_foreign_keys(self) -> None:
-        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone(), (4,))
+    def test_fresh_database_has_version_five_and_foreign_keys(self) -> None:
+        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone(), (5,))
         self.assertEqual(self.conn.execute("PRAGMA foreign_keys").fetchone(), (1,))
         self.assertEqual(self.conn.execute("PRAGMA journal_mode").fetchone(), ("wal",))
 
     def test_database_from_newer_code_is_refused_and_untouched(self) -> None:
-        self.conn.execute("PRAGMA user_version = 5")
+        self.conn.execute("PRAGMA user_version = 6")
         self.conn.close()
         before = self.path.read_bytes()
 
@@ -92,7 +93,7 @@ class SchemaTest(StoreTestCase):
         self.conn.close()
 
         with closing(store.connect(self.path)) as reopened:
-            self.assertEqual(reopened.execute("PRAGMA user_version").fetchone(), (4,))
+            self.assertEqual(reopened.execute("PRAGMA user_version").fetchone(), (5,))
             self.assertEqual(reopened.execute("SELECT count(*) FROM sync_run").fetchone(), (1,))
 
 
@@ -126,7 +127,7 @@ class UpgradeTest(unittest.TestCase):
 
     def test_slice_one_database_is_migrated_and_keeps_its_rows(self) -> None:
         with closing(store.connect(self.path)) as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (4,))
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (5,))
             self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
             rows = {
                 table: conn.execute(f"SELECT * FROM {table}").fetchall() for table in TABLES[:5]
@@ -175,7 +176,7 @@ class UpgradeFromTwoTest(unittest.TestCase):
                 }
 
             with closing(store.connect(path)) as conn:
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (4,))
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (5,))
                 after = {
                     table: conn.execute(f"SELECT * FROM {table}").fetchall() for table in TABLES[:6]
                 }
@@ -198,7 +199,7 @@ class UpgradeFromThreeTest(unittest.TestCase):
 
     def test_person_keeps_its_row_and_has_no_owner(self) -> None:
         with closing(store.connect(self.path)) as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (4,))
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (5,))
             self.assertEqual(
                 conn.execute("SELECT * FROM person").fetchall(),
                 [(1, "Alex Example", "2026-12-01T09:00:00+00:00", None)],
@@ -211,6 +212,112 @@ class UpgradeFromThreeTest(unittest.TestCase):
                     conn.execute("UPDATE person SET owner_user_id = ?", (blank,))
             conn.execute("UPDATE person SET owner_user_id = 'a'")
             self.assertEqual(conn.execute("SELECT owner_user_id FROM person").fetchone(), ("a",))
+
+
+class UpgradeFromFourTest(unittest.TestCase):
+    """A database written by Slice 4 (schema version 4) gains an empty request table."""
+
+    def test_persons_identities_and_regions_survive_and_no_request_exists(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "slice4.sqlite3"
+            with closing(sqlite3.connect(path, autocommit=True)) as v4:
+                v4.executescript("".join(store._MIGRATIONS[:4]))
+                v4.execute("PRAGMA user_version = 4")
+                v4.executescript(
+                    """
+                    INSERT INTO person VALUES (1, 'Erika Muster', '2026-12-01T09:00:00+00:00',
+                        'user-a');
+                    INSERT INTO identity VALUES (1, 1, 'email', 'erika@example.org',
+                        'erika@example.org', 'current', NULL, '2026-12-01T09:00:00+00:00');
+                    INSERT INTO person_region VALUES (1, 'eu', '2026-12-01T09:00:00+00:00');
+                    """
+                )
+                before = {
+                    table: v4.execute(f"SELECT * FROM {table}").fetchall()
+                    for table in ("person", "identity", "person_region")
+                }
+
+            with closing(store.connect(path)) as conn:
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (5,))
+                after = {
+                    table: conn.execute(f"SELECT * FROM {table}").fetchall()
+                    for table in ("person", "identity", "person_region")
+                }
+                self.assertEqual(after, before)
+                self.assertEqual(conn.execute("SELECT * FROM request").fetchall(), [])
+
+
+class RequestTableTest(StoreTestCase):
+    """The request table holds only manual first-round drafts (Slice 5 KTD8)."""
+
+    VALID = {
+        "broker_key": "ca-1000",
+        "law": "gdpr",
+        "basis": "statutory",
+        "regions": '["eu"]',
+        "round": 1,
+        "previous_id": None,
+        "trigger": "manual",
+        "status": "draft",
+        "created_at": "2026-12-17T09:00:00+00:00",
+    }
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.person_id = people.add_person(self.conn, "Erika Muster", now=NOW)
+
+    def insert(self, **changes) -> int:
+        row = {"person_id": self.person_id} | self.VALID | changes
+        columns = ", ".join(row)
+        marks = ", ".join(f":{name}" for name in row)
+        return self.conn.execute(f"INSERT INTO request ({columns}) VALUES ({marks})", row).lastrowid
+
+    def test_a_manual_first_round_draft_is_stored(self) -> None:
+        request_id = self.insert()
+
+        self.assertEqual(
+            self.conn.execute("SELECT * FROM request").fetchall(),
+            [(request_id, self.person_id, *list(self.VALID.values()))],
+        )
+
+    def test_rows_this_slice_cannot_create_fail_on_the_checks(self) -> None:
+        earlier = self.insert()
+        cases = {
+            "status sent": {"status": "sent"},
+            "trigger evidence": {"trigger": "evidence"},
+            "basis unknown_region": {"basis": "unknown_region"},
+            "round 2 without previous_id": {"round": 2},
+            "round 1 with previous_id": {"previous_id": earlier},
+        }
+        for name, changes in cases.items():
+            with (
+                self.subTest(name),
+                self.assertRaisesRegex(sqlite3.IntegrityError, "^CHECK constraint failed"),
+            ):
+                self.insert(broker_key=f"other-{name}", **changes)
+
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM request").fetchone(), (1,))
+
+    def test_a_later_round_names_its_previous_request(self) -> None:
+        earlier = self.insert()
+
+        self.insert(broker_key="ca-1001", round=2, previous_id=earlier)
+
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM request").fetchone(), (2,))
+
+    def test_a_second_open_draft_for_the_same_broker_and_law_is_refused(self) -> None:
+        self.insert()
+
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "^UNIQUE constraint failed"):
+            self.insert(regions='["eu","uk"]')
+        self.insert(law="ccpa", regions='["california"]')
+
+    def test_deleting_the_person_deletes_their_requests(self) -> None:
+        self.insert()
+
+        people.delete_person(self.conn, self.person_id)
+
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM request").fetchone(), (0,))
 
 
 class SyncTest(StoreTestCase):

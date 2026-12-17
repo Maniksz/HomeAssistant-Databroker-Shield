@@ -145,6 +145,29 @@ _MIGRATIONS = (
     ALTER TABLE person ADD COLUMN owner_user_id TEXT
         CHECK (owner_user_id IS NULL OR length(trim(owner_user_id)) > 0);
     """,
+    # Requests to brokers. The lists allow only what Slice 5 creates, a manual draft;
+    # Slice 6 rebuilds the table to widen them. broker_key is no foreign key, as in
+    # evidence. person is left alone: rebuilding it here would cascade-delete its rows.
+    """
+    CREATE TABLE request (
+        id INTEGER PRIMARY KEY,
+        person_id INTEGER NOT NULL REFERENCES person (id) ON DELETE CASCADE,
+        broker_key TEXT NOT NULL,
+        law TEXT NOT NULL,
+        basis TEXT NOT NULL CHECK (basis IN ('statutory', 'voluntary')),
+        regions TEXT NOT NULL,
+        round INTEGER NOT NULL,
+        previous_id INTEGER REFERENCES request (id),
+        trigger TEXT NOT NULL CHECK (trigger IN ('manual')),
+        status TEXT NOT NULL CHECK (status IN ('draft')),
+        created_at TEXT NOT NULL,
+        CHECK ((round = 1) = (previous_id IS NULL))
+    ) STRICT;
+
+    -- One open draft per person, broker and law: a second press inserts nothing.
+    CREATE UNIQUE INDEX request_open_draft ON request (person_id, broker_key, law)
+        WHERE status = 'draft';
+    """,
 )
 
 _RECORD_WRITES = {
