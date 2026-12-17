@@ -24,7 +24,7 @@ execution: code
   - add JavaScript, a third-party runtime dependency, or a font or asset loaded from the internet;
   - put a real mailbox address, a real password or household data anywhere in the repository;
   - touch the untracked server-migration files in the repo root, or push.
-- **Who finishes:** Claude implements U1–U8 via `ce-work` on branch `feat/slice-1-broker-sync`, including the Docker smoke run. The user rebuilds the app in Home Assistant and runs the two-user check (AE5); the human steps are listed in Definition of Done. Nothing is pushed.
+- **Who finishes:** Implemented U1–U8 via `ce-work` on branch `feat/slice-1-broker-sync`, including the Docker smoke run. The user rebuilds the app in Home Assistant and runs the two-user check (AE5); the human steps are listed in Definition of Done. Nothing is pushed.
 
 ---
 

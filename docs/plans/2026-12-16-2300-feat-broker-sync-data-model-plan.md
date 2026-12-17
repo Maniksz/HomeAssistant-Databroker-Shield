@@ -16,7 +16,7 @@ execution: code
 - **Authority:** the user's messages beat this plan. Inside the plan, Requirements (R) win on behaviour, Key Technical Decisions (KTD) win on mechanism, and units follow both. `docs/konzept.md` holds product intent for later slices.
 - **Execution profile:** `ce-work`, strictly ub-mode: data shape first, failing test first, pure core, one small commit per unit with why, what and proof. Stage files by explicit path only.
 - **Stop conditions:** stop and ask when work would send mail, open a mailbox, add a runtime dependency, or touch the untracked server-migration files in the repo root. Also stop when the upstream data path no longer resolves.
-- **Who finishes:** Claude implements via `ce-work`. The user reviews. Nothing is pushed without the user asking.
+- **Who finishes:** Implemented via `ce-work`. The user reviews. Nothing is pushed without the user asking.
 
 ---
 

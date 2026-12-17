@@ -23,7 +23,7 @@ execution: code
   - create drafts for a region outside the first build-out (EU and US);
   - put a real mailbox address, a real password or household data anywhere in the repository;
   - touch the untracked `*.sh`, `umzug-*.md` or `.impeccable/` in the repo root, or push.
-- **Who finishes:** Claude implements U1–U8 via `ce-work` on branch `feat/slice-1-broker-sync`, including the Docker smoke run. The user rebuilds the app in Home Assistant, sets the notify entity and runs the human checks in Definition of Done. Nothing is pushed.
+- **Who finishes:** Implemented U1–U8 via `ce-work` on branch `feat/slice-1-broker-sync`, including the Docker smoke run. The user rebuilds the app in Home Assistant, sets the notify entity and runs the human checks in Definition of Done. Nothing is pushed.
 
 ---
 

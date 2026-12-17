@@ -23,7 +23,7 @@ execution: code
   - put a real mailbox address, a real password or household data anywhere in the repository;
   - pick a licence for the repository;
   - touch the untracked server-migration files in the repo root, or push.
-- **Who finishes:** Claude implements U1–U6 via `ce-work` on branch `feat/slice-1-broker-sync`, including the local Docker smoke run. The user performs the install into the Home Assistant VM by following `docs/installation.md` (human steps listed in Definition of Done). Nothing is pushed without the user asking.
+- **Who finishes:** Implemented U1–U6 via `ce-work` on branch `feat/slice-1-broker-sync`, including the local Docker smoke run. The user performs the install into the Home Assistant VM by following `docs/installation.md` (human steps listed in Definition of Done). Nothing is pushed without the user asking.
 
 ---
 

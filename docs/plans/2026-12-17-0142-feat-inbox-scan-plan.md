@@ -23,7 +23,7 @@ execution: code
   - add a runtime dependency;
   - put a real mailbox address or a real password anywhere in the repository;
   - touch the untracked server-migration files in the repo root.
-- **Who finishes:** Claude implements via `ce-work` on top of branch `feat/slice-1-broker-sync`. The user reviews. Nothing is pushed without the user asking.
+- **Who finishes:** Implemented via `ce-work` on top of branch `feat/slice-1-broker-sync`. The user reviews. Nothing is pushed without the user asking.
 
 ---
 
