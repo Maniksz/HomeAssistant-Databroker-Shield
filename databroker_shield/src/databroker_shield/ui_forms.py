@@ -211,6 +211,11 @@ def _pairs_or_none(body: bytes) -> list[tuple[str, str]] | None:
         return None
 
 
+def posted_values(fields: Mapping[str, str]) -> dict[str, str]:
+    """Every posted field except the token, to show a refused form again."""
+    return {name: value for name, value in fields.items() if name != Field.TOKEN}
+
+
 def parse_command(
     form: Form, fields: Mapping[str, str], *, listed: Collection[str]
 ) -> Command | FormErrors:
@@ -221,9 +226,11 @@ def parse_command(
     reader = _Reader(fields, listed)
     command = _PARSERS[form](reader)
     if command is None:
-        values = {name: value for name, value in fields.items() if name != Field.TOKEN}
         return FormErrors(
-            form=form, person_id=reader.person_id, values=values, errors=reader.errors
+            form=form,
+            person_id=reader.person_id,
+            values=posted_values(fields),
+            errors=reader.errors,
         )
     return command
 

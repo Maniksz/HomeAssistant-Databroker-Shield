@@ -118,7 +118,7 @@ _VALUE_TYPES: dict[IdentityKind, type[IdentityValue]] = {
 _PHONE_SEPARATORS = str.maketrans("", "", " -./()")
 # HA uses 32 lowercase hex characters; the wider rule keeps a future format working.
 _HA_USER_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
-_USER_HEADER = "X-Remote-User-Id"
+USER_HEADER = "X-Remote-User-Id"
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -249,10 +249,10 @@ def parse_ha_user(values: Sequence[str]) -> HaUser:
     The message never repeats the value.
     """
     if len(values) != 1:
-        raise InvalidValue(f"{_USER_HEADER} must occur exactly once")
+        raise InvalidValue(f"{USER_HEADER} must occur exactly once")
     (text,) = values
     if not _HA_USER_ID.fullmatch(text):
-        raise InvalidValue(f"{_USER_HEADER} is not a valid HA user ID")
+        raise InvalidValue(f"{USER_HEADER} is not a valid HA user ID")
     return HaUser(id=text)
 
 
@@ -339,7 +339,7 @@ def add_region(conn: sqlite3.Connection, person_id: int, code_text: str, *, now:
     added_at = utc_iso(now)
     with transaction(conn):
         _require_person(conn, person_id)
-        places = _listed_codes(conn)
+        places = listed_codes(conn)
         if not places:
             raise LookupError("no legal regions known yet; run sync first")
         if region.code not in places:
@@ -484,7 +484,7 @@ def add_owned_region(
     added_at = utc_iso(now)
     with transaction(conn):
         _require_owned_person(conn, owner, person_id)
-        if region.code not in _listed_codes(conn):
+        if region.code not in listed_codes(conn):
             raise UnlistedRegion(region.code)
         return _insert_region(conn, person_id, region.code, added_at)
 
@@ -561,7 +561,8 @@ def _shared_email_warnings(
     return (f"{value.address} is also stored for {others} other person(s)",)
 
 
-def _listed_codes(conn: sqlite3.Connection) -> frozenset[str]:
+def listed_codes(conn: sqlite3.Connection) -> frozenset[str]:
+    """The codes of every place upstream lists; empty before the first sync."""
     return frozenset(place.code for place in listed_places(conn))
 
 

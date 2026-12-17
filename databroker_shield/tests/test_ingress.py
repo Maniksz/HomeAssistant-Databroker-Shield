@@ -23,7 +23,8 @@ from databroker_shield.people import HaUser
 from databroker_shield.settings import MailboxSettings, Secret
 from databroker_shield.ui_forms import Form, mint_token
 from databroker_shield.ui_text import Banner, FixedPage, Notice
-from tests.imap_fake import Behaviour, FakeFolder, FakeImapServer, plain_imap
+from tests.imap_fake import Behaviour, FakeFolder, FakeImapServer
+from tests.test_mailbox_check import Clock, Connector
 from tests.test_ui_pages import Parsed
 
 NOW = datetime(2026, 12, 17, 9, 0, tzinfo=UTC)
@@ -76,25 +77,6 @@ def split_raw(raw: bytes) -> tuple[str, dict[str, str], bytes]:
     head, _, body = raw.partition(b"\r\n\r\n")
     status_line, *lines = head.decode("latin-1").split("\r\n")
     return status_line, dict(line.split(": ", 1) for line in lines), body
-
-
-class Clock:
-    def __init__(self) -> None:
-        self.now = NOW
-
-    def __call__(self) -> datetime:
-        return self.now
-
-
-class Connector:
-    """An IMAP factory that counts its connections."""
-
-    def __init__(self) -> None:
-        self.calls = 0
-
-    def __call__(self, host: str, port: int):
-        self.calls += 1
-        return plain_imap(host, port)
 
 
 class PanelTestCase(unittest.TestCase):

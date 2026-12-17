@@ -12,8 +12,7 @@ import html
 from collections.abc import Callable, Iterable, Mapping
 
 from databroker_shield import ui_text
-from databroker_shield.imap_client import MailboxFailure
-from databroker_shield.mailbox_check import COOLDOWN, Failed, LastCheck
+from databroker_shield.mailbox_check import COOLDOWN, LOGIN_REFUSED, LastCheck
 from databroker_shield.people import (
     Email,
     HaUser,
@@ -257,6 +256,7 @@ def _text_field(
     field_id = f"{prefix}-{field}"
     error = refill.errors.get(field)
     error_id = f"{field_id}-error"
+    limit = FIELD_LIMITS.get(field)
     return _el(
         "div",
         _label(field_id, label),
@@ -266,13 +266,13 @@ def _text_field(
             type="text",
             name=field,
             value=refill.values.get(field),
-            maxlength=FIELD_LIMITS.get(field),
+            maxlength=limit,
             inputmode=inputmode,
             required=True,
             aria_invalid=error and "true",
             aria_describedby=error and error_id,
         ),
-        _field_error(error_id, error, FIELD_LIMITS.get(field)),
+        _field_error(error_id, error, limit),
         None if hint is None else _el("p", hint, class_="hint"),
         class_="field",
     )
@@ -554,9 +554,6 @@ def _delete_section(view: PersonView) -> Markup:
     return _card(ui_text.DELETE_PERSON_HEADING, _el("p", ui_text.DELETE_PERSON_TEXT), form)
 
 
-_LOGIN_REFUSED = Failed(category=MailboxFailure.LOGIN)
-
-
 def mailbox_page(view: MailboxView) -> bytes:
     """The mailbox status from the last app start, the last test result and the test button."""
     return _document(
@@ -587,7 +584,7 @@ def _test(view: MailboxView) -> Node:
     last = view.last
     if last is None:
         return _el("p", ui_text.NO_TEST_YET), _test_form(view)
-    blocked = last.outcome == _LOGIN_REFUSED
+    blocked = last.outcome == LOGIN_REFUSED
     cooling = view.notice is Notice.COOLING
     return (
         _el("p", ui_text.last_test(last.at)),

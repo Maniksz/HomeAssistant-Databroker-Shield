@@ -57,6 +57,7 @@ from databroker_shield.ui_forms import (
     form_for_path,
     parse_command,
     parse_row_id,
+    posted_values,
 )
 from databroker_shield.ui_pages import MailboxView, OverviewView, PersonView, form_tokens
 from databroker_shield.ui_text import Banner, FixedPage, Notice
@@ -64,7 +65,6 @@ from databroker_shield.ui_text import Banner, FixedPage, Notice
 _HTML = "text/html; charset=utf-8"
 _CSS = "text/css; charset=utf-8"
 _FORM_TYPE = "application/x-www-form-urlencoded"
-_USER_HEADER = "X-Remote-User-Id"
 _POLICY_HEADERS = (
     (
         "Content-Security-Policy",
@@ -244,7 +244,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 def _user(headers: Message) -> HaUser | None:
     try:
-        return people.parse_ha_user(headers.get_all(_USER_HEADER, []))
+        return people.parse_ha_user(headers.get_all(people.USER_HEADER, []))
     except people.InvalidValue:
         return None
 
@@ -284,7 +284,7 @@ def _submit(
     conn: sqlite3.Connection, panel: Panel, user: HaUser, form: Form, fields: Mapping[str, str]
 ) -> Answer:
     """Parse and carry out one form: redirect, or the page again with why it was not done."""
-    listed = {place.code for place in people.listed_places(conn)}
+    listed = people.listed_codes(conn)
     command = parse_command(form, fields, listed=listed)
     if isinstance(command, FormErrors):
         page = _form_page(conn, panel.key, user, command.person_id, refill=command)
@@ -299,11 +299,10 @@ def _submit(
     except sqlite3.OperationalError as error:
         if not _is_busy(error):
             raise
-        values = {name: value for name, value in fields.items() if name != Field.TOKEN}
         refill = FormErrors(
             form=form,
             person_id=parse_row_id(fields.get(Field.PERSON)),
-            values=values,
+            values=posted_values(fields),
             errors={},
         )
         page = _form_page(

@@ -70,7 +70,8 @@ type CheckOutcome = Ok | Failed | Unexpected
 type Refusal = NotConfigured | Busy | BlockedUntilRestart | CoolingDown
 type CheckAnswer = CheckOutcome | Refusal
 
-_LOGIN_REFUSED = Failed(category=MailboxFailure.LOGIN)
+LOGIN_REFUSED = Failed(category=MailboxFailure.LOGIN)
+"""The outcome that blocks every further test until the app restarts."""
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -126,7 +127,7 @@ class MailboxCheck:
 def _refusal(last: LastCheck | None, now: datetime) -> Refusal | None:
     if last is None:
         return None
-    if last.outcome == _LOGIN_REFUSED:
+    if last.outcome == LOGIN_REFUSED:
         return BlockedUntilRestart()
     until = last.at + COOLDOWN
     if now < until:

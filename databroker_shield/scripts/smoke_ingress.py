@@ -276,7 +276,7 @@ def ae4_last_mail(proxy: Proxy, user_a: str, person: int, identity: int) -> byte
     return after.body
 
 
-def ae1_cli_person_hidden(proxy: Proxy, users: list[str], cli_person: int, cli_name: str) -> None:
+def ae2_cli_person_hidden(proxy: Proxy, users: list[str], cli_person: int, cli_name: str) -> None:
     no_user = proxy.get(None, "./")
     text = no_user.page().text
     check(no_user.status == 403 and NO_USER_HEADING in text, "no no-user page without header")
@@ -374,14 +374,14 @@ def no_value_in_urls(proxy: Proxy, typed: list[str]) -> None:
 
 def checks(proxy: Proxy, args: argparse.Namespace) -> None:
     users = [args.user_a, args.user_b]
-    ae1_cli_person_hidden(proxy, users, args.cli_person, args.cli_name)
+    ae2_cli_person_hidden(proxy, users, args.cli_person, args.cli_name)
     person, identity = ae1_owner_adds(proxy, args.user_a)
     before = ae4_last_mail(proxy, args.user_a, person, identity)
     ae1_other_user(proxy, args.user_b, person, identity)
     after = proxy.get(args.user_a, f"person?id={person}")
     check(after.body == before, "AE1: A's person page changed after B's requests")
     ok("AE1: A's person is unchanged")
-    ae1_cli_person_hidden(proxy, users, args.cli_person, args.cli_name)
+    ae2_cli_person_hidden(proxy, users, args.cli_person, args.cli_name)
     ae3_mailbox_test(proxy, args.user_a)
     typed = [ERIKA_NAME, ERIKA_MAIL, ERIKA_PHONE, MAX_NAME, MAX_MAIL, B_PHONE, proxy.sentinel]
     no_value_in_urls(proxy, typed)
