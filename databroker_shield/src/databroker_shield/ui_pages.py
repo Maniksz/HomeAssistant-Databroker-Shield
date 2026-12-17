@@ -681,7 +681,7 @@ def _region_picker(view: PersonView) -> Markup:
     field = _el(
         "div",
         _label(field_id, ui_text.REGION_LABEL),
-        select,
+        _el("div", select, class_="select-field"),
         _field_error(error_id, error),
         class_="field",
     )

@@ -589,6 +589,33 @@ select {
   background-color: var(--field);
 }
 
+/*
+ * ha-select: HA's own arrow instead of the system's. The page may load no image, so the
+ * arrow is a pseudo-element on a wrapper; it lets clicks through to the select.
+ */
+select {
+  appearance: none;
+  padding-right: 48px;
+  cursor: pointer;
+}
+
+.select-field {
+  position: relative;
+}
+
+.select-field::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  right: 20px;
+  border-top: 5px solid;
+  border-right: 5px solid transparent;
+  border-left: 5px solid transparent;
+  transform: translateY(-50%);
+  pointer-events: none;
+  color: var(--muted);
+}
+
 input[type="radio"],
 input[type="checkbox"] {
   width: 18px;

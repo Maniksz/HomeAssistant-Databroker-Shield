@@ -525,7 +525,8 @@ class PersonPageTest(unittest.TestCase):
                 "erika@example.orgMail-Adresseaktuellunbestätigt – noch nicht geschützt"
                 "Als veraltet markierenLöschen",
                 "+15550100123TelefonnummerveraltetAls aktuell markierenLöschen",
-                "Musterweg 1, 12345 Musterstadt, DEPostanschriftaktuellAls veraltet markierenLöschen",
+                "Musterweg 1, 12345 Musterstadt, DE"
+                "PostanschriftaktuellAls veraltet markierenLöschen",
             ],
         )
         (contacts,) = [s for s in parsed.by_tag("section") if s.text.startswith("Kontaktdaten")]
@@ -886,10 +887,7 @@ class PersonPageTest(unittest.TestCase):
         # reaches a button behind the scrim; the box holds the whole dialog.
         (box,) = parsed.by_class("dialog-box")
         self.assertEqual(box.text, dialog.text)
-        rules = {
-            r["selector"].split("*/")[-1].strip(): declarations(r["body"])
-            for r in _RULE.finditer(STYLE)
-        }
+        rules = style_rules()
         cover = rules[".dialog:popover-open"]
         self.assertEqual((cover["position"], cover["inset"]), ("fixed", "0"))
         self.assertEqual((cover["width"], cover["height"]), ("100%", "100%"))
@@ -1388,6 +1386,14 @@ SURFACES = ("--bg", "--card")
 """The backgrounds text without its own background sits on: the page and a card."""
 
 
+def style_rules() -> dict[str, dict[str, str]]:
+    """Each rule's declarations by its selector, without the comment before it."""
+    return {
+        rule["selector"].split("*/")[-1].strip(): declarations(rule["body"])
+        for rule in _RULE.finditer(STYLE)
+    }
+
+
 def declarations(body: str) -> dict[str, str]:
     pairs = (part.split(":", 1) for part in body.split(";") if ":" in part)
     return {name.strip(): value.strip() for name, value in pairs}
@@ -1502,9 +1508,7 @@ class StyleSheetTest(unittest.TestCase):
         self.assertRegex(STYLE, r"font-family: Roboto, ")
 
     def test_ha_shapes(self) -> None:
-        rules = {
-            rule["selector"].strip(): declarations(rule["body"]) for rule in _RULE.finditer(STYLE)
-        }
+        rules = style_rules()
         # ha-card: 12px corners, a divider border, no shadow.
         self.assertEqual(rules[".card"]["border-radius"], "12px")
         self.assertEqual(rules[".card"]["border"], "1px solid var(--border)")
@@ -1523,6 +1527,14 @@ class StyleSheetTest(unittest.TestCase):
         self.assertEqual(field["background-color"], "var(--field)")
         self.assertEqual(field["border-bottom"], "1px solid var(--field-line)")
         self.assertEqual(field["border-radius"], "4px 4px 0 0")
+        # ha-select: the system arrow gives way to HA's own, drawn beside the value; the
+        # select keeps room for it and the arrow lets clicks through to the select.
+        self.assertEqual(rules["select"]["appearance"], "none")
+        self.assertEqual(rules["select"]["padding-right"], "48px")
+        arrow = rules[".select-field::after"]
+        self.assertEqual(arrow["pointer-events"], "none")
+        self.assertEqual(arrow["position"], "absolute")
+        self.assertEqual(rules[".select-field"]["position"], "relative")
 
     def test_spacing_stays_on_the_4px_grid(self) -> None:
         spacing = {"margin", "padding", "gap", "row-gap", "column-gap"}
@@ -1688,6 +1700,7 @@ class OutlineTest(unittest.TestCase):
                 "div.field",
                 "label",
                 "span.required",
+                "div.select-field",
                 "select",
                 "option",
                 "option",
