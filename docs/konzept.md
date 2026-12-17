@@ -1,10 +1,10 @@
 # databroker-shield – Konzept
 
-Stand: 17.12.2026. Ergebnis des Brainstormings. Gebaut sind Scheibe 1 (Broker-Abgleich, Personen und Identitäten, Kommandozeile), Scheibe 1b (Rechtsregionen), Scheibe 2 (Postfach-Scan), Scheibe 3 (Home-Assistant-App im Dauerbetrieb) und Scheibe 4 (Ingress-Oberfläche mit Personen pro HA-Nutzer und Verbindungstest). Die Installation in Home Assistant macht ein Mensch nach [installation.md](installation.md).
+Stand: 17.12.2026. Ergebnis des Brainstormings. Gebaut sind Scheibe 1 (Broker-Abgleich, Personen und Identitäten, Kommandozeile), Scheibe 1b (Rechtsregionen), Scheibe 2 (Postfach-Scan), Scheibe 3 (Home-Assistant-App im Dauerbetrieb), Scheibe 4 (Ingress-Oberfläche mit Personen pro HA-Nutzer und Verbindungstest) und Scheibe 5 (Sensoren, Benachrichtigungen und Antrags-Entwürfe). Die Installation in Home Assistant macht ein Mensch nach [installation.md](installation.md).
 
 ## Ziel
 
-Für mich, Freunde und Familie wissen, welche Firmen unsere Daten haben, und sie zum Löschen bringen. Danach soll sich niemand mehr darum kümmern müssen: Die App wird nur aktiv, wenn es einen neuen Nachweis gibt, und fragt nur, wenn eine Entscheidung nötig ist.
+Für mich, Freunde und Familie wissen, welche Firmen unsere Daten haben, und sie zum Löschen bringen. Danach soll sich niemand mehr darum kümmern müssen, und die App fragt nur, wenn eine Entscheidung nötig ist. Entwürfe für Anträge entstehen auf zwei Wegen: von Hand oder periodisch für jeden Broker, der für eine Person gilt (Scheibe 5 baut den Knopf von Hand), und ausgelöst durch einen neuen Nachweis. Gesendet wird immer erst nach Freigabe (Scheibe 6), und der Mindestabstand pro Broker gilt immer.
 
 Prüfbarer Endzustand: eine Liste aller Firmen, die Daten einer Person haben, mit Nachweis, Herkunft und Stand jedes Antrags.
 
@@ -16,21 +16,22 @@ In der EU gibt es keinen Index, in dem man nachschlagen kann, wer welche Daten h
 
 | Thema | Entscheidung |
 |---|---|
-| Plattform | Home-Assistant-App (früher „Add-on“) in der HA-OS-VM auf Proxmox. Ein Docker-Image, eigenes App-Repository. Von Anfang an so gebaut, dass andere das Repository einbinden können: keine Haushaltsdaten und keine Ländervorgaben im Code, Upstream-Quelle einstellbar. |
+| Plattform | Home-Assistant-App (früher „Add-on“) in der HA-OS-VM auf Proxmox. Ein Docker-Image, eigenes App-Repository. Von Anfang an so gebaut, dass andere das Repository einbinden können: keine Haushaltsdaten und keine Ländervorgaben im Code, Upstream-Quelle einstellbar, nach den offiziellen Richtlinien für HA-Apps. Zur Laufzeit nur Python 3.14 mit der Standardbibliothek; Code englisch, Dokumentation deutsch. |
 | Ressourcen | HA-VM hat nur ca. 2 GB RAM: Python + SQLite, kein Headless-Browser, Texterkennung erst später und optional. |
-| HA-Anbindung | Zuerst ohne eigene Integration: Sensoren und Benachrichtigungen über die Core-API (`homeassistant_api: true`). Eine Integration (HACS) nur, wenn nötig. |
+| HA-Anbindung | Ohne eigene Integration: Sensoren und Benachrichtigungen über die Core-API (`homeassistant_api: true`), über den Proxy des Supervisors (`http://supervisor/core/api`) mit dem Token der App. Gebaut in Scheibe 5: Die Sensoren sind reine Zustände, die die App schreibt und nach einem Neustart von Home Assistant neu anlegt; Benachrichtigungen gehen über `notify.send_message` an die Notify-Entität aus der Option `notify_entity`. Der Knopf für Entwürfe steht auf der Seite der Person in der Ingress-Oberfläche, nicht als Knopf-Entität in HA: Über REST lässt sich keine anlegen, und jeder HA-Nutzer könnte sie für jede Person drücken. Eine Karte im Dashboard kann die Seite öffnen. Eine Integration (HACS) nur, wenn nötig. |
 | Oberfläche | Eigene Oberfläche über Ingress (Seitenleiste). Personen pro HA-Nutzer über `X-Remote-User-Id`. Aufteilung: Stand und Fortschritt als native HA-Entitäten auf Standard-Karten, Formulare auf der Ingress-Seite im HA-Stil. |
 | Nutzer | Ich, Freunde, Familie: Personen sind ab Scheibe 1 im Modell. |
-| Arbeits-Postfach | Ein eigenes Postfach sendet Anträge und liest Antworten. Start: neues Gmail-Konto mit App-Passwort über IMAP/SMTP. Das Postfach ist nur eine Einstellung, ein Wechsel (EU-Anbieter, INWX-Subdomain, eigener Server) kostet nichts. |
-| Schutz | Jede hinzugefügte Mailadresse wird geschützt, nach Bestätigung per Code. Der Code kommt mit Scheibe 6, weil er per Mail aus dem Arbeits-Postfach verschickt wird; bis dahin wird jede Mailadresse aus der Oberfläche als „unbestätigt – noch nicht geschützt“ gespeichert und angezeigt. Die Adresse des Arbeits-Postfachs ist selbst geschützt und dient als Köder: Wer außer Brokern an sie schreibt, hat sie von einem Broker. |
+| Arbeits-Postfach | Ein gemeinsames Sendepostfach für alle, kein Köder einer Person: Anträge gehen von dort aus, weil niemand von seiner eigenen Adresse senden soll, und es liest die Antworten. Seine Nachweise gehören keiner Person und stehen auf einem Sensor der App. Start: neues Gmail-Konto mit App-Passwort über IMAP/SMTP. Das Postfach ist nur eine Einstellung, ein Wechsel (EU-Anbieter, INWX-Subdomain, eigener Server) kostet nichts. |
+| Schutz | Jede hinzugefügte Mailadresse wird geschützt, nach Bestätigung per Code. Der Code kommt mit Scheibe 6, weil er per Mail aus dem Arbeits-Postfach verschickt wird; bis dahin wird jede Mailadresse aus der Oberfläche als „unbestätigt – noch nicht geschützt“ gespeichert und angezeigt. Die Adresse des Arbeits-Postfachs ist keine Identität einer Person: Ihre Nachweise erreichen keine Person und keinen Antrag einer Person, sondern stehen auf dem Sensor des Arbeits-Postfachs. |
 | Personendaten | Name (Pflicht), bestätigte Mailadressen (mind. eine), Postanschriften inkl. früherer (optional), Telefon (optional). Nie Geburtsdatum oder Ausweis. Bis Scheibe 6 Codes liefert, hat eine Person nur unbestätigte Mailadressen; die Regel gilt bis dahin als „mindestens eine aktuelle Mailadresse“. |
 | Rechtsregion | Eine Person wird in einer oder mehreren Rechtsregionen geschützt, ohne Vorgabe. Auswahl ist die Ortsliste aus Upstreams `laws.py` (z. B. `eu`, `uk`, `california`, `other`); Norwegen, Island und Liechtenstein fallen unter `eu`. Die Region entscheidet, welche Broker gelten (`only`) und welches Gesetz ein Antrag zitiert. Ohne Gesetz oder vor Inkrafttreten heißt die Grundlage „freiwillig“, nie ein geratenes Gesetz. |
 | Erstausbau | Zuerst nur EU und USA: `eu` sowie die US-Bundesstaaten aus der Ortsliste und `us_other`. Nur für diese Regionen werden Anträge geschrieben, getestet und verschickt (DSGVO; CCPA und die übrigen US-Landesgesetze, `us_other` freiwillig). Andere Regionen bleiben in den Daten, bekommen aber vorerst keine Anträge, und die App sagt das. Die Stichtags-Regeln (Paraguay, Indien, Montenegro) bleiben, werden aber nicht ausgebaut. Weitere Regionen kommen später nach Bedarf dazu. Das ist eine Grenze dessen, was geprüft ist, keine Ländervorgabe: Niemand bekommt eine Region voreingestellt. |
 | Datensparsamkeit | Die Postanschrift geht nur an Broker der Kategorie Adresshändler oder an Broker, die ausdrücklich danach fragen. Welches Feld an wen geht, entscheidet eine Stelle im Code. |
-| Auslöser | Ein neuer Nachweis. Optional ein monatlicher Lauf mit Mindestabstand pro Broker (Vorgabe 6 Monate, Warnung bei weniger), wegen Art. 12 Abs. 5 DSGVO („exzessiv“). |
+| Auslöser | Zwei Wege zu Entwürfen: von Hand oder periodisch für jeden Broker, der für eine Person gilt, so wie Incogni und DeleteMe arbeiten, und ausgelöst durch einen neuen Nachweis. Scheibe 5 baut nur den Knopf von Hand; ein Druck kann Hunderte Entwürfe anlegen. Der periodische Lauf ist monatlich gedacht. Gesendet wird immer erst nach Freigabe (Scheibe 6), mit Mindestabstand pro Broker (Vorgabe 6 Monate, Warnung bei weniger), wegen Art. 12 Abs. 5 DSGVO („exzessiv“). |
 | Wiederholung | Fester Baustein: Jede Runde verweist auf die vorige (Datum, Aktenzeichen). Mit jedem Antrag geht ein Widerspruch nach Art. 21 mit. |
 | Broker-Liste | Aktualisiert sich selbst aus gary23w/f-ck_data_brokers (MIT), immer alle drei Dateien (`brokers.json`, `more_brokers.json`, `laws.py`) aus demselben Commit. `laws.py` wird nur als Daten gelesen, nie ausgeführt. `brokers.json` enthält die „more“-Liste schon mit; `more_brokers.json` liefert nur die Korrekturen `dead`, `found` und `left_out`. Eigener Kern, kein Wrapper um das Tool. Jeder Abgleich protokolliert hinzugefügt, entfernt, wieder da und geändert; entfernte Einträge bleiben gespeichert. Ein neuer Broker wird gegen die Nachweise geprüft, nicht blind angeschrieben. |
 | Fortschritt | Das Dashboard zeigt pro Antrag den Stand: gesendet, beantwortet, Fristen, Eskalation. |
+| Sensoren | Ein Sensor pro Person, vom Nutzer so gewollt statt nur Sensoren der App: Der Haushalt soll den Stand jeder Person sehen. Akzeptierte Folge: Jeder HA-Nutzer sieht Namen und Zahlen jeder Person, auch der Personen anderer HA-Nutzer. Die Ingress-Seite zeigt weiterhin jedem nur seine eigenen Personen. Der Sensor einer Person zählt die Broker, die für ihre Rechtsregionen gelten, nicht Nachweise, damit er ehrlich ist und schon jetzt etwas zeigt. Ab Scheibe 6 bekommt er den Stand der Anträge dazu (angeschrieben, geantwortet, gelöscht). Kein Sensor, kein Attribut und keine Benachrichtigung zeigt eine Mailadresse, eine Region, einen Broker-Namen oder eine HA-Nutzer-ID. |
 
 ## Nachweis-Quellen
 
@@ -55,17 +56,18 @@ Siehe auch [Glossar](glossar.md).
 
 | Objekt | Wichtigste Felder |
 |---|---|
-| Person | Name, HA-Nutzer (wer sie sieht) |
+| Person | Name, HA-Nutzer (wer sie auf der Seite sieht und ändert; ihren Sensor sehen alle HA-Nutzer), zufälliger Schlüssel für die Entität ihres Sensors |
 | Identität | Person, Art (Mail, Postanschrift, Telefon), Wert, bestätigt am, aktuell oder früher |
 | Broker | Name, Domains, Kontakt (Mail oder Formular), Kategorie, Regionen, erster Abgleich, letzte Änderung, entfernt in Abgleich |
 | Abgleich | Zeitpunkt, Quelle, Commit, Prüfsummen beider Dateien, Parser-Version |
 | Änderung | Abgleich, Art, Schlüssel, Typ (hinzugefügt, entfernt, wieder da, geändert), alt → neu je Feld |
 | Nachweis | Mailadresse, Broker, Ordnerrolle, Absender-Domain, Art des Treffers (Website-Domain oder Kontaktadresse), erstes und letztes Eingangsdatum; die Stärke wird beim Lesen berechnet |
-| Antrag | Person, Broker, Runde, vorige Runde, Auslöser, Status, Frist, Aktenzeichen |
+| Antrag | Person, Broker, Gesetz, Rechtsgrundlage, Regionen, Runde, vorige Runde, Auslöser, Status, Frist, Aktenzeichen. Seit Scheibe 5 gibt es nur Entwürfe: Status Entwurf, Runde 1, Auslöser von Hand, ein Entwurf pro Broker und Gesetz, ohne Brieftext. Frist und Aktenzeichen kommen mit Scheibe 6 |
+| Gemeldeter Broker | Person oder Arbeits-Postfach, Broker, Zeitpunkt der Benachrichtigung; was hier steht, wird nie wieder gemeldet |
 | Ereignis | Antrag, Zeitpunkt, Art |
 | Herkunft | Broker A hat die Daten von Broker B, laut Auskunft nach Art. 15 |
 
-Ein Nachweis aus dem Postfach-Scan gehört zu einer Mailadresse, vorerst der des Arbeits-Postfachs, nicht zu einer Person. Personen erreicht er nur über eine Identität mit derselben Adresse. Die Adresse des Arbeits-Postfachs gehört noch keiner Person. Wird ein Broker upstream entfernt, bleibt sein Nachweis gespeichert und wird als nicht mehr gelistet angezeigt.
+Ein Nachweis aus dem Postfach-Scan gehört zu einer Mailadresse, vorerst der des Arbeits-Postfachs, nicht zu einer Person. Personen erreicht er nur über eine bestätigte Mailadresse der Person, aktuell oder früher, nie über die Adresse des Arbeits-Postfachs. Das Arbeits-Postfach ist ein gemeinsames Sendepostfach für alle und gehört keiner Person; seine Nachweise zeigt der Sensor des Arbeits-Postfachs. Wird ein Broker upstream entfernt, bleibt sein Nachweis gespeichert und wird als nicht mehr gelistet angezeigt.
 
 Status eines Antrags (nur diese Übergänge sind erlaubt):
 
@@ -86,8 +88,8 @@ Jede Scheibe endet in einem prüfbaren Zustand.
 | 2 | Postfach-Scan, nur lesend (gebaut: `scan`, `evidence list`) | Test gegen nachgebauten IMAP-Server findet eine bekannte Broker-Mail |
 | 3 | App aus der Vorlage `home-assistant/apps-example`, lokal unter `local_apps` (gebaut: `serve`). Dauerbetrieb ohne Oberfläche: ein Zyklus aus Broker-Abgleich und Postfach-Scan beim Start und danach alle `interval_hours` Stunden (1 bis 168, also mindestens wöchentlich, weil Gmail Spam nach 30 Tagen löscht), ein Statusblock pro Zyklus im Log | App startet in HA; Docker-Smoke-Lauf gegen nachgebaute TLS-Server auf dem Entwicklungsrechner |
 | 4 | Ingress-Oberfläche: Postfach einrichten (Verbindungstest), Personen pro HA-Nutzer (gebaut: Seite in der Seitenleiste für jeden HA-Nutzer). „Postfach einrichten“ heißt dabei: Die Seite zeigt, ob ein Postfach eingerichtet ist, und testet die Verbindung; die Einstellungen selbst stehen im Tab „Konfiguration“ der App | Personen sind nur für ihren HA-Nutzer sichtbar: erfüllt innerhalb der Oberfläche, belegt durch Tests und den Docker-Smoke-Lauf mit zwei Nutzern; die Prüfung mit zwei echten HA-Nutzern macht ein Mensch nach [installation.md](installation.md). Grenze: Das gilt nicht gegenüber HA-Admins (Backups, Terminal mit der Kommandozeile) und nicht gegenüber Skripten auf dem Origin von Home Assistant, etwa einer anderen Ingress-App oder einer eigenen Karte |
-| 5 | Sensoren und Handy-Benachrichtigungen über die Core-API, auf den Ergebnissen der Zyklen aus Scheibe 3. HA-Entitäten sieht jeder HA-Nutzer: Sensoren dürfen die Personen eines anderen HA-Nutzers weder nennen noch zählen; vor Sensoren pro Person zu klären | Sensor „X Broker haben dich“, Knopf löst einen Entwurf aus |
-| 6 | Versand und Antworten (Art. 15, 17, 21), Antworten erkennen; Bestätigungscode per Mail für Mailadressen; nur EU und USA (siehe Erstausbau). Mail eines Brokers nach dem ersten Antrag an ihn ist eine Antwort, kein Nachweis, und nur ein neuer Nachweis löst einen Entwurf aus; sonst schaukeln sich Anträge und Antworten auf | Ende-zu-Ende-Test mit dem echten Gmail-Konto |
+| 5 | Sensoren und Handy-Benachrichtigungen über die Core-API, auf den Ergebnissen der Zyklen aus Scheibe 3, und Antrags-Entwürfe von Hand (gebaut: ein Sensor pro Person, ein Sensor des Arbeits-Postfachs, Option `notify_entity`, Knopf **Entwürfe anlegen** auf der Seite der Person). Ein Sensor pro Person, so entschieden: Jeder HA-Nutzer sieht Namen und Zahlen jeder Person, auch der Personen anderer HA-Nutzer, und das ist akzeptiert | Sensor „<Name>: zutreffende Broker“ zeigt die Zahl der Broker, die für die Regionen der Person gelten; der Knopf **Entwürfe anlegen** auf der Seite der Person legt Entwürfe an, und ihre Zahl steht im Attribut `drafts`; belegt durch Tests und den Docker-Smoke-Lauf gegen ein nachgebautes Home Assistant, in Home Assistant geprüft von einem Menschen nach [installation.md](installation.md) |
+| 6 | Versand und Antworten (Art. 15, 17, 21), Antworten erkennen; Bestätigungscode per Mail für Mailadressen; nur EU und USA (siehe Erstausbau). Mail eines Brokers nach dem ersten Antrag an ihn ist eine Antwort, kein Nachweis: Sie erhöht weder den Sensor des Arbeits-Postfachs noch löst sie eine Benachrichtigung oder einen Entwurf aus; sonst schaukeln sich Anträge und Antworten auf. Dazu Entwürfe, die ein neuer Nachweis für eine Person auslöst, Freigabe vor dem Versand und der Stand der Anträge auf dem Sensor der Person (angeschrieben, geantwortet, gelöscht) | Ende-zu-Ende-Test mit dem echten Gmail-Konto |
 | 7 | Ausbau: Alias-Leaks, monatlicher Modus, Herkunftsketten, ggf. Integration | je Baustein |
 
 ## Vorgaben aus der offiziellen App-Doku
@@ -97,18 +99,19 @@ Quelle: https://contributors.home-assistant.io/apps/
 - Basis-Image `ghcr.io/home-assistant/base-python` mit fester Version, nur `amd64`.
 - Daten unter `/data` (sind in HA-Backups enthalten), Caches per `backup_exclude` ausnehmen. Das greift erst, sobald es Caches gibt; Scheibe 3 schreibt nur die Datenbank und schließt sie zwischen zwei Zyklen, damit ein Backup im laufenden Betrieb eine ruhende Datei kopiert; seit Scheibe 4 schließt auch jede Anfrage der Oberfläche sie wieder.
 - Ingress: nur Anfragen von `172.30.32.2` annehmen, relative URLs, `homeassistant: "2026.12.0"` für `X-Forwarded-Prefix`.
-- Ziel Sicherheitsstufe 8: Basis 5, eigenes AppArmor-Profil +1, und +2 dafür, wie die App erreichbar ist. In Scheibe 3 kamen die +2 daher, dass nichts offen war (kein Ingress, kein Port, kein Host-Netzwerk); seit Scheibe 4 kommen sie von Ingress (`ingress: true`, weiterhin kein Port und kein Host-Netzwerk).
+- Ziel Sicherheitsstufe 8: Basis 5, eigenes AppArmor-Profil +1, und +2 dafür, wie die App erreichbar ist. In Scheibe 3 kamen die +2 daher, dass nichts offen war (kein Ingress, kein Port, kein Host-Netzwerk); seit Scheibe 4 kommen sie von Ingress (`ingress: true`, weiterhin kein Port und kein Host-Netzwerk). Seit Scheibe 5 hat die App `homeassistant_api: true`; die Sicherheitsstufe zählt das nicht und bleibt 8. Diese Berechtigung gibt der App Administrator-Zugriff auf Home Assistant; die Dokumentation der App sagt das. Die App nutzt sie nur für ihre eigenen Sensoren und die Benachrichtigung; die Ingress-Seite spricht nie mit Home Assistant.
 - Optionen nur für Grundeinstellungen (Typ `password` für das App-Passwort). Personen und Adressen liegen in der eigenen Datenbank.
 
 ## Geheimnisse
 
-Das App-Passwort des Arbeits-Postfachs muss im Klartext an Gmail gehen. Es lässt sich nicht hashen. Selbst verschlüsseln bringt nichts, weil der Schlüssel daneben auf derselben Platte läge. Der Schutz kommt aus fünf Regeln:
+Das App-Passwort des Arbeits-Postfachs muss im Klartext an Gmail gehen. Es lässt sich nicht hashen. Selbst verschlüsseln bringt nichts, weil der Schlüssel daneben auf derselben Platte läge. Der Schutz kommt aus fünf Regeln, dazu eine sechste für den Zugangsschlüssel zu Home Assistant:
 
 1. **Kleiner Schaden:** eigenes Konto nur für Broker-Post, App-Passwort statt Hauptpasswort, Zwei-Faktor an. Wenn es leakt, wird es im Google-Konto widerrufen und neu erzeugt.
-2. **Eine Kopie:** Das Passwort liegt nur in den App-Optionen (`/data/options.json`, Typ `password`). Es steht nie in der Datenbank, in Logs, in Fehlermeldungen oder im Repo. Seit Scheibe 2 belegen Tests das auf jedem Ausgang mit einem erfundenen Prüf-Passwort: nicht in Ausgabe, Fehlermeldung, Ausnahme-Kette oder Datenbankdatei (auch `-wal` und `-shm`). Seit Scheibe 3 auch auf jedem Weg von `serve` und im Docker-Smoke-Lauf: nicht im Log und in keiner Datei unter `/data` außer `options.json`. Seit Scheibe 4 auch für die Oberfläche und den Verbindungstest: in keiner Antwort und keinem Header. Der Startbefehl des Containers liest die Optionen nicht, das Passwort wird also nie Argument oder Umgebungsvariable.
+2. **Eine Kopie:** Das Passwort liegt nur in den App-Optionen (`/data/options.json`, Typ `password`). Es steht nie in der Datenbank, in Logs, in Fehlermeldungen oder im Repo. Seit Scheibe 2 belegen Tests das auf jedem Ausgang mit einem erfundenen Prüf-Passwort: nicht in Ausgabe, Fehlermeldung, Ausnahme-Kette oder Datenbankdatei (auch `-wal` und `-shm`). Seit Scheibe 3 auch auf jedem Weg von `serve` und im Docker-Smoke-Lauf: nicht im Log und in keiner Datei unter `/data` außer `options.json`. Seit Scheibe 4 auch für die Oberfläche und den Verbindungstest: in keiner Antwort und keinem Header. Seit Scheibe 5 auch für alles, was an Home Assistant geht: in keinem Sensor, keinem Attribut, keiner Benachrichtigung und keiner Anfrage an Core. Der Startbefehl des Containers liest die Optionen nicht, das Passwort wird also nie Argument oder Umgebungsvariable.
 3. **Backups verschlüsselt:** HA-Backups enthalten die Optionen. Den Backup-Schlüssel im Passwortmanager ablegen.
 4. **Host abgesichert:** Wer root auf Proxmox oder der HA-VM hat, kann die Optionen lesen. Deshalb SSH nur mit Schlüssel und Zwei-Faktor für HA-Admins.
 5. **Nicht sichtbar:** Der Tab „Konfiguration“ zeigt das Feld maskiert (im YAML-Modus sieht ein HA-Admin es im Klartext). Die eigene Oberfläche bekommt das Passwort nie und zeigt weder Passwort noch Benutzer noch Adresse des Postfachs, das Dashboard auch nicht.
+6. **Token nur im Speicher:** Den `SUPERVISOR_TOKEN` gibt der Supervisor der App als Umgebungsvariable. Die App liest ihn einmal beim Start und schickt ihn nur in der Kopfzeile `Authorization` an Core. Er steht nie in einer Log-Zeile, der Datenbank, einem Sensor, einem Attribut, einer Benachrichtigung, einer Antwort der Oberfläche, einem Test oder im Repo; Tests und der Docker-Smoke-Lauf belegen das mit einem erfundenen Prüf-Token. Ohne Token laufen Zyklen und Oberfläche ohne Sensoren und Benachrichtigungen, und das Log sagt das einmal.
 
 Später optional: OAuth statt App-Passwort. Das Token ist genauso ein Geheimnis auf der Platte und lohnt sich nur, wenn ein Hotmail-Postfach gescannt werden soll.
 
@@ -129,9 +132,32 @@ Diese Punkte wurden beim Bau von Scheibe 4 ohne Rückfrage entschieden. Jeder l�
 | Texte und Knöpfe erreichen einen Kontrast von 4,5:1 und weichen deshalb leicht vom Primärton von Home Assistant ab. | HA-Primärton unverändert übernehmen. |
 | Zwischen zwei Anfragen der Seite gibt es, wie zwischen zwei Zyklen, keine `-wal`-Datei. Hält ein Zyklus gerade noch eine Verbindung offen, entfernt deren Schließen die Datei. | – |
 
+## Rücknehmbare Entscheidungen aus Scheibe 5
+
+Diese Punkte wurden beim Planen von Scheibe 5 als Annahmen festgelegt, zusätzlich zu den Entscheidungen des Nutzers oben. Jeder lässt sich zurücknehmen.
+
+| Entscheidung | Alternative |
+|---|---|
+| Aus „X Broker haben dich“ wird „<Name>: zutreffende Broker“: Ein Broker, der gilt, ist kein Broker, der nachweislich Daten hat, und der Name darf keinen Nachweis behaupten. | Zahl der Broker mit Nachweis; die bleibt 0, bis es eine Nachweis-Quelle pro Person gibt. |
+| Ein Entwurf ist eine Zeile pro Broker und Gesetz, ohne Text. Ein Druck deckt jeden Broker ab, der gilt, nach der Grundannahme „der Antrag selbst ist der Scan“, nicht nur Broker mit Nachweis, den noch keine Person hat. | Nur Broker mit Nachweis; Brieftext schon im Entwurf. |
+| Plattform-Konten und Firmendaten bekommen keinen Entwurf; ein Antrag an sie ist eine Sache des Kontos oder der Firma. | Auch für sie Entwürfe anlegen. |
+| Entwürfe gibt es auch für eine Person mit nur unbestätigten Adressen; was gesendet werden darf, entscheidet Scheibe 6. | Entwürfe erst nach Bestätigung. |
+| Eine Notify-Entität dient dem ganzen Haushalt. In einer Zeile für eine Person steht ihr Name; das deckt die Entscheidung zur Sichtbarkeit der Sensoren. | Benachrichtigung pro HA-Nutzer über die Companion-App der jeweiligen HA-Person. |
+| Nachweise aus der Zeit vor Scheibe 5 gelten beim Update als gemeldet, damit das Update still bleibt. | Beim Update einmal alles melden. |
+| Personen ohne HA-Nutzer (Kommandozeile) bekommen auch einen Sensor, weil jeder HA-Nutzer ohnehin alle Personen-Sensoren sieht. | Kein Sensor ohne HA-Nutzer. |
+| Alle 30 Sekunden fragt die App einen Sensor ab; das reicht, damit Sensoren nach einem Neustart von Home Assistant binnen einer Minute zurück sind, und kostet nur eine kleine Anfrage. | Kürzerer Takt, oder auf einen Ereignis-Strom von Home Assistant hören. |
+| In dieser Scheibe betrifft jede Benachrichtigung das Arbeits-Postfach und dient nur zur Information. Zeilen pro Person in der Benachrichtigung und Einträge pro Person in der Liste gemeldeter Broker sind trotzdem gebaut: derselbe Code, und das Löschen mit der Person muss stehen, bevor es Nachweise pro Person gibt. | Nur das Arbeits-Postfach bauen und die Personen in Scheibe 6 ergänzen. |
+| Vor jeder Benachrichtigung liest die App den Zustand der Notify-Entität, weil `notify.send_message` für eine Entität, die es nicht gibt, vermutlich trotzdem Erfolg meldet. Das ist aus dem Code von Core nicht bestätigt; die Prüfung schadet nicht, falls Core einen Fehler meldet. | Ohne Vorab-Prüfung senden. |
+| Eine Benachrichtigung, die die Companion-App per lokalem Push im WLAN zu Hause verloren hat, meldet Core nicht als Fehler und gilt als gesendet. Der Sensor zeigt die Zahl trotzdem. | – |
+
+Diese Annahmen bestätigt erst Home Assistant, geprüft von einem Menschen nach [installation.md](installation.md):
+
+- Zustände, die die App über `POST /api/states` schreibt, verschwinden bei einem Neustart von Core, und der Proxy des Supervisors antwortet mit 502, bis Core läuft. Das stammt aus dem Code von Core und Supervisor, nicht aus ihrer Dokumentation; der Docker-Smoke-Lauf prüft die Seite der App.
+- `notify.send_message` mit der Notify-Entität der Companion-App erreicht das Telefon in der Version von Home Assistant, die die App verlangt (2026.12.0).
+- AppArmor erlaubt die Verbindung zu `supervisor` mit der bestehenden Regel `network inet stream`; die Installationsanleitung behält die Schritte für den Beschwerde-Modus.
+
 ## Offen
 
 - Anmeldung von Freunden ohne HA-Zugang: nur per E-Mail (Einladung, Code, Freigabe per Mail) oder mit Link von außen.
 - Nachweis, dass eine gesuchte Adresse zum Antragsteller gehört, wenn der Antrag vom Arbeits-Postfach kommt (Art. 12 Abs. 6).
 - Ob die automatische Erkennung (Discovery) auch mit einer eigenen HACS-Integration funktioniert.
-- Für wen die Adresse des Arbeits-Postfachs geschützt ist, damit ihre Nachweise in den Sensor und die Anträge einer Person fließen; vor Scheibe 5 oder 6 zu klären.
