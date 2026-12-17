@@ -172,6 +172,11 @@ class RefusalTest(unittest.TestCase):
         for name in ("laws.py", *names):
             self.assertIn(name, str(caught.exception))
 
+    def assertRefusedWith(self, body: bytes, message: str) -> None:
+        with self.assertRaises(ParseError) as caught:
+            parse_laws(body)
+        self.assertEqual(str(caught.exception), message)
+
     def test_missing_table(self) -> None:
         self.assertRefused(_body(law_name=None), "LAW_NAME")
 
@@ -194,7 +199,11 @@ class RefusalTest(unittest.TestCase):
         for code in ("New-Jersey", "new_jersey2", "_atlantis", ""):
             with self.subTest(code=code):
                 places = f"{{{code!r}: ('Atlantis', 'atl_dpa')}}"
-                self.assertRefused(_body(places=places), "PLACES")
+                self.assertRefusedWith(
+                    _body(places=places),
+                    f"laws.py table PLACES has code {code!r}, which is not lowercase letters"
+                    " and underscores",
+                )
 
     def test_place_value_shape(self) -> None:
         for value in (
@@ -211,39 +220,54 @@ class RefusalTest(unittest.TestCase):
 
     def test_law_table_value_shape(self) -> None:
         cases = {
-            "LAW_NAME": {"law_name": "{'atl_dpa': 7}"},
-            "LAW_TEXT": {"law_text": "{'atl_dpa': None}"},
-            "REGULATOR": {"regulator": "{'atl_dpa': ('the Atlantis Data Office',)}"},
+            "LAW_NAME": ({"law_name": "{'atl_dpa': 7}"}, "text"),
+            "LAW_TEXT": ({"law_text": "{'atl_dpa': None}"}, "text"),
+            "REGULATOR": (
+                {"regulator": "{'atl_dpa': ('the Atlantis Data Office',)}"},
+                "a pair of texts",
+            ),
         }
-        for table, override in cases.items():
+        for table, (override, expected) in cases.items():
             with self.subTest(table=table):
-                self.assertRefused(_body(**override), table, "atl_dpa")
+                self.assertRefusedWith(
+                    _body(**override), f"laws.py table {table} entry 'atl_dpa' must be {expected}"
+                )
 
     def test_deadline_must_be_a_positive_whole_number(self) -> None:
         for days in ("0", "-5", "True", "30.0", "'30'"):
             with self.subTest(days=days):
-                self.assertRefused(_body(deadline_days=f"{{'atl_dpa': {days}}}"), "DEADLINE_DAYS")
+                self.assertRefusedWith(
+                    _body(deadline_days=f"{{'atl_dpa': {days}}}"),
+                    "laws.py table DEADLINE_DAYS entry 'atl_dpa' must be"
+                    " a positive whole number of days",
+                )
 
     def test_body_that_is_not_utf8(self) -> None:
         self.assertRefused(_body() + b"\n# \xff\xfe\n")
 
     def test_date_logic_too_deep_to_fingerprint(self) -> None:
         deep = "def applicable(law):\n    return " + "+".join(["law"] * 3000) + "\n"
-        self.assertRefused(_body(extra=deep), "applicable")
+        self.assertRefusedWith(
+            _body(extra=deep),
+            "laws.py functions applicable and request_text are too deeply nested to compare",
+        )
 
     def test_empty_place_table(self) -> None:
         """An empty list would orphan every person's regions; the last good one stays."""
-        self.assertRefused(_body(places="{}"), "PLACES", "no place")
+        self.assertRefusedWith(_body(places="{}"), "laws.py table PLACES lists no place")
 
     def test_non_text_place_code(self) -> None:
         self.assertRefused(_body(places="{7: ('Atlantis', 'atl_dpa')}"), "PLACES")
 
     def test_regulator_part_that_is_not_text(self) -> None:
         regulator = "{'atl_dpa': ('the Atlantis Data Office', None)}"
-        self.assertRefused(_body(regulator=regulator), "REGULATOR", "atl_dpa")
+        self.assertRefusedWith(
+            _body(regulator=regulator),
+            "laws.py table REGULATOR entry 'atl_dpa' must be a pair of texts",
+        )
 
     def test_body_that_is_not_python(self) -> None:
-        self.assertRefused(b"PLACES = {\n")
+        self.assertRefusedWith(b"PLACES = {\n", "laws.py is not valid Python: SyntaxError")
 
     def test_body_over_the_size_cap_is_not_parsed(self) -> None:
         # Not valid Python either: a parse attempt would fail with another message.

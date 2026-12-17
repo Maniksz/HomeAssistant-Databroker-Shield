@@ -276,8 +276,14 @@ class RegionCodeTest(unittest.TestCase):
 
     def test_code_that_is_not_letters_and_underscores_is_rejected(self) -> None:
         for text in ("New-Jersey", "", "  ", "7x", "_eu", "eu1", "é"):
-            with self.subTest(text), self.assertRaisesRegex(InvalidValue, "^region code "):
-                people.parse_region_code(text)
+            with self.subTest(text):
+                with self.assertRaises(InvalidValue) as raised:
+                    people.parse_region_code(text)
+                self.assertEqual(
+                    str(raised.exception),
+                    f"region code {text.strip()!r} may contain only letters and underscores,"
+                    " starting with a letter",
+                )
 
 
 class RegionTest(PeopleStoreTestCase):
