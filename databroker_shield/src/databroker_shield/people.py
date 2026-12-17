@@ -18,6 +18,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import ClassVar
 
+from databroker_shield.domains import DomainProblem, InvalidDomain, encode_domain
 from databroker_shield.store import canonical_json, transaction, utc_iso
 from databroker_shield.upstream import PLACE_CODE
 
@@ -133,20 +134,22 @@ def parse_email(text: str) -> Email:
     return Email(address=f"{local.lower()}@{_encode_domain(domain.lower())}")
 
 
+_DOMAIN_MESSAGES = {
+    DomainProblem.NO_DOT: "email domain {domain!r} needs a dot",
+    DomainProblem.INVALID: "email domain {domain!r} is not a valid domain name",
+    DomainProblem.CHANGES_WHEN_ENCODED: (
+        "email domain {domain!r} would become {encoded!r} when encoded;"
+        " enter the domain in its xn-- form"
+    ),
+}
+
+
 def _encode_domain(domain: str) -> str:
-    if "." not in domain:
-        raise InvalidValue(f"email domain {domain!r} needs a dot")
     try:
-        encoded = domain.encode("idna").decode("ascii")
-    except UnicodeError as error:
-        raise InvalidValue(f"email domain {domain!r} is not a valid domain name") from error
-    # An ASCII domain is already in wire form, xn-- labels included: only Unicode can change.
-    if not domain.isascii() and encoded.encode("ascii").decode("idna") != domain:
-        raise InvalidValue(
-            f"email domain {domain!r} would become {encoded!r} when encoded;"
-            " enter the domain in its xn-- form"
-        )
-    return encoded
+        return encode_domain(domain)
+    except InvalidDomain as error:
+        message = _DOMAIN_MESSAGES[error.problem].format(domain=domain, encoded=error.encoded)
+        raise InvalidValue(message) from error
 
 
 def parse_phone(text: str) -> Phone:

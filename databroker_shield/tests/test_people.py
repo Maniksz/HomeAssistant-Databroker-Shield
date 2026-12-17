@@ -47,6 +47,16 @@ class EmailTest(unittest.TestCase):
         ):
             people.parse_email("a@straße.example")
 
+    def test_domain_that_encoding_would_change_names_its_encoded_form(self) -> None:
+        with self.assertRaises(InvalidValue) as caught:
+            people.parse_email("a@straße.example")
+
+        self.assertEqual(
+            str(caught.exception),
+            "email domain 'straße.example' would become 'strasse.example' when encoded;"
+            " enter the domain in its xn-- form",
+        )
+
     def test_domain_already_in_xn_form_is_accepted_as_given(self) -> None:
         for text, address in (
             ("a@XN--bcher-kva.example", "a@xn--bcher-kva.example"),
