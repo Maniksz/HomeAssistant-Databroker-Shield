@@ -242,13 +242,15 @@ class FixtureScanTest(ScanTestCase):
         all_mail = [
             FakeMail(uid=1, internaldate="31-Feb-2026 09:00:00 +0100", sender=BROKER_MAIL),
             _mail(2, sender="undisclosed-recipients:;"),
-            _mail(3),
+            _mail(3, sender="news@ü.xn--zz"),
+            FakeMail(uid=4, internaldate="01-Jan-0001 00:30:00 +0100", sender=BROKER_MAIL),
+            _mail(5),
         ]
         server = self.serve(_gmail(all_mail, []), unsolicited=True, uid_after_literal=True)
 
         result = self.scan(server)
 
-        self.assertEqual(result.counts[MAIN], scan.RoleCounts(read=3, matched=1, skipped=2))
+        self.assertEqual(result.counts[MAIN], scan.RoleCounts(read=5, matched=1, skipped=4))
         self.assertEqual(self.summary(result), [("ca-1461", MAIN, Strength.STRONG, Outcome.NEW)])
 
     def test_server_without_special_use_flags_is_scanned_through_inbox_only(self) -> None:

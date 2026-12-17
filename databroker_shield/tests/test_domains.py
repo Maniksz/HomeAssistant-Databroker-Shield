@@ -17,6 +17,9 @@ class NormalizeDomainTest(unittest.TestCase):
         cases = {
             "localhost": DomainProblem.NO_DOT,
             "a..example": DomainProblem.INVALID,
+            "ü.xn--zz": DomainProblem.INVALID,
+            "xn--a.ü.example": DomainProblem.INVALID,
+            "\uff58\uff4e--zz.example": DomainProblem.INVALID,
             "straße.example": DomainProblem.CHANGES_WHEN_ENCODED,
             "x\x1bc.example.com": DomainProblem.NOT_LETTERS_DIGITS_HYPHENS,
             "under_score.example": DomainProblem.NOT_LETTERS_DIGITS_HYPHENS,

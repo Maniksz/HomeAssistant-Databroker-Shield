@@ -199,6 +199,8 @@ class InternalDateTest(unittest.TestCase):
             b"17-Dec-2026 09:00:00",
             b"17-Dec-2026 09:00:00 +0100 trailing",
             b"x17-Dec-2026 09:00:00 +0100",
+            b"01-Jan-0001 00:30:00 +0100",
+            b"31-Dec-9999 23:30:00 -0100",
         ):
             with self.subTest(text=text):
                 self.assertIsNone(parse_internaldate(text))
@@ -238,6 +240,7 @@ class FromTest(unittest.TestCase):
             b"From: alice@evil.test <bob@broker.test>\r\n\r\n",
             b"From: a@x.example\r\nFrom: b@y.example\r\n\r\n",
             b"From: <a@x\x1bc.example.com>\r\n\r\n",
+            "From: <a@ü.xn--zz>\r\n\r\n".encode(),
             b"From: undisclosed-recipients:;\r\n\r\n",
             b"From: bob@broker.test (alice\r\n\r\n",
             b"Subject: no sender\r\n\r\n",

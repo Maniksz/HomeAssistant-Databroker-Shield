@@ -35,10 +35,12 @@ def encode_domain(domain: str) -> str:
         raise InvalidDomain(DomainProblem.NO_DOT)
     try:
         encoded = domain.encode("idna").decode("ascii")
+        # An ASCII domain is already in wire form, xn-- labels included: only Unicode can change.
+        changes = not domain.isascii() and encoded.encode("ascii").decode("idna") != domain
     except UnicodeError:
+        # The decode fails too, e.g. on a broken xn-- label next to Unicode ones.
         raise InvalidDomain(DomainProblem.INVALID) from None
-    # An ASCII domain is already in wire form, xn-- labels included: only Unicode can change.
-    if not domain.isascii() and encoded.encode("ascii").decode("idna") != domain:
+    if changes:
         raise InvalidDomain(DomainProblem.CHANGES_WHEN_ENCODED, encoded=encoded)
     return encoded
 

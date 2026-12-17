@@ -119,9 +119,10 @@ def parse_internaldate(text: bytes) -> datetime | None:
     try:
         zone = timezone(-offset if sign == b"-" else offset)
         local = datetime(int(year), month, int(day), int(hour), int(minute), int(second), 0, zone)
-    except ValueError:
+        return local.astimezone(UTC)
+    except ValueError, OverflowError:
+        # OverflowError: the UTC instant lies outside datetime's years 1 to 9999.
         return None
-    return local.astimezone(UTC)
 
 
 def parse_from(header: bytes) -> Sender | None:
