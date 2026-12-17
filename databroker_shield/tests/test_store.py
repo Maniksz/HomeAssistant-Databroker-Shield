@@ -16,7 +16,15 @@ from databroker_shield.upstream import ParseError, RecordKind
 
 FIXTURES = Path(__file__).parent / "fixtures" / "upstream"
 NOW = datetime(2026, 12, 17, 9, 0, tzinfo=UTC)
-TABLES = ("sync_run", "upstream_record", "change_log", "person", "identity", "person_region")
+TABLES = (
+    "sync_run",
+    "upstream_record",
+    "change_log",
+    "person",
+    "identity",
+    "person_region",
+    "evidence",
+)
 
 
 def _bodies(folder: str) -> dict:
@@ -64,13 +72,13 @@ class StoreTestCase(unittest.TestCase):
 
 
 class SchemaTest(StoreTestCase):
-    def test_fresh_database_has_version_two_and_foreign_keys(self) -> None:
-        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone(), (2,))
+    def test_fresh_database_has_version_three_and_foreign_keys(self) -> None:
+        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone(), (3,))
         self.assertEqual(self.conn.execute("PRAGMA foreign_keys").fetchone(), (1,))
         self.assertEqual(self.conn.execute("PRAGMA journal_mode").fetchone(), ("wal",))
 
     def test_database_from_newer_code_is_refused_and_untouched(self) -> None:
-        self.conn.execute("PRAGMA user_version = 3")
+        self.conn.execute("PRAGMA user_version = 4")
         self.conn.close()
         before = self.path.read_bytes()
 
@@ -84,12 +92,12 @@ class SchemaTest(StoreTestCase):
         self.conn.close()
 
         with closing(store.connect(self.path)) as reopened:
-            self.assertEqual(reopened.execute("PRAGMA user_version").fetchone(), (2,))
+            self.assertEqual(reopened.execute("PRAGMA user_version").fetchone(), (3,))
             self.assertEqual(reopened.execute("SELECT count(*) FROM sync_run").fetchone(), (1,))
 
 
 class UpgradeTest(unittest.TestCase):
-    """A database written by Slice 1 (schema version 1) moves to version 2."""
+    """A database written by Slice 1 (schema version 1) moves to the current version."""
 
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()
@@ -118,7 +126,7 @@ class UpgradeTest(unittest.TestCase):
 
     def test_slice_one_database_is_migrated_and_keeps_its_rows(self) -> None:
         with closing(store.connect(self.path)) as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (2,))
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (3,))
             self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
             rows = {
                 table: conn.execute(f"SELECT * FROM {table}").fetchall() for table in TABLES[:5]
@@ -136,6 +144,41 @@ class UpgradeTest(unittest.TestCase):
 
             self.assertTrue(result.applied)
             self.assertEqual(conn.execute("SELECT count(*) FROM sync_run").fetchone(), (2,))
+
+
+class UpgradeFromTwoTest(unittest.TestCase):
+    """A database written by Slice 1b (schema version 2) gains the evidence table."""
+
+    def test_version_two_database_is_migrated_and_keeps_its_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "slice1b.sqlite3"
+            with closing(sqlite3.connect(path, autocommit=True)) as v2:
+                v2.executescript(store._MIGRATIONS[0] + store._MIGRATIONS[1])
+                v2.execute("PRAGMA user_version = 2")
+                v2.executescript(
+                    """
+                    INSERT INTO sync_run VALUES (1, '2026-12-01T09:00:00+00:00', 'dir:x', NULL,
+                        'b', 'm', 1, 'l');
+                    INSERT INTO upstream_record
+                        VALUES ('broker', 'ca-1', '{"name":"Acme"}', 1, 1, NULL);
+                    INSERT INTO change_log VALUES (1, 1, 'broker', 'ca-1', 'added', '{}');
+                    INSERT INTO person VALUES (1, 'Alex Example', '2026-12-01T09:00:00+00:00');
+                    INSERT INTO identity VALUES (1, 1, 'email', 'alex@example.org',
+                        'alex@example.org', 'current', NULL, '2026-12-01T09:00:00+00:00');
+                    INSERT INTO person_region VALUES (1, 'eu', '2026-12-01T09:00:00+00:00');
+                    """
+                )
+                before = {
+                    table: v2.execute(f"SELECT * FROM {table}").fetchall() for table in TABLES[:6]
+                }
+
+            with closing(store.connect(path)) as conn:
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (3,))
+                after = {
+                    table: conn.execute(f"SELECT * FROM {table}").fetchall() for table in TABLES[:6]
+                }
+                self.assertEqual(after, before)
+                self.assertEqual(conn.execute("SELECT * FROM evidence").fetchall(), [])
 
 
 class SyncTest(StoreTestCase):

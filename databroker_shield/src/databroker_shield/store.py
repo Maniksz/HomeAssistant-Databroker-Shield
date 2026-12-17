@@ -125,6 +125,19 @@ _MIGRATIONS = (
         PRIMARY KEY (person_id, code)
     ) STRICT;
     """,
+    # broker_key is no foreign key: evidence outlives its broker being removed upstream.
+    """
+    CREATE TABLE evidence (
+        mailbox TEXT NOT NULL,
+        broker_key TEXT NOT NULL,
+        folder_role TEXT NOT NULL CHECK (folder_role IN ('main', 'junk')),
+        sender_domain TEXT NOT NULL,
+        match_kind TEXT NOT NULL CHECK (match_kind IN ('website_domain', 'contact_address')),
+        first_received TEXT NOT NULL,
+        last_received TEXT NOT NULL CHECK (first_received <= last_received),
+        PRIMARY KEY (mailbox, broker_key, folder_role, sender_domain, match_kind)
+    ) STRICT;
+    """,
 )
 
 _RECORD_WRITES = {
