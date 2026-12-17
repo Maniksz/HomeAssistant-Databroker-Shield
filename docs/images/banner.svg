@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="400" viewBox="0 0 1280 400">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0d1b2a"/>
+      <stop offset="1" stop-color="#11324d"/>
+    </linearGradient>
+    <linearGradient id="s" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#29b6f6"/>
+      <stop offset="1" stop-color="#0277bd"/>
+    </linearGradient>
+    <pattern id="dots" width="28" height="28" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.6" fill="#ffffff" fill-opacity=".07"/>
+    </pattern>
+  </defs>
+  <rect width="1280" height="400" rx="24" fill="url(#bg)"/>
+  <rect width="1280" height="400" rx="24" fill="url(#dots)"/>
+  <g font-family="ui-monospace, Menlo, monospace" font-size="15" fill="#90caf9" fill-opacity=".35">
+    <text x="70" y="70">name · e-mail · address · phone</text>
+    <text x="110" y="345">sold · resold · profiled</text>
+  </g>
+  <g transform="translate(96 72) scale(2)">
+    <path d="M64 8 L110 24 V58 C110 88 90 110 64 121 C38 110 18 88 18 58 V24 Z" fill="url(#s)"/>
+    <path d="M64 8 L110 24 V58 C110 88 90 110 64 121 C38 110 18 88 18 58 V24 Z" fill="none" stroke="#ffffff" stroke-opacity=".25" stroke-width="1.5"/>
+    <rect x="38" y="44" width="52" height="36" rx="5" fill="#ffffff"/>
+    <path d="M40 47 L64 65 L88 47" fill="none" stroke="#0277bd" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+    <circle cx="88" cy="82" r="15" fill="#ff7043" stroke="#0d1b2a" stroke-width="3"/>
+    <path d="M82 76 L94 88 M94 76 L82 88" stroke="#ffffff" stroke-width="4" stroke-linecap="round"/>
+  </g>
+  <g font-family="-apple-system, 'Helvetica Neue', Arial, sans-serif">
+    <text x="420" y="168" font-size="64" font-weight="800" fill="#ffffff">Databroker Shield</text>
+    <text x="422" y="222" font-size="27" fill="#cfd8dc">Wer handelt mit deinen Daten? Finde es heraus –</text>
+    <text x="422" y="258" font-size="27" fill="#cfd8dc">und verlange Auskunft und Löschung. Direkt aus Home Assistant.</text>
+    <g font-size="18" font-weight="600">
+      <rect x="422" y="292" width="196" height="38" rx="19" fill="#03a9f4" fill-opacity=".18" stroke="#29b6f6" stroke-opacity=".6"/>
+      <text x="520" y="317" text-anchor="middle" fill="#81d4fa">Home Assistant App</text>
+      <rect x="632" y="292" width="164" height="38" rx="19" fill="#03a9f4" fill-opacity=".18" stroke="#29b6f6" stroke-opacity=".6"/>
+      <text x="714" y="317" text-anchor="middle" fill="#81d4fa">DSGVO · CCPA</text>
+      <rect x="810" y="292" width="284" height="38" rx="19" fill="#03a9f4" fill-opacity=".18" stroke="#29b6f6" stroke-opacity=".6"/>
+      <text x="952" y="317" text-anchor="middle" fill="#81d4fa">900+ Datenbroker · EU + US</text>
+    </g>
+  </g>
+</svg>

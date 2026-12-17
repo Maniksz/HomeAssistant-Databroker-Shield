@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="500" height="200" viewBox="0 0 250 100">
+  <defs>
+    <linearGradient id="s" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#29b6f6"/>
+      <stop offset="1" stop-color="#0277bd"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(4 8) scale(0.66)">
+    <path d="M64 8 L110 24 V58 C110 88 90 110 64 121 C38 110 18 88 18 58 V24 Z" fill="url(#s)"/>
+    <rect x="38" y="44" width="52" height="36" rx="5" fill="#ffffff"/>
+    <path d="M40 47 L64 65 L88 47" fill="none" stroke="#0277bd" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+    <circle cx="88" cy="82" r="15" fill="#ff7043" stroke="#ffffff" stroke-width="3.5"/>
+    <path d="M82 76 L94 88 M94 76 L82 88" stroke="#ffffff" stroke-width="4" stroke-linecap="round"/>
+  </g>
+  <text x="96" y="47" font-family="-apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="25" font-weight="700" fill="#0277bd">Databroker</text>
+  <text x="96" y="74" font-family="-apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="25" font-weight="400" fill="#546e7a">Shield</text>
+</svg>
