@@ -25,6 +25,7 @@ In der EU gibt es keinen Index, in dem man nachschlagen kann, wer welche Daten h
 | Schutz | Jede hinzugefügte Mailadresse wird geschützt, nach Bestätigung per Code. Die Adresse des Arbeits-Postfachs ist selbst geschützt und dient als Köder: Wer außer Brokern an sie schreibt, hat sie von einem Broker. |
 | Personendaten | Name (Pflicht), bestätigte Mailadressen (mind. eine), Postanschriften inkl. früherer (optional), Telefon (optional). Nie Geburtsdatum oder Ausweis. |
 | Rechtsregion | Eine Person wird in einer oder mehreren Rechtsregionen geschützt, ohne Vorgabe. Auswahl ist die Ortsliste aus Upstreams `laws.py` (z. B. `eu`, `uk`, `california`, `other`); Norwegen, Island und Liechtenstein fallen unter `eu`. Die Region entscheidet, welche Broker gelten (`only`) und welches Gesetz ein Antrag zitiert. Ohne Gesetz oder vor Inkrafttreten heißt die Grundlage „freiwillig“, nie ein geratenes Gesetz. |
+| Erstausbau | Zuerst nur EU und USA: `eu` sowie die US-Bundesstaaten aus der Ortsliste und `us_other`. Nur für diese Regionen werden Anträge geschrieben, getestet und verschickt (DSGVO; CCPA und die übrigen US-Landesgesetze, `us_other` freiwillig). Andere Regionen bleiben in den Daten, bekommen aber vorerst keine Anträge, und die App sagt das. Die Stichtags-Regeln (Paraguay, Indien, Montenegro) bleiben, werden aber nicht ausgebaut. Weitere Regionen kommen später nach Bedarf dazu. Das ist eine Grenze dessen, was geprüft ist, keine Ländervorgabe: Niemand bekommt eine Region voreingestellt. |
 | Datensparsamkeit | Die Postanschrift geht nur an Broker der Kategorie Adresshändler oder an Broker, die ausdrücklich danach fragen. Welches Feld an wen geht, entscheidet eine Stelle im Code. |
 | Auslöser | Ein neuer Nachweis. Optional ein monatlicher Lauf mit Mindestabstand pro Broker (Vorgabe 6 Monate, Warnung bei weniger), wegen Art. 12 Abs. 5 DSGVO („exzessiv“). |
 | Wiederholung | Fester Baustein: Jede Runde verweist auf die vorige (Datum, Aktenzeichen). Mit jedem Antrag geht ein Widerspruch nach Art. 21 mit. |
@@ -79,7 +80,7 @@ Jede Scheibe endet in einem prüfbaren Zustand.
 | 3 | App aus der Vorlage `home-assistant/apps-example`, lokal unter `local_apps` | App startet in HA |
 | 4 | Ingress-Oberfläche: Postfach einrichten (Verbindungstest), Personen pro HA-Nutzer | Personen sind nur für ihren HA-Nutzer sichtbar |
 | 5 | Sensoren und Handy-Benachrichtigungen über die Core-API | Sensor „X Broker haben dich“, Knopf löst einen Entwurf aus |
-| 6 | Versand und Antworten (Art. 15, 17, 21), Antworten erkennen | Ende-zu-Ende-Test mit dem echten Gmail-Konto |
+| 6 | Versand und Antworten (Art. 15, 17, 21), Antworten erkennen; nur EU und USA (siehe Erstausbau) | Ende-zu-Ende-Test mit dem echten Gmail-Konto |
 | 7 | Ausbau: Alias-Leaks, monatlicher Modus, Herkunftsketten, ggf. Integration | je Baustein |
 
 ## Vorgaben aus der offiziellen App-Doku
