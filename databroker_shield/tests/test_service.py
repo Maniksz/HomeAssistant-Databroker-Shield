@@ -275,6 +275,26 @@ class CycleTest(ServiceTestCase):
             "Scan waiting: no broker list yet; it runs after the first sync",
         )
 
+    def test_a_later_cycle_with_a_reachable_upstream_applies_the_sync(self) -> None:
+        """Covers AE2: the loop recovers on its own once upstream answers."""
+        server = self.serve_imap(gmail([mail(5)], []))
+        fixture = serve_folder(FIXTURES / "new")
+        calls = []
+
+        def opener(request, timeout):
+            calls.append(request.full_url)
+            if len(calls) == 1:
+                raise OSError("Network is unreachable")
+            return fixture(request, timeout)
+
+        text, _ = self.run_serve(self.options(server.port), opener=opener, cycles=2)
+
+        first, second = self.blocks(text)
+        self.assertTrue(first[0].startswith("Sync failed: "))
+        self.assertEqual(first[1], "Scan waiting: no broker list yet; it runs after the first sync")
+        self.assertEqual(second[0], SOURCE_LINE)
+        self.assertIn("Scan: done", second)
+
     def test_failed_sync_still_scans_against_the_stored_broker_list(self) -> None:
         """Covers AE2."""
         server = self.serve_imap(gmail([mail(5)], []))
