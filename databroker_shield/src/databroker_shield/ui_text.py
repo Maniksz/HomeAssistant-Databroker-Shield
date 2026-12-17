@@ -147,11 +147,11 @@ KIND_ADD_HEADINGS: Mapping[IdentityKind, str] = {
 STATUS_LEGEND = "Status"
 STATUSES: Mapping[IdentityStatus, str] = {
     IdentityStatus.CURRENT: "aktuell",
-    IdentityStatus.FORMER: "früher",
+    IdentityStatus.FORMER: "veraltet",
 }
 MARK_AS: Mapping[IdentityStatus, str] = {
     IdentityStatus.CURRENT: "Als aktuell markieren",
-    IdentityStatus.FORMER: "Als früher markieren",
+    IdentityStatus.FORMER: "Als veraltet markieren",
 }
 UNCONFIRMED = "unbestätigt – noch nicht geschützt"
 DELETE_BUTTON = "Löschen"

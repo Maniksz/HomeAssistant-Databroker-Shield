@@ -523,9 +523,9 @@ class PersonPageTest(unittest.TestCase):
             items,
             [
                 "erika@example.orgMail-Adresseaktuellunbestätigt – noch nicht geschützt"
-                "Als früher markierenLöschen",
-                "+15550100123TelefonnummerfrüherAls aktuell markierenLöschen",
-                "Musterweg 1, 12345 Musterstadt, DEPostanschriftaktuellAls früher markierenLöschen",
+                "Als veraltet markierenLöschen",
+                "+15550100123TelefonnummerveraltetAls aktuell markierenLöschen",
+                "Musterweg 1, 12345 Musterstadt, DEPostanschriftaktuellAls veraltet markierenLöschen",
             ],
         )
         (contacts,) = [s for s in parsed.by_tag("section") if s.text.startswith("Kontaktdaten")]
@@ -545,7 +545,7 @@ class PersonPageTest(unittest.TestCase):
 
         (item,) = parsed.by_class("identity")
         self.assertEqual(
-            item.text, "erika@example.orgMail-AdresseaktuellAls früher markierenLöschen"
+            item.text, "erika@example.orgMail-AdresseaktuellAls veraltet markierenLöschen"
         )
 
     def test_kind_without_identity_shows_only_its_add_form(self) -> None:
@@ -608,7 +608,7 @@ class PersonPageTest(unittest.TestCase):
                     [(r.attrs["type"], r.attrs["value"], "checked" in r.attrs) for r in radios],
                     [("radio", "current", True), ("radio", "former", False)],
                 )
-                self.assertEqual([labels[r.attrs["id"]] for r in radios], [" aktuell", " früher"])
+                self.assertEqual([labels[r.attrs["id"]] for r in radios], [" aktuell", " veraltet"])
                 (legend,) = form.by_tag("legend")
                 self.assertEqual(legend.text, "Status")
         hints = {
@@ -1365,7 +1365,7 @@ class PageSafetyTest(unittest.TestCase):
 
     def test_a_button_class_styles_nothing_but_buttons(self) -> None:
         """A class shared by a button and a text line lets the line's margin move the
-        button: in a row, "Als früher markieren" sat 4px below "Löschen"."""
+        button: in a row, "Als veraltet markieren" sat 4px below "Löschen"."""
         on_buttons: set[str] = set()
         on_others: set[str] = set()
         for page in every_page().values():
