@@ -3,7 +3,10 @@
 #
 # Builds local/databroker-shield, then runs the app container on an internal
 # Docker network next to a sidecar (scripts/smoke_fakes.py) that answers as
-# imap.test, api.github.com and raw.githubusercontent.com. A throwaway CA made
+# imap.test, api.github.com and raw.githubusercontent.com. The network holds
+# 172.30.32.2, the Supervisor's Ingress address: a client sidecar pinned there
+# (scripts/smoke_ingress.py) drives the panel as the proxy would, and every
+# unpinned container draws from .128-.255, so none takes it. A throwaway CA made
 # in a scratch directory outside the repository reaches the app only through
 # SSL_CERT_FILE; TLS checks stay on. Every container, the network and the
 # scratch directory are removed on exit, also after a failed check or Ctrl-C.
@@ -20,6 +23,15 @@ RUN=dbs-smoke-$$
 NETWORK=$RUN-net
 FAKES=$RUN-fakes
 APP=$RUN-app
+CLIENT=$RUN-client
+SUBNET=172.30.32.0/24
+UNPINNED=172.30.32.128/25
+INGRESS_IP=172.30.32.2
+APP_IP=172.30.32.10
+# Invented Home Assistant user IDs: 32 lowercase hex characters, as HA makes them.
+USER_A=3f9c2a7e5b1d4c8a9e6f0b2d4a7c1e5f
+USER_B=b8e1d4f7a2c5e9b3d6f0a4c7e1b5d8f2
+CLI_NAME="Otto Normalverbraucher"
 # Invented values only: the sentinel must never show up in logs or /data.
 SENTINEL=Smoke-Sentinel-Pw-4b8e
 USER_NAME=scan.worker@mail.example.org
@@ -27,7 +39,7 @@ ADDRESS=shield@mail.example.org
 SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/dbs-smoke.XXXXXX")
 
 cleanup() {
-    "$DOCKER" rm -f "$APP" "$FAKES" >/dev/null 2>&1 || true
+    "$DOCKER" rm -f "$APP" "$FAKES" "$CLIENT" >/dev/null 2>&1 || true
     "$DOCKER" network rm "$NETWORK" >/dev/null 2>&1 || true
     rm -rf "$SCRATCH"
 }
@@ -116,12 +128,32 @@ start_fakes() {
 start_app() {
     "$DOCKER" rm -f "$APP" >/dev/null 2>&1 || true
     "$DOCKER" run -d --name "$APP" --platform "$PLATFORM" --log-opt max-size=1m \
-        --network "$NETWORK" \
+        --network "$NETWORK" --ip "$APP_IP" \
         -v "$SCRATCH/$1:/data" \
         -v "$SCRATCH/trust:/trust:ro" \
         -e SSL_CERT_FILE=/trust/ca.pem \
         -e SSL_CERT_DIR=/trust/empty \
         "$IMAGE" >/dev/null
+}
+
+# Run scripts/smoke_ingress.py against the app's panel. The first argument is
+# "ingress" for a client at the Supervisor's address or "foreign" for any other;
+# options for docker run (such as -d) and then the client's arguments follow.
+panel_client() {
+    local pin=()
+    [[ $1 == ingress ]] && pin=(--ip "$INGRESS_IP")
+    shift
+    local options=()
+    while [[ $1 == -* ]]; do
+        options+=("$1")
+        shift
+    done
+    "$DOCKER" run --rm --name "$CLIENT" --platform "$PLATFORM" --log-opt max-size=1m \
+        --network "$NETWORK" ${pin[@]+"${pin[@]}"} ${options[@]+"${options[@]}"} \
+        -v "$APP_DIR/scripts:/smoke/scripts:ro" \
+        -e SMOKE_SENTINEL="$SENTINEL" \
+        --entrypoint /usr/local/bin/python3 \
+        "$IMAGE" /smoke/scripts/smoke_ingress.py --host "$APP_IP" "$@"
 }
 
 # Run the app in the foreground until it exits; prints its output.
@@ -191,9 +223,11 @@ make_data ae2-none none
 make_data ae3-interval none ', "interval_hours": 0'
 make_data ae3-password mailbox ', "mailbox_password": "qzxv wkpj"'
 make_data ae3-schema none
+# Port 1993 of the fake mail server refuses every login.
+make_data panel mailbox ', "mailbox_port": 1993'
 pass "certificates and options in $SCRATCH"
 
-"$DOCKER" network create --internal "$NETWORK" >/dev/null
+"$DOCKER" network create --internal --subnet "$SUBNET" --ip-range "$UNPINNED" "$NETWORK" >/dev/null
 start_fakes on
 
 step "AE1: first cycle syncs, scans and keeps the secret"
@@ -287,6 +321,67 @@ if grep -qaF "qzxv" "$SCRATCH/ae3-password"/*.sqlite3 2>/dev/null; then fail "pa
     --entrypoint /usr/local/bin/python3 "$IMAGE" -c \
     'import sqlite3; sqlite3.connect("/data/databroker-shield.sqlite3").execute("PRAGMA user_version = 99")'
 expect_stop ae3-schema \
-    "database schema version 99 is newer than this app supports (3); update the app"
+    "database schema version 99 is newer than this app supports (4); update the app"
+
+step "Panel: answers within 10 s of the start while the fake GitHub holds the sync"
+start_fakes slow
+started=$(date +%s)
+start_app panel
+panel_client ingress ready --user "$USER_A"
+answered=$(($(date +%s) - started))
+((answered < 10)) || fail "panel answered after $answered s"
+if "$DOCKER" logs "$APP" 2>&1 | grep -q '^Next cycle: '; then fail "first cycle already done"; fi
+pass "panel answered $answered s after the start, during the first sync"
+wait_for_log "$APP" "^Next cycle: "
+panel_block=$(block "$APP" 1)
+printf '%s\n' "$panel_block"
+expect_line "$panel_block" "Sync: applied from github:gary23w/f-ck_data_brokers@main (commit e75fc42)"
+expect_line "$panel_block" "Scan failed: login refused by the mail server"
+
+step "Panel: a person from the CLI, then two HA users (AE1, AE3, AE4)"
+seeded=$("$DOCKER" exec "$APP" /usr/local/bin/python3 -m databroker_shield \
+    --db /data/databroker-shield.sqlite3 person add "$CLI_NAME")
+[[ $seeded =~ ^Added\ person\ ([0-9]+):\  ]] || fail "CLI person not added: $seeded"
+cli_person=${BASH_REMATCH[1]}
+listed=$("$DOCKER" exec "$APP" /usr/local/bin/python3 -m databroker_shield \
+    --db /data/databroker-shield.sqlite3 person list)
+expect_line "$listed" "    no HA user"
+pass "CLI person $cli_person has no HA user"
+panel_client ingress checks --user-a "$USER_A" --user-b "$USER_B" \
+    --cli-person "$cli_person" --cli-name "$CLI_NAME"
+panel_client foreign foreign --user "$USER_A"
+
+step "Panel: no secret and no -wal in /data while the app sleeps"
+for file in "$SCRATCH/panel"/*; do
+    [[ $(basename "$file") == options.json ]] && continue
+    if grep -qaF -- "$SENTINEL" "$file"; then fail "sentinel in $(basename "$file")"; fi
+done
+pass "no sentinel in /data besides options.json"
+files=$(cd "$SCRATCH/panel" && ls -A | tr '\n' ' ')
+[[ $files == "databroker-shield.sqlite3 options.json " ]] || fail "/data during sleep: $files"
+pass "/data during sleep: $files"
+
+step "Panel: stop within 10 s with an idle connection open"
+panel_client ingress -d hold >/dev/null
+wait_for_log "$CLIENT" "holding" 1 60
+started=$(date +%s)
+"$DOCKER" stop -t 10 "$APP" >/dev/null
+stopped=$(($(date +%s) - started))
+((stopped < 10)) || fail "stop took $stopped s"
+pass "stopped after $stopped s"
+"$DOCKER" rm -f "$CLIENT" >/dev/null 2>&1 || true
+
+step "Panel: the app log holds status blocks only"
+panel_log=$("$DOCKER" logs "$APP" 2>&1)
+if grep -nE 'GET |POST |HTTP/|Traceback|ui: unexpected' <<<"$panel_log"; then
+    fail "request line, traceback or unexpected error in the app log"
+fi
+pass "no request line, traceback or unexpected error"
+[[ $(grep -c '^Cycle started ' <<<"$panel_log") == 1 ]] || fail "not one cycle start"
+[[ $(grep -c '^Next cycle: ' <<<"$panel_log") == 1 ]] || fail "not one cycle end"
+[[ $(block "$APP" 1) == "$panel_block" ]] || fail "status block changed"
+pass "one intact status block"
+no_sentinel "$panel_log" "app log"
+"$DOCKER" rm -f "$APP" >/dev/null
 
 printf '\nSmoke run passed.\n'
