@@ -16,7 +16,8 @@
 # every request. The last section runs the app with that token and checks the
 # sensors, drafts, notification, recovery and secret hygiene against it
 # (scripts/smoke_core.py); the sections before it run without a token, as Slices
-# 3 and 4 did.
+# 3 and 4 did. A final run on fresh data and a fresh fake starts inside a 502
+# window and proves the cycle's notification is sent once Core answers again.
 #
 # Usage: scripts/docker_smoke.sh   (exits 0 when every check passed)
 
@@ -265,6 +266,7 @@ make_data ae3-schema none
 # Port 1993 of the fake mail server refuses every login.
 make_data panel mailbox ', "mailbox_port": 1993'
 make_data ha mailbox ", \"notify_entity\": \"$NOTIFY_ENTITY\""
+make_data ae5 mailbox ", \"notify_entity\": \"$NOTIFY_ENTITY\""
 pass "certificates and options in $SCRATCH"
 
 "$DOCKER" network create --internal --subnet "$SUBNET" --ip-range "$UNPINNED" "$NETWORK" >/dev/null
@@ -513,6 +515,36 @@ core_check final --since "$mark" \
     --absent "$ADDRESS" --absent "$USER_NAME" --absent "$USER_A" --absent "$USER_B" \
     --absent example.org --absent ca-1461 --absent "33 Mile Radius"
 no_sentinel "$("$DOCKER" logs "$APP" 2>&1)" "app log"
+"$DOCKER" rm -f "$APP" >/dev/null
+
+step "AE5: a first cycle during 502 notifies once Core answers again"
+# A fresh fake records from zero; the window stays open until the cycle's pass met it.
+start_fakes on
+core_check down --seconds 600
+start_app ae5 core
+wait_for_log "$APP" "^Next cycle: "
+ae5_first=$(block "$APP" 1)
+printf '%s\n' "$ae5_first"
+expect_line "$ae5_first" "Scan: done"
+expect_prefix "$ae5_first" 'new  ca-1461  "33 Mile Radius LLC"  strong  mail.33mileradius.com  main'
+core_check pending --message "Arbeits-Postfach: 1 neuer Broker"
+wait_for_log "$APP" "^ha: Home Assistant answers again$" 1 30
+ae5_log=$("$DOCKER" logs "$APP" 2>&1)
+[[ $(grep -cxF "$down_line" <<<"$ae5_log") == 1 ]] || fail "not one line: $down_line"
+pass "$down_line"
+[[ $(grep -cxF "ha: Home Assistant answers again" <<<"$ae5_log") == 1 ]] ||
+    fail "not one line: ha: Home Assistant answers again"
+pass "ha: Home Assistant answers again"
+other=$(grep '^ha: ' <<<"$ae5_log" | grep -vxF -e "$down_line" -e "ha: Home Assistant answers again" || true)
+[[ -z $other ]] || fail "other publisher lines: $other"
+pass "no other publisher line"
+no_sentinel "$ae5_log" "app log"
+started=$(date +%s)
+"$DOCKER" stop -t 10 "$APP" >/dev/null
+stopped=$(($(date +%s) - started))
+((stopped < 10)) || fail "stop took $stopped s"
+pass "stopped after $stopped s"
+core_check once --message "Arbeits-Postfach: 1 neuer Broker"
 "$DOCKER" rm -f "$APP" >/dev/null
 
 printf '\nSmoke run passed.\n'

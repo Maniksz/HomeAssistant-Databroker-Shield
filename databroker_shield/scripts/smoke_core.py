@@ -13,6 +13,9 @@ Modes:
   down      Core answers 502 for a number of seconds
   recovery  after the 502 window: start cleanup and a full re-push (AE2, AE3)
   final     every recorded request: paths, token, secrets and notifications (AE4, AE6)
+  pending   the first cycle's notice waits out a 502 window, which it then ends,
+            and goes out once Core answers again (AE5)
+  once      after the app stopped, that notice is still the only notify call (AE5)
 
 Prints one ``ok`` line per check; the first violation prints ``FAIL`` and exits 1.
 The sentinels come in ``SMOKE_TOKEN`` and ``SMOKE_SENTINEL``. Also imported by
@@ -22,6 +25,7 @@ The sentinels come in ``SMOKE_TOKEN`` and ``SMOKE_SENTINEL``. Also imported by
 import argparse
 import dataclasses
 import http.client
+import itertools
 import json
 import os
 import re
@@ -40,6 +44,12 @@ TITLE = "Databroker Shield"
 RESTART_SECONDS = 45
 RECOVERY_SECONDS = 60
 """R7: every sensor is back within one minute of Core answering again."""
+TICK_SECONDS = 30
+"""The publisher's longest wait between two passes; a pass woken earlier is not a tick."""
+PENDING_SECONDS = 45
+"""After the 502 window ends, the next tick sends the pending notice."""
+WOKEN_SECONDS = 15
+"""After the cycle's status block, its pass reaches the fake within this time."""
 
 
 class Failure(Exception):
@@ -86,6 +96,15 @@ class Dump:
 
     def since(self, mark: int) -> list[dict]:
         return self.requests[mark:]
+
+    def notify_requests(self) -> list[dict]:
+        """Every read of the notify entity and every notify call."""
+        entity = f"{CORE_PATH}/states/{NOTIFY_ENTITY}"
+        return [
+            request
+            for request in self.requests
+            if (request["method"], request["path"]) in (("GET", entity), ("POST", NOTIFY_PATH))
+        ]
 
     def notify_calls(self, mark: int = 0) -> list[dict]:
         return [
@@ -210,6 +229,64 @@ def recovery(control: Control, mark: int, gone: str) -> None:
     ok(f"AE3: all {len(own)} sensors re-sent {latest:.0f} s after Core answered again")
 
 
+def woken_in_outage(dump: Dump) -> bool:
+    """A pass woken by the cycle met the outage: two 502 answers less than a tick apart.
+
+    Each pass makes one call while Core answers 502, the start pass included, and a
+    tick comes a full tick after the pass before it; only the pass the cycle woke
+    can come sooner.
+    """
+    down = [request["at"] for request in dump.requests if request["status"] == 502]
+    return any(later - earlier < TICK_SECONDS - 1 for earlier, later in itertools.pairwise(down))
+
+
+def check_waiting(dump: Dump) -> None:
+    """The cycle's pass met the 502 window and nothing about the notice reached Core."""
+    check(woken_in_outage(dump), "the pass after the cycle did not meet the 502 window")
+    asked = [f"{request['method']} {request['path']}" for request in dump.notify_requests()]
+    check(not asked, f"notify requests during the 502 window: {asked}")
+
+
+def check_sent_once(dump: Dump, message: str) -> None:
+    """One notify call, accepted after the window ended and after a read of the entity."""
+    during = [request for request in dump.requests if request["at"] < dump.down_until]
+    check(during, "no request during the 502 window")
+    check(all(request["status"] == 502 for request in during), "Core answered in the window")
+    check(
+        all(request["at"] > dump.down_until for request in dump.notify_requests()),
+        "a notify request during the 502 window",
+    )
+    calls = dump.notify_calls()
+    check(len(calls) == 1, f"{len(calls)} notify calls")
+    call = calls[0]
+    check(call["status"] == 200, f"Core answered the notify call with {call['status']}")
+    body = json.loads(call["body"])
+    expected = {"entity_id": NOTIFY_ENTITY, "title": TITLE, "message": message}
+    check(body == expected, f"notify body is {body}")
+    read = [request for request in dump.notify_requests() if request["method"] == "GET"]
+    check(
+        any(request["status"] == 200 and request["at"] < call["at"] for request in read),
+        "no read of the notify entity before the notify call",
+    )
+
+
+def pending(control: Control, message: str) -> None:
+    """The notice waits out the open 502 window; ending it lets the next tick send it."""
+    dump = control.wait(woken_in_outage, WOKEN_SECONDS, "the cycle's pass meeting the 502")
+    check_waiting(dump)
+    ok("AE5: the cycle that found the broker ended while Core answered 502; no notify request")
+    control.down(0)
+    dump = control.wait(lambda dump: dump.notify_calls(), PENDING_SECONDS, "a notify call")
+    check_sent_once(dump, message)
+    after = dump.notify_calls()[0]["at"] - dump.down_until
+    ok(f"AE5: one notify call {after:.0f} s after Core answered again: {message!r}")
+
+
+def once(control: Control, message: str) -> None:
+    check_sent_once(control.dump(), message)
+    ok("AE5: after the app stopped, still one notify call, sent after the 502 window")
+
+
 def final(control: Control, token: str, secrets: list[str], absent: list[str], mark: int) -> None:
     """Every request went to an allowed path with the token only in its Authorization header."""
     dump = control.dump()
@@ -254,6 +331,8 @@ def main() -> int:
     final_parser = modes.add_parser("final")
     final_parser.add_argument("--since", type=int, required=True)
     final_parser.add_argument("--absent", action="append", default=[])
+    modes.add_parser("pending").add_argument("--message", required=True)
+    modes.add_parser("once").add_argument("--message", required=True)
     args = parser.parse_args()
     control = Control(args.control)
     try:
@@ -273,6 +352,8 @@ def main() -> int:
             case "final":
                 secrets = [os.environ["SMOKE_SENTINEL"]]
                 final(control, os.environ["SMOKE_TOKEN"], secrets, args.absent, args.since)
+            case "pending" | "once":
+                (pending if args.mode == "pending" else once)(control, args.message)
     except Failure as failure:
         print(f"FAIL {failure}", file=sys.stderr, flush=True)
         return 1
