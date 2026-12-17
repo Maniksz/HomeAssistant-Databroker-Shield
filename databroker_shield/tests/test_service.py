@@ -5,7 +5,6 @@ from the loopback fake IMAP server; nothing touches the network.
 """
 
 import contextlib
-import imaplib
 import io
 import shutil
 import tempfile
@@ -19,7 +18,14 @@ from databroker_shield.matching import FolderRole, MatchKind, Strength
 from databroker_shield.settings import AppOptions, MailboxSettings, Secret, Upstream
 from databroker_shield.sync import Change, ChangeType, Totals
 from databroker_shield.upstream import RecordKind
-from tests.imap_fake import Behaviour, FakeFolder, FakeImapServer, FakeMail
+from tests.imap_fake import (
+    Behaviour,
+    FakeFolder,
+    FakeImapServer,
+    FakeMail,
+    mail,
+    plain_imap,
+)
 
 FIXTURES = Path(__file__).parent / "fixtures" / "upstream"
 NEW_SHA = "e75fc42a943f09aa49124b6d1567dce327319e15"
@@ -28,7 +34,6 @@ START = datetime(2026, 12, 17, 9, 0, tzinfo=UTC)
 SENTINEL = "Sentinel-Pw-7f3a!"
 USER = "scan.worker@mail.example.org"
 MAILBOX = "shield@mail.example.org"
-BROKER_MAIL = "News <news@mail.33mileradius.com>"
 UPSTREAM = Upstream(repo="gary23w/f-ck_data_brokers", ref="main")
 SOURCE_LINE = "Sync: applied from github:gary23w/f-ck_data_brokers@main (commit e75fc42)"
 COUNT_LINES = [
@@ -99,16 +104,8 @@ def failing_opener(error: BaseException):
     return opener
 
 
-def plain_imap(host: str, port: int) -> imaplib.IMAP4:
-    return imaplib.IMAP4(host, port, timeout=2)
-
-
 def never_called(*args):
     raise AssertionError("must not be called")
-
-
-def mail(uid: int, sender: str = BROKER_MAIL, day: int = 1) -> FakeMail:
-    return FakeMail(uid=uid, internaldate=f"{day:02d}-Dec-2026 09:00:00 +0100", sender=sender)
 
 
 def gmail(all_mail: list[FakeMail], spam: list[FakeMail]) -> list[FakeFolder]:

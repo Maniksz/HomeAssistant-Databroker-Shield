@@ -21,11 +21,14 @@ from databroker_shield.matching import FolderRole, Strength
 from databroker_shield.settings import MailboxSettings, Secret
 from tests.imap_fake import (
     BODY_SENTINEL,
+    BROKER_MAIL,
     SUBJECT_SENTINEL,
     Behaviour,
     FakeFolder,
     FakeImapServer,
     FakeMail,
+    mail,
+    plain_imap,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures" / "upstream"
@@ -42,13 +45,8 @@ ALLOWED = {
     b"UID FETCH",
     b"LOGOUT",
 }
-BROKER_MAIL = "News <news@mail.33mileradius.com>"
 MAIN = FolderRole.MAIN
 JUNK = FolderRole.JUNK
-
-
-def _mail(uid: int, sender: str = BROKER_MAIL, day: int = 1) -> FakeMail:
-    return FakeMail(uid=uid, internaldate=f"{day:02d}-Dec-2026 09:00:00 +0100", sender=sender)
 
 
 def _gmail(all_mail: list[FakeMail], spam: list[FakeMail]) -> list[FakeFolder]:
@@ -56,12 +54,8 @@ def _gmail(all_mail: list[FakeMail], spam: list[FakeMail]) -> list[FakeFolder]:
         FakeFolder("INBOX", "\\HasNoChildren", []),
         FakeFolder('"[Gmail]/All Mail"', "\\All \\HasNoChildren", all_mail),
         FakeFolder('"[Gmail]/Spam"', "\\HasNoChildren \\Junk", spam),
-        FakeFolder('"[Gmail]/Sent Mail"', "\\HasNoChildren \\Sent", [_mail(90)]),
+        FakeFolder('"[Gmail]/Sent Mail"', "\\HasNoChildren \\Sent", [mail(90)]),
     ]
-
-
-def _plain_imap(host: str, port: int) -> imaplib.IMAP4:
-    return imaplib.IMAP4(host, port, timeout=2)
 
 
 def _never_called(*args):
@@ -101,7 +95,7 @@ class ScanTestCase(unittest.TestCase):
             password=Secret(SENTINEL),
             address=MAILBOX,
         )
-        return scan.run(conn or self.conn, lambda: settings, factory=_plain_imap)
+        return scan.run(conn or self.conn, lambda: settings, factory=plain_imap)
 
     def stored(self, conn=None) -> list[tuple]:
         return (
@@ -129,8 +123,8 @@ class FixtureScanTest(ScanTestCase):
         """Covers AE1."""
         server = self.serve(
             _gmail(
-                [_mail(5), _mail(6, sender='"Friend" <friend@unrelated.example>')],
-                [_mail(7, day=2)],
+                [mail(5), mail(6, sender='"Friend" <friend@unrelated.example>')],
+                [mail(7, day=2)],
             )
         )
 
@@ -161,8 +155,8 @@ class FixtureScanTest(ScanTestCase):
 
     def test_second_scan_changes_nothing_and_newer_mail_widens(self) -> None:
         """Covers AE2."""
-        all_mail = [_mail(5), _mail(6, sender="friend@unrelated.example")]
-        server = self.serve(_gmail(all_mail, [_mail(7, day=2)]))
+        all_mail = [mail(5), mail(6, sender="friend@unrelated.example")]
+        server = self.serve(_gmail(all_mail, [mail(7, day=2)]))
         self.scan(server)
         before = self.stored()
 
@@ -172,7 +166,7 @@ class FixtureScanTest(ScanTestCase):
         self.assertEqual(again.counts[MAIN], scan.RoleCounts(read=2, matched=1, skipped=0))
         self.assertEqual(self.stored(), before)
 
-        all_mail.append(_mail(8, day=9))
+        all_mail.append(mail(8, day=9))
         widened = self.scan(server)
 
         self.assertEqual(
@@ -183,7 +177,7 @@ class FixtureScanTest(ScanTestCase):
         )
 
     def test_renumbered_uids_under_a_new_uidvalidity_give_the_same_rows(self) -> None:
-        server = self.serve(_gmail([_mail(5), _mail(6, day=3)], [_mail(7)]))
+        server = self.serve(_gmail([mail(5), mail(6, day=3)], [mail(7)]))
         self.scan(server)
         before = self.stored()
         server.renumber(1000)
@@ -195,9 +189,9 @@ class FixtureScanTest(ScanTestCase):
 
     def test_disconnect_in_the_second_batch_keeps_the_first_and_a_rerun_completes(self) -> None:
         mails = [FakeMail(uid=1, internaldate="bad date", sender=BROKER_MAIL)]
-        mails += [_mail(uid) for uid in range(2, 501)]
-        mails += [_mail(uid, sender="x@docs.google.com", day=2) for uid in range(501, 600)]
-        mails.append(_mail(600, day=5))
+        mails += [mail(uid) for uid in range(2, 501)]
+        mails += [mail(uid, sender="x@docs.google.com", day=2) for uid in range(501, 600)]
+        mails.append(mail(600, day=5))
         dropping = self.serve(_gmail(mails, []), drop_on_fetch=2)
 
         with self.assertRaises(MailboxError) as caught:
@@ -230,10 +224,10 @@ class FixtureScanTest(ScanTestCase):
         )
 
     def test_unchanged_row_does_not_hide_a_new_row_after_it(self) -> None:
-        all_mail = [_mail(1)]
+        all_mail = [mail(1)]
         server = self.serve(_gmail(all_mail, []))
         self.scan(server)
-        all_mail.append(_mail(2, sender="offers@bestpickreports.com"))
+        all_mail.append(mail(2, sender="offers@bestpickreports.com"))
 
         result = self.scan(server)
 
@@ -242,10 +236,10 @@ class FixtureScanTest(ScanTestCase):
     def test_unreadable_mails_are_skipped_and_the_rest_of_the_batch_is_stored(self) -> None:
         all_mail = [
             FakeMail(uid=1, internaldate="31-Feb-2026 09:00:00 +0100", sender=BROKER_MAIL),
-            _mail(2, sender="undisclosed-recipients:;"),
-            _mail(3, sender="news@ü.xn--zz"),
+            mail(2, sender="undisclosed-recipients:;"),
+            mail(3, sender="news@ü.xn--zz"),
             FakeMail(uid=4, internaldate="01-Jan-0001 00:30:00 +0100", sender=BROKER_MAIL),
-            _mail(5),
+            mail(5),
         ]
         server = self.serve(_gmail(all_mail, []), unsolicited=True, uid_after_literal=True)
 
@@ -257,8 +251,8 @@ class FixtureScanTest(ScanTestCase):
     def test_server_without_special_use_flags_is_scanned_through_inbox_only(self) -> None:
         server = self.serve(
             [
-                FakeFolder("Archive", "\\HasNoChildren", [_mail(1)]),
-                FakeFolder("INBOX", "\\HasNoChildren", [_mail(2)]),
+                FakeFolder("Archive", "\\HasNoChildren", [mail(1)]),
+                FakeFolder("INBOX", "\\HasNoChildren", [mail(2)]),
             ]
         )
 
@@ -272,8 +266,8 @@ class FixtureScanTest(ScanTestCase):
     def test_folder_names_with_spaces_or_as_literal_are_examined_as_listed(self) -> None:
         server = self.serve(
             [
-                FakeFolder('"Alle Nachrichten"', "\\All", [_mail(1)]),
-                FakeFolder('Unerwünscht "Spam"', "\\Junk", [_mail(2)], literal_name=True),
+                FakeFolder('"Alle Nachrichten"', "\\All", [mail(1)]),
+                FakeFolder('Unerwünscht "Spam"', "\\Junk", [mail(2)], literal_name=True),
             ]
         )
 
@@ -294,7 +288,7 @@ class FixtureScanTest(ScanTestCase):
         self.assertNotIn(b"UID FETCH", server.commands())
 
     def test_mail_content_never_reaches_the_database_or_the_result(self) -> None:
-        server = self.serve(_gmail([_mail(1), _mail(2, sender="a@unrelated.example")], [_mail(3)]))
+        server = self.serve(_gmail([mail(1), mail(2, sender="a@unrelated.example")], [mail(3)]))
 
         result = self.scan(server)
         self.conn.close()
@@ -306,7 +300,7 @@ class FixtureScanTest(ScanTestCase):
                     self.assertNotIn(sentinel.encode(), path.read_bytes())
 
     def test_refused_login_is_a_mailbox_error_without_chain(self) -> None:
-        server = self.serve(_gmail([_mail(1)], []), refuse_login=True)
+        server = self.serve(_gmail([mail(1)], []), refuse_login=True)
 
         with self.assertRaises(MailboxError) as caught:
             self.scan(server)
@@ -317,7 +311,7 @@ class FixtureScanTest(ScanTestCase):
         self.assertNotIn(b"LOGOUT", server.commands())
 
     def test_refused_examine_is_an_unexpected_answer(self) -> None:
-        server = self.serve(_gmail([_mail(1)], []), refuse_examine=True)
+        server = self.serve(_gmail([mail(1)], []), refuse_examine=True)
 
         with self.assertRaises(MailboxError) as caught:
             self.scan(server)
@@ -333,13 +327,13 @@ class FixtureScanTest(ScanTestCase):
         )
 
         with self.assertRaises(MailboxError) as caught:
-            scan.run(self.conn, lambda: settings, factory=_plain_imap)
+            scan.run(self.conn, lambda: settings, factory=plain_imap)
 
         self.assertEqual(str(caught.exception), "could not connect to the mail server")
 
     def test_user_imaplib_cannot_encode_is_an_unexpected_answer(self) -> None:
         """Settings refuse such a user; this pins the adapter's backstop."""
-        server = self.serve(_gmail([_mail(1)], []))
+        server = self.serve(_gmail([mail(1)], []))
         settings = MailboxSettings(
             host="127.0.0.1",
             port=server.port,
@@ -349,7 +343,7 @@ class FixtureScanTest(ScanTestCase):
         )
 
         with self.assertRaises(MailboxError) as caught:
-            scan.run(self.conn, lambda: settings, factory=_plain_imap)
+            scan.run(self.conn, lambda: settings, factory=plain_imap)
 
         self.assertEqual(str(caught.exception), "the mail server sent an unexpected answer")
 
@@ -404,7 +398,7 @@ class TlsScanTest(ScanTestCase):
         cert, key = _throwaway_certificate(self.tmp)
         server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         server_context.load_cert_chain(cert, key)
-        server = FakeImapServer(_gmail([_mail(5)], []), ssl_context=server_context).start()
+        server = FakeImapServer(_gmail([mail(5)], []), ssl_context=server_context).start()
         self.addCleanup(server.stop)
         settings = MailboxSettings(
             host="127.0.0.1",
@@ -439,7 +433,7 @@ class SyncThenScanTest(ScanTestCase):
     def test_broker_added_by_a_sync_matches_mail_scanned_before(self) -> None:
         one = '"ca-1": {"name": "One", "website": "one.example"}'
         two = '"ca-2": {"name": "Two", "website": "https://www.two.example"}'
-        server = self.serve(_gmail([_mail(1, sender="news@mail.two.example")], []))
+        server = self.serve(_gmail([mail(1, sender="news@mail.two.example")], []))
         self.sync(self.write_upstream("first", one))
         self.assertEqual(self.scan(server).rows, ())
 
@@ -461,11 +455,11 @@ class SyncThenScanTest(ScanTestCase):
 class ConnectionLifetimeTest(ScanTestCase):
     def test_connection_object_is_dropped_when_the_session_ends(self) -> None:
         """imaplib logs the LOGIN line, password included: nothing may keep the connection."""
-        server = self.serve(_gmail([_mail(1)], []))
+        server = self.serve(_gmail([mail(1)], []))
         opened = []
 
         def factory(host: str, port: int) -> imaplib.IMAP4:
-            conn = _plain_imap(host, port)
+            conn = plain_imap(host, port)
             opened.append(weakref.ref(conn))
             return conn
 

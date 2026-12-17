@@ -5,12 +5,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from databroker_shield import settings as app_settings
 from databroker_shield.settings import (
+    AppOptions,
     MailboxSettings,
     Secret,
     SettingsError,
+    Upstream,
+    load_app_options,
     load_options,
+    parse_app_options,
     parse_options,
 )
 
@@ -237,14 +240,14 @@ APP_OPTIONS = {
 }
 
 
-def _app(**changes) -> app_settings.AppOptions:
+def _app(**changes) -> AppOptions:
     options = {**APP_OPTIONS, **changes}
-    return app_settings.parse_app_options(json.dumps(options).encode(), label="test.json")
+    return parse_app_options(json.dumps(options).encode(), label="test.json")
 
 
-def _app_without(key: str) -> app_settings.AppOptions:
+def _app_without(key: str) -> AppOptions:
     options = {name: value for name, value in APP_OPTIONS.items() if name != key}
-    return app_settings.parse_app_options(json.dumps(options).encode(), label="test.json")
+    return parse_app_options(json.dumps(options).encode(), label="test.json")
 
 
 class AppOptionsLeakTest(SecretLeakTest):
@@ -279,9 +282,9 @@ class ParseAppOptionsTest(unittest.TestCase):
 
         self.assertEqual(
             options,
-            app_settings.AppOptions(
+            AppOptions(
                 interval_hours=24,
-                upstream=app_settings.Upstream(repo="gary23w/f-ck_data_brokers", ref="main"),
+                upstream=Upstream(repo="gary23w/f-ck_data_brokers", ref="main"),
                 mailbox=None,
             ),
         )
@@ -342,9 +345,7 @@ class ParseAppOptionsTest(unittest.TestCase):
     def test_given_upstream_is_kept(self) -> None:
         options = _app(upstream_repo="someone/fork", upstream_ref="release/v1.2")
 
-        self.assertEqual(
-            options.upstream, app_settings.Upstream(repo="someone/fork", ref="release/v1.2")
-        )
+        self.assertEqual(options.upstream, Upstream(repo="someone/fork", ref="release/v1.2"))
 
     def test_keys_the_schema_always_supplies_are_required(self) -> None:
         for key in ("interval_hours", "upstream_repo", "upstream_ref"):
@@ -358,23 +359,23 @@ class ParseAppOptionsTest(unittest.TestCase):
             (b"{", "options file test.json is not valid JSON"),
         ):
             with self.subTest(body=body), self.assertRaises(SettingsError) as caught:
-                app_settings.parse_app_options(body, label="test.json")
+                parse_app_options(body, label="test.json")
             self.assertEqual(str(caught.exception), message)
 
     def test_app_options_file_is_read_by_path(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "options.json"
             path.write_text(json.dumps(APP_OPTIONS))
-            self.assertEqual(app_settings.load_app_options(path).interval_hours, 24)
+            self.assertEqual(load_app_options(path).interval_hours, 24)
             path.write_text(json.dumps(APP_OPTIONS | {"interval_hours": 0}))
             with self.assertRaises(SettingsError) as invalid:
-                app_settings.load_app_options(path)
+                load_app_options(path)
             self.assertEqual(
                 str(invalid.exception),
                 f"options file {path}: interval_hours must be a whole number from 1 to 168",
             )
             with self.assertRaises(SettingsError) as caught:
-                app_settings.load_app_options(Path(folder) / "absent.json")
+                load_app_options(Path(folder) / "absent.json")
 
         self.assertEqual(
             str(caught.exception),

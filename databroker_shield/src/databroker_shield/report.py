@@ -40,6 +40,10 @@ def count_lines(changes: Iterable[Change]) -> list[str]:
     return lines
 
 
+def commit_suffix(commit_sha: str | None) -> str:
+    return f" (commit {commit_sha[:7]})" if commit_sha else ""
+
+
 def totals_line(totals: Totals) -> str:
     return (
         f"Active: {totals.brokers} brokers, {totals.platforms} platforms, {totals.aliases} aliases"

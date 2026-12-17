@@ -1,7 +1,6 @@
 """End-to-end tests for the command line, on a temporary database."""
 
 import contextlib
-import imaplib
 import io
 import json
 import shutil
@@ -14,7 +13,14 @@ from pathlib import Path
 
 from databroker_shield import store
 from databroker_shield.cli import main
-from tests.imap_fake import Behaviour, FakeFolder, FakeImapServer, FakeMail
+from tests.imap_fake import (
+    Behaviour,
+    FakeFolder,
+    FakeImapServer,
+    FakeMail,
+    mail,
+    plain_imap,
+)
 
 FIXTURES = Path(__file__).parent / "fixtures" / "upstream"
 NOW = datetime(2026, 12, 17, 9, 0, tzinfo=UTC)
@@ -32,10 +38,6 @@ def _no_network(request, timeout):
 
 def _no_imap(host, port):
     raise AssertionError("unexpected mail server connection")
-
-
-def _plain_imap(host: str, port: int) -> imaplib.IMAP4:
-    return imaplib.IMAP4(host, port, timeout=2)
 
 
 def _serve_fixture(folder: str):
@@ -413,7 +415,6 @@ class RegionCommandTest(CliTestCase):
 SENTINEL = "Sentinel-Pw-7f3a!"
 USER = "scan.worker@mail.example.org"
 MAILBOX = "shield@mail.example.org"
-BROKER_MAIL = "News <news@mail.33mileradius.com>"
 AE1_MAIN = (
     'new  ca-1461  "33 Mile Radius LLC"  strong  mail.33mileradius.com  main'
     "  2026-12-01T08:00:00+00:00 .. 2026-12-01T08:00:00+00:00"
@@ -422,10 +423,6 @@ AE1_JUNK = (
     'new  ca-1461  "33 Mile Radius LLC"  weak  mail.33mileradius.com  junk'
     "  2026-12-02T08:00:00+00:00 .. 2026-12-02T08:00:00+00:00"
 )
-
-
-def _mail(uid: int, sender: str = BROKER_MAIL, day: int = 1) -> FakeMail:
-    return FakeMail(uid=uid, internaldate=f"{day:02d}-Dec-2026 09:00:00 +0100", sender=sender)
 
 
 def _gmail(all_mail: list[FakeMail], spam: list[FakeMail]) -> list[FakeFolder]:
@@ -455,7 +452,7 @@ class ScanCommandTest(CliTestCase):
         return str(path)
 
     def scan(self, options: str) -> tuple[int, str, str]:
-        return self.run_cli("scan", "--options", options, imap_factory=_plain_imap)
+        return self.run_cli("scan", "--options", options, imap_factory=plain_imap)
 
     def assert_nothing_leaks(self, out: str, err: str, password: str = SENTINEL) -> None:
         """Covers R3 and R16 on one exit path."""
@@ -477,7 +474,7 @@ class ScanCommandTest(CliTestCase):
         """Covers AE1."""
         self.sync("new")
         server = self.serve(
-            _gmail([_mail(5), _mail(6, sender="friend@unrelated.example")], [_mail(7, day=2)])
+            _gmail([mail(5), mail(6, sender="friend@unrelated.example")], [mail(7, day=2)])
         )
 
         code, out, err = self.scan(self.options(server.port))
@@ -497,7 +494,7 @@ class ScanCommandTest(CliTestCase):
     def test_second_scan_reports_only_counts(self) -> None:
         """Covers AE2."""
         self.sync("new")
-        server = self.serve(_gmail([_mail(5)], []))
+        server = self.serve(_gmail([mail(5)], []))
         options = self.options(server.port)
         self.scan(options)
 
@@ -510,7 +507,7 @@ class ScanCommandTest(CliTestCase):
 
     def test_evidence_list_prints_rows_with_their_date_range(self) -> None:
         self.sync("new")
-        server = self.serve(_gmail([_mail(5), _mail(6, day=3)], [_mail(7, day=2)]))
+        server = self.serve(_gmail([mail(5), mail(6, day=3)], [mail(7, day=2)]))
         self.scan(self.options(server.port))
 
         code, out, err = self.run_cli("evidence", "list")
@@ -529,7 +526,7 @@ class ScanCommandTest(CliTestCase):
 
     def test_evidence_of_a_broker_removed_later_is_marked(self) -> None:
         self.sync("old")
-        server = self.serve(_gmail([_mail(1, sender="dpo@reworldmedia.com")], []))
+        server = self.serve(_gmail([mail(1, sender="dpo@reworldmedia.com")], []))
         self.scan(self.options(server.port))
         self.sync("new")
 
@@ -548,7 +545,7 @@ class ScanCommandTest(CliTestCase):
     def test_refused_login_exits_with_one_line(self) -> None:
         """Covers AE4."""
         self.sync("new")
-        server = self.serve(_gmail([_mail(1)], []), refuse_login=True)
+        server = self.serve(_gmail([mail(1)], []), refuse_login=True)
 
         self.assert_one_line_error(
             self.scan(self.options(server.port)), "login refused by the mail server"
@@ -556,7 +553,7 @@ class ScanCommandTest(CliTestCase):
 
     def test_mid_fetch_disconnect_exits_with_one_line(self) -> None:
         self.sync("new")
-        server = self.serve(_gmail([_mail(1)], []), drop_on_fetch=1)
+        server = self.serve(_gmail([mail(1)], []), drop_on_fetch=1)
 
         self.assert_one_line_error(
             self.scan(self.options(server.port)), "connection to the mail server was lost"
@@ -611,7 +608,7 @@ class ScanCommandTest(CliTestCase):
         (folder / "more_brokers.json").write_text('{"dead": {}, "found": {}, "left_out": {}}')
         _copy_laws(folder)
         self.run_cli("sync", "--from-dir", str(folder))
-        server = self.serve(_gmail([_mail(1, sender="x@evil.example")], []))
+        server = self.serve(_gmail([mail(1, sender="x@evil.example")], []))
 
         _, out, _ = self.scan(self.options(server.port))
 

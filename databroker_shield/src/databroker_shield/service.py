@@ -149,10 +149,9 @@ def _sync_lines(outcome: SyncOutcome) -> list[str]:
     if isinstance(outcome, StepFailed):
         return [f"Sync failed: {outcome.line}"]
     result = outcome.result
-    commit = f" (commit {outcome.commit_sha[:7]})" if outcome.commit_sha else ""
     state = "applied from" if result.applied else "up to date with"
     lines = [
-        f"Sync: {state} {outcome.source}{commit}",
+        f"Sync: {state} {outcome.source}{report.commit_suffix(outcome.commit_sha)}",
         *report.count_lines(result.changes),
         report.totals_line(result.totals),
         f"Upstream: {len(result.invalid)} invalid entries kept as stored,"

@@ -27,7 +27,6 @@ from databroker_shield import (
     service,
     store,
 )
-from databroker_shield.report import shown as _shown
 from databroker_shield.settings import (
     DEFAULT_OPTIONS,
     SettingsError,
@@ -228,18 +227,17 @@ def _sync(args: argparse.Namespace, conn: sqlite3.Connection, env: _Env) -> int:
         )
     result = store.sync_fetched(conn, files, now=env.clock())
     for key, reason in result.invalid.items():
-        print(_shown(report.invalid_line(key, reason)), file=env.err)
+        print(report.shown(report.invalid_line(key, reason)), file=env.err)
     for warning in result.warnings:
-        print(_shown(report.warning_line(warning)), file=env.err)
-    commit = f" (commit {files.commit_sha[:7]})" if files.commit_sha else ""
-    print(f"Source: {files.source}{commit}", file=env.out)
+        print(report.shown(report.warning_line(warning)), file=env.err)
+    print(f"Source: {files.source}{report.commit_suffix(files.commit_sha)}", file=env.out)
     if not result.applied:
         print("Up to date: same upstream files as the last sync.", file=env.out)
     for line in _change_lines(result.changes):
-        print(_shown(line), file=env.out)
+        print(report.shown(line), file=env.out)
     print(report.totals_line(result.totals), file=env.out)
     for orphan in result.orphaned:
-        print(_shown(report.orphan_line(orphan)), file=env.err)
+        print(report.shown(report.orphan_line(orphan)), file=env.err)
     return 0
 
 
@@ -272,7 +270,7 @@ def _person_list(args: argparse.Namespace, conn: sqlite3.Connection, env: _Env) 
             print(f"    identity {identity.id}  {_identity_text(identity)}", file=env.out)
         for region in person.regions:
             note = "" if region.listed else " (no longer listed upstream)"
-            print(_shown(f"    region {region.code}{note}"), file=env.out)
+            print(report.shown(f"    region {region.code}{note}"), file=env.out)
         if not person.regions:
             print("    no legal region: gets no requests", file=env.out)
     return 0
@@ -339,14 +337,14 @@ def _person_brokers(args: argparse.Namespace, conn: sqlite3.Connection, env: _En
         print(_REASONS[result].format(person_id=args.person_id), file=env.out)
         return 0
     for entry in result.brokers:
-        print(_shown(_entry_line(entry)), file=env.out)
+        print(report.shown(_entry_line(entry)), file=env.out)
     for title, entries in (
         ("Platform accounts:", result.platforms),
         ("Business data:", result.business),
     ):
         print(title, file=env.out)
         for entry in entries:
-            print(_shown(f"    {_entry_line(entry)}"), file=env.out)
+            print(report.shown(f"    {_entry_line(entry)}"), file=env.out)
     print(
         f"Applies: {len(result.brokers)} brokers, {len(result.platforms)} platform accounts,"
         f" {len(result.business)} business-data entries",
@@ -374,7 +372,7 @@ def _region_list(args: argparse.Namespace, conn: sqlite3.Connection, env: _Env) 
     for code in sorted(places):
         law = places[code]["law"]
         law_name = records[RecordKind.LAW, law].fields["name"]
-        print(_shown(f"{code}  {places[code]['label']}  {law}  {law_name}"), file=env.out)
+        print(report.shown(f"{code}  {places[code]['label']}  {law}  {law_name}"), file=env.out)
     return 0
 
 
@@ -399,7 +397,7 @@ def _scan(args: argparse.Namespace, conn: sqlite3.Connection, env: _Env) -> int:
     for role, counts in result.counts.items():
         print(report.role_counts_line(role, counts), file=env.out)
     for row in result.rows:
-        print(_shown(report.reported_line(row)), file=env.out)
+        print(report.shown(report.reported_line(row)), file=env.out)
     return 0
 
 
@@ -408,5 +406,5 @@ def _evidence_list(args: argparse.Namespace, conn: sqlite3.Connection, env: _Env
     if not rows:
         print("No evidence yet.", file=env.out)
     for row in rows:
-        print(_shown(report.evidence_line(row)), file=env.out)
+        print(report.shown(report.evidence_line(row)), file=env.out)
     return 0

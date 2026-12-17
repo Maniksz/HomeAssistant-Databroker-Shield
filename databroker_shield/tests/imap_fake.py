@@ -8,6 +8,7 @@ body, so tests can prove that neither reaches the app.
 """
 
 import dataclasses
+import imaplib
 import re
 import socketserver
 import ssl
@@ -17,6 +18,7 @@ import threading
 FETCH_ITEMS = b"(UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM)])"
 SUBJECT_SENTINEL = "Subject-Sentinel-41c9"
 BODY_SENTINEL = "Body-Sentinel-8d2e"
+BROKER_MAIL = "News <news@mail.33mileradius.com>"
 
 _COMMAND = re.compile(rb"([A-Za-z0-9]+) ((?i:UID )?[A-Za-z]+)(?: (.*))?")
 
@@ -243,3 +245,12 @@ def _wire_name(folder: FakeFolder) -> bytes:
         escaped = folder.token.replace("\\", "\\\\").replace('"', '\\"')
         return f'"{escaped}"'.encode()
     return folder.token.encode()
+
+
+def mail(uid: int, sender: str = BROKER_MAIL, day: int = 1) -> FakeMail:
+    return FakeMail(uid=uid, internaldate=f"{day:02d}-Dec-2026 09:00:00 +0100", sender=sender)
+
+
+def plain_imap(host: str, port: int) -> imaplib.IMAP4:
+    """An IMAP factory without TLS, for the loopback server's default mode."""
+    return imaplib.IMAP4(host, port, timeout=2)
