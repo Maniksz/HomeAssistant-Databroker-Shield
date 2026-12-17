@@ -2,7 +2,8 @@
 
 The files are read as text, because the standard library has no YAML
 parser. The checks pin what the requirements depend on, so a stray port,
-Ingress or API key fails here rather than in a review.
+Ingress stream or API key, or a changed Ingress setting, fails here rather
+than in a review.
 """
 
 import json
@@ -11,7 +12,7 @@ import tomllib
 import unittest
 from pathlib import Path
 
-from databroker_shield import fetch
+from databroker_shield import cli, fetch
 from databroker_shield.settings import AppOptions, Upstream, parse_app_options
 
 
@@ -26,7 +27,7 @@ APP = _app_folder()
 FORBIDDEN_KEYS = (
     "ports",
     "host_network",
-    "ingress",
+    "ingress_stream",
     "homeassistant_api",
     "hassio_api",
     "auth_api",
@@ -36,6 +37,12 @@ FORBIDDEN_KEYS = (
     "map",
     "image",
 )
+INGRESS_KEYS = {
+    "ingress": "true",
+    "ingress_port": "8099",
+    "panel_admin": "false",
+    "homeassistant": '"2026.12.0"',
+}
 OPTION_KEYS = {
     "interval_hours",
     "upstream_repo",
@@ -74,6 +81,7 @@ class ConfigTest(unittest.TestCase):
         project = tomllib.loads(_read("pyproject.toml"))["project"]
 
         self.assertEqual(_scalar(self.config, "version"), f'"{project["version"]}"')
+        self.assertEqual(project["version"], "0.2.0")
 
     def test_slug_architecture_and_init(self) -> None:
         self.assertEqual(_scalar(self.config, "slug"), "databroker_shield")
@@ -82,7 +90,14 @@ class ConfigTest(unittest.TestCase):
         )
         self.assertEqual(_scalar(self.config, "init"), "false")
 
-    def test_no_port_ingress_host_network_api_or_image_key(self) -> None:
+    def test_ingress_opens_the_panel_port_for_every_user(self) -> None:
+        for key, value in INGRESS_KEYS.items():
+            with self.subTest(key=key):
+                self.assertEqual(_scalar(self.config, key), value)
+        self.assertEqual(int(INGRESS_KEYS["ingress_port"]), cli.PANEL_ADDRESS[1])
+        self.assertRegex(_scalar(self.config, "panel_icon") or "", r"^mdi:[a-z-]+$")
+
+    def test_no_port_ingress_stream_host_network_api_or_image_key(self) -> None:
         for key in FORBIDDEN_KEYS:
             with self.subTest(key=key):
                 self.assertIsNone(re.search(rf"^\s*{key}:", self.config, re.MULTILINE))
@@ -125,6 +140,14 @@ class DockerfileTest(unittest.TestCase):
             r"3\.14-alpine3\.24-\d{4}\.\d{1,2}\.\d+$",
         )
         self.assertRegex(self.dockerfile, r"(?m)^FROM \$\{BUILD_FROM\}$")
+
+    def test_the_copied_source_tree_holds_the_panel_style_sheet(self) -> None:
+        (source,) = re.findall(
+            r"(?m)^COPY (\S+) /opt/databroker_shield/databroker_shield$", self.dockerfile
+        )
+
+        self.assertEqual(source, "src/databroker_shield")
+        self.assertTrue((APP / source / "style.css").is_file())
 
     def test_nothing_is_installed_and_the_entrypoint_is_the_base_image(self) -> None:
         for word in ("pip", "apk add", "ENTRYPOINT", "bashio", "SSL_CERT_"):
