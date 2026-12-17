@@ -9,15 +9,24 @@ import dataclasses
 import sqlite3
 import sys
 import urllib.request
-from collections import Counter
 from collections.abc import Callable, Sequence
 from contextlib import closing
 from datetime import UTC, datetime
 from typing import TextIO
 
-from databroker_shield import applicability, evidence, fetch, imap_client, people, scan, store
+from databroker_shield import (
+    applicability,
+    evidence,
+    fetch,
+    imap_client,
+    people,
+    report,
+    scan,
+    store,
+)
 from databroker_shield.settings import DEFAULT_OPTIONS, load_options
-from databroker_shield.sync import Change, ChangeType, Totals
+from databroker_shield.report import shown as _shown
+from databroker_shield.sync import Change, ChangeType
 from databroker_shield.upstream import ParseError, RecordKind
 
 DEFAULT_DB = "databroker-shield.sqlite3"
@@ -172,61 +181,25 @@ def _sync(args: argparse.Namespace, conn: sqlite3.Connection, env: _Env) -> int:
         files = fetch.fetch_from_github(
             args.repo or fetch.DEFAULT_REPO, args.ref or fetch.DEFAULT_REF, opener=env.opener
         )
-    result = store.sync_upstream(
-        conn,
-        brokers_body=files.brokers_body,
-        more_body=files.more_body,
-        laws_body=files.laws_body,
-        source=files.source,
-        commit_sha=files.commit_sha,
-        now=env.clock(),
-    )
-    for (kind, key), reason in result.invalid.items():
-        print(
-            _shown(f"warning: invalid {kind.value} entry {key!r} kept as stored: {reason}"),
-            file=env.err,
-        )
+    result = store.sync_fetched(conn, files, now=env.clock())
+    for key, reason in result.invalid.items():
+        print(_shown(report.invalid_line(key, reason)), file=env.err)
     for warning in result.warnings:
-        print(_shown(f"warning: {warning}"), file=env.err)
+        print(_shown(report.warning_line(warning)), file=env.err)
     commit = f" (commit {files.commit_sha[:7]})" if files.commit_sha else ""
     print(f"Source: {files.source}{commit}", file=env.out)
     if not result.applied:
         print("Up to date: same upstream files as the last sync.", file=env.out)
     for line in _change_lines(result.changes):
         print(_shown(line), file=env.out)
-    print(_totals_line(result.totals), file=env.out)
-    # By ID, not name: every Home Assistant admin can read the sync log.
+    print(report.totals_line(result.totals), file=env.out)
     for orphan in result.orphaned:
-        print(
-            _shown(
-                f"warning: person {orphan.person_id} holds region {orphan.code!r},"
-                " which upstream no longer lists"
-            ),
-            file=env.err,
-        )
+        print(_shown(report.orphan_line(orphan)), file=env.err)
     return 0
 
 
-def _shown(text: str) -> str:
-    """Escape control characters so upstream text cannot steer the terminal."""
-    return "".join(
-        char if char.isprintable() else char.encode("unicode_escape").decode("ascii")
-        for char in text
-    )
-
-
 def _change_lines(changes: list[Change]) -> list[str]:
-    lines = [_change_line(change) for change in changes]
-    counts = Counter((change.kind, change.type) for change in changes)
-    for kind in RecordKind:
-        shown = [
-            f"{count} {change_type.value}"
-            for change_type in ChangeType
-            if (count := counts[kind, change_type])
-        ]
-        if shown:
-            lines.append(f"{kind.value}: {', '.join(shown)}")
-    return lines
+    return [_change_line(change) for change in changes] + report.count_lines(changes)
 
 
 def _change_line(change: Change) -> str:
@@ -236,12 +209,6 @@ def _change_line(change: Change) -> str:
     if change.type in _SHOWS_FIELDS and change.fields:
         line += f"  fields: {', '.join(change.fields)}"
     return line
-
-
-def _totals_line(totals: Totals) -> str:
-    return (
-        f"Active: {totals.brokers} brokers, {totals.platforms} platforms, {totals.aliases} aliases"
-    )
 
 
 def _person_add(args: argparse.Namespace, conn: sqlite3.Connection, env: _Env) -> int:
@@ -385,12 +352,9 @@ def _region_remove(args: argparse.Namespace, conn: sqlite3.Connection, env: _Env
 def _scan(args: argparse.Namespace, conn: sqlite3.Connection, env: _Env) -> int:
     result = scan.run(conn, lambda: load_options(args.options), factory=env.imap_factory)
     for role, counts in result.counts.items():
-        print(
-            f"{role.value}: {counts.read} read, {counts.matched} matched, {counts.skipped} skipped",
-            file=env.out,
-        )
+        print(report.role_counts_line(role, counts), file=env.out)
     for row in result.rows:
-        print(_shown(f"{row.outcome.value}  {_evidence_line(row.graded)}"), file=env.out)
+        print(_shown(report.reported_line(row)), file=env.out)
     return 0
 
 
@@ -399,16 +363,5 @@ def _evidence_list(args: argparse.Namespace, conn: sqlite3.Connection, env: _Env
     if not rows:
         print("No evidence yet.", file=env.out)
     for row in rows:
-        print(_shown(_evidence_line(row)), file=env.out)
+        print(_shown(report.evidence_line(row)), file=env.out)
     return 0
-
-
-def _evidence_line(graded: evidence.GradedEvidence) -> str:
-    """One row without its mailbox address, which is never printed."""
-    row = graded.evidence
-    name = "(unknown)" if graded.name is None else f'"{graded.name}"'
-    line = (
-        f"{row.broker_key}  {name}  {graded.strength.value}  {row.sender_domain}"
-        f"  {row.role.value}  {row.first_received.isoformat()} .. {row.last_received.isoformat()}"
-    )
-    return line if graded.listed else f"{line}  (no longer listed upstream)"

@@ -16,6 +16,7 @@ import sqlite3
 from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime
 
+from databroker_shield.fetch import FetchedFiles
 from databroker_shield.lawtable import parse_laws
 from databroker_shield.sync import Change, ChangeType, StoredRecord, Totals, count_totals, diff
 from databroker_shield.upstream import (
@@ -221,6 +222,19 @@ def sync_upstream(
         for change in changes:
             _write_change(conn, run_id, change, snapshot)
         return _result(conn, snapshot, applied=True, changes=changes)
+
+
+def sync_fetched(conn: sqlite3.Connection, files: FetchedFiles, *, now: datetime) -> SyncResult:
+    """Apply the snapshot ``fetch`` returned, recording where it came from."""
+    return sync_upstream(
+        conn,
+        brokers_body=files.brokers_body,
+        more_body=files.more_body,
+        laws_body=files.laws_body,
+        source=files.source,
+        commit_sha=files.commit_sha,
+        now=now,
+    )
 
 
 @contextlib.contextmanager

@@ -24,6 +24,10 @@ BATCH_SIZE = 500
 NO_BROKERS = "no brokers known yet; run sync first"
 
 
+class NoBrokersError(LookupError):
+    """No sync has stored a broker yet, so there is nothing to match mail against."""
+
+
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class RoleCounts:
     read: int
@@ -57,7 +61,7 @@ def run(
     """Scan the mailbox. Refuses before reading settings when no broker is synced."""
     records = load_current(conn)
     if EntryRole.BROKER not in classify_entries(records).values():
-        raise LookupError(NO_BROKERS)
+        raise NoBrokersError(NO_BROKERS)
     index = build_index(records)
     settings = load_settings()
     changed: dict[RowKey, tuple[Evidence, Outcome]] = {}

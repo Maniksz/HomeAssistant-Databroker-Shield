@@ -389,10 +389,12 @@ class SyncThenScanTest(ScanTestCase):
         self.assertEqual(result.rows[0].graded.name, "Two")
 
     def test_scan_without_synced_brokers_connects_to_nothing(self) -> None:
-        with self.assertRaises(LookupError) as caught:
+        with self.assertRaises(scan.NoBrokersError) as caught:
             scan.run(self.conn, _never_called, factory=_never_called)
 
         self.assertEqual(str(caught.exception), "no brokers known yet; run sync first")
+        # The command line still reports it through its LookupError catch.
+        self.assertIsInstance(caught.exception, LookupError)
 
 
 class ConnectionLifetimeTest(ScanTestCase):
