@@ -1,13 +1,13 @@
 # Databroker Shield
 
-Die App hält die Liste der Datenbroker aktuell und durchsucht ein Arbeitspostfach nur lesend nach Post von Brokern. Sie läuft ohne Oberfläche: Beim Start und danach alle `interval_hours` Stunden führt sie einen **Zyklus** aus und schreibt dazu einen kurzen **Statusblock** in den Log-Tab.
+Die App hält die Liste der Datenbroker aktuell und durchsucht ein Arbeitspostfach nur lesend nach Post von Brokern. Beim Start und danach alle `interval_hours` Stunden führt sie einen **Zyklus** aus und schreibt dazu einen kurzen **Statusblock** in den Log-Tab. Daneben hat sie eine eigene **Seite in der Seitenleiste**, auf der jeder HA-Nutzer seine Personen pflegt (siehe unten).
 
 Ein Zyklus besteht aus zwei Schritten:
 
 1. **Sync:** Die Brokerliste wird aus dem Upstream-Repository auf GitHub abgeglichen (`upstream_repo`, `upstream_ref`). Gleiche Dateien wie beim letzten Mal ändern nichts.
 2. **Scan:** Ist ein Postfach eingerichtet, liest die App Absender und Datum aller Mails im Hauptordner und im Spam-Ordner und speichert Nachweise. Sie verschickt nichts und ändert im Postfach nichts.
 
-Alles, was die App behält, liegt in `/data/databroker-shield.sqlite3`. Zwischen zwei Zyklen ist die Datenbank geschlossen.
+Alles, was die App behält, liegt in `/data/databroker-shield.sqlite3`. Zwischen zwei Zyklen ist die Datenbank geschlossen; die Seite öffnet sie nur für die Dauer einer Anfrage.
 
 ## Optionen
 
@@ -63,6 +63,91 @@ Die Zeilen bedeuten:
 
 Die Mailadresse, der Benutzer und das Passwort des Postfachs stehen nie im Log. Steuerzeichen aus Upstream- oder Servertexten werden maskiert ausgegeben, z. B. `\x1b`.
 
+## Die Seite in der Seitenleiste
+
+Über Ingress zeigt die App eine eigene Seite in der Seitenleiste von Home Assistant, sobald im Tab **Info** der Schalter **In Seitenleiste anzeigen** an ist. Jeder HA-Nutzer sieht sie, auch wer kein Administrator ist. Die Seite ist deutsch, kommt ohne JavaScript und ohne Inhalte aus dem Internet aus und folgt der hellen oder dunklen Einstellung des Geräts, nicht dem Design von Home Assistant.
+
+### Was jeder Nutzer sieht
+
+- **Personen:** die Personen, die dieser HA-Nutzer angelegt hat, und das Formular **Person hinzufügen** mit Name und einer ersten Mail-Adresse. Personen anderer Nutzer sieht niemand, auch ein Administrator nicht. Eine Person, die über die Kommandozeile angelegt wurde, gehört keinem HA-Nutzer und erscheint bei niemandem.
+- **Eine Person:** ihre Mail-Adressen, Telefonnummern und Postanschriften, jede `aktuell` oder `früher`, mit Knöpfen zum Umstellen und Löschen und je einem Formular zum Hinzufügen; darunter ihre Regionen mit einer Auswahl und am Ende **Person löschen**. Löschen verlangt das Häkchen „Ja, diese Person endgültig löschen“. Frühere Backups enthalten die Daten weiterhin.
+- **Postfach:** ob ein Arbeitspostfach eingerichtet ist, und der Verbindungstest (siehe unten).
+
+Hinweise auf der Seite:
+
+- **`unbestätigt – noch nicht geschützt`** steht an jeder Mail-Adresse. Die Bestätigung per Code kommt erst mit dem Versand von Mails in einer späteren Version. Bis dahin ist keine Adresse bestätigt, und eine Person hat nur unbestätigte Mail-Adressen.
+- Eine Person behält immer mindestens eine aktuelle Mail-Adresse. Wer die letzte auf `früher` stellt oder löscht, bekommt stattdessen den Hinweis „Eine Person behält mindestens eine aktuelle Mail-Adresse. Füge erst eine weitere hinzu oder lösche die ganze Person.“
+- **`noch keine Anträge (Erstausbau EU/USA)`** steht in der Auswahl und in der Liste der Regionen an jedem Ort außer `eu`, den US-Bundesstaaten und `us_other`. Solche Regionen lassen sich wählen; Anträge gibt es zuerst nur für EU und USA.
+- **`nicht mehr gelistet`** steht an einer Region, die Upstream nicht mehr führt. Sie bleibt bei der Person, bis sie entfernt wird.
+- Vor dem ersten erfolgreichen Sync steht statt der Auswahl: „Regionen stehen nach der ersten erfolgreichen Synchronisierung der Broker-Liste zur Wahl.“
+
+Seiten, die keine Daten zeigen:
+
+| Überschrift | Ursache |
+|---|---|
+| `Kein Home-Assistant-Nutzer` | Die Anfrage kam nicht über die Seitenleiste, also ohne HA-Nutzer. |
+| `Formular abgelaufen` | Das Formular ist ungültig oder stammt von vor einem Neustart der App. Seite neu laden und das Formular erneut ausfüllen; die Eingaben gehen dabei verloren. |
+| `Nicht gefunden` | Die Person oder der Eintrag existiert nicht oder gehört einem anderen HA-Nutzer; beides sieht gleich aus. |
+| `Gerade beschäftigt, bitte erneut senden` | Ein Zyklus schreibt gerade in die Datenbank. Seite neu laden oder erneut senden. |
+| `Ungültige Anfrage` | Die Anfrage war für die App nicht lesbar, etwa zu groß. |
+| `Unerwarteter Fehler` | Siehe `ui: unexpected <Klasse>` unten. |
+
+### Warum das Postfach im Tab Konfiguration steht
+
+Server, Benutzer und App-Passwort werden nur im Tab **Konfiguration** der App eingetragen, den nur HA-Administratoren öffnen können. Die Seite bekommt das Passwort nie und kann es deshalb auch nicht verraten. Sie zeigt nur, ob ein Postfach eingerichtet ist: `Postfach: nicht eingerichtet` oder Server und Port. Benutzer und Mailadresse zeigt sie nie, weil die Adresse des Arbeitspostfachs ein Köder ist, den nur Broker kennen sollen.
+
+Status und Test nutzen die Einstellungen vom letzten Start der App. Nach dem Speichern neuer Optionen die App neu starten.
+
+### Verbindungstest
+
+**Verbindung testen** auf der Postfach-Seite verbindet sich per TLS mit dem Mailserver, meldet sich an, listet die Ordner und meldet sich ab. Der Test liest und sendet keine Mail. Jeder Nutzer der Seite kann ihn starten und sieht das Ergebnis des letzten Tests mit seiner Zeit in UTC (`Letzter Test: …`), vor dem ersten Test `Letzter Test: noch kein Test`. Neu laden wiederholt den Test nicht. Ohne eingerichtetes Postfach fehlt der Knopf, ebenso nach `Anmeldung vom Mailserver abgelehnt.` bis zum Neustart.
+
+| Ergebnis | Ursache |
+|---|---|
+| `Verbindung erfolgreich. Gefundene Ordner: Hauptordner, Spam-Ordner.` | Alles in Ordnung; der Scan liest beide Ordner. |
+| `Verbindung erfolgreich. Gefundene Ordner: Hauptordner.` | Das Postfach hat keinen Ordner mit dem Merkmal `\Junk`; der Scan liest nur den Hauptordner. |
+| `Verbindung erfolgreich. Gefundene Ordner: Spam-Ordner.` | Weder ein Ordner mit `\All` noch `INBOX`, nur einer mit `\Junk`; der Scan liest nur den Spam-Ordner. |
+| `Verbindung erfolgreich. Gefundene Ordner: keine.` | Weder ein Ordner mit `\All` noch `INBOX` noch einer mit `\Junk`; der Scan findet nichts zu lesen. |
+| `Keine Verbindung zum Mailserver möglich.` | Server oder Port falsch, oder keine Verbindung. |
+| `TLS-Prüfung des Mailservers fehlgeschlagen.` | Das Zertifikat des Servers passt nicht zum Hostnamen oder ist nicht vertrauenswürdig. |
+| `Anmeldung vom Mailserver abgelehnt.` | Benutzer oder App-Passwort falsch oder widerrufen. Bis zum nächsten Start der App läuft dann kein Test mehr, damit der Mailserver das Konto nicht sperrt; die Seite sagt das unter dem Ergebnis. Der Scan im Zyklus ist davon nicht betroffen und versucht es weiter (siehe `Scan failed: login refused by the mail server`). |
+| `Verbindung zum Mailserver abgebrochen.` | Die Verbindung brach während des Tests ab. |
+| `Unerwartete Antwort vom Mailserver.` | Der Server antwortete anders als erwartet. |
+| `Unerwarteter Fehler: <Klasse>.` | Ein Fehler, den der Code nicht erwartet. Gezeigt wird nur der Typ, weil sein Text ein Geheimnis enthalten könnte. Bitte mit der Zeile melden. |
+
+Läuft der Test nicht, steht oben auf der Seite einer dieser Hinweise, und das letzte Ergebnis bleibt stehen:
+
+| Hinweis | Ursache |
+|---|---|
+| `Gerade läuft schon ein Test. Bitte lade die Seite gleich neu.` | Ein anderer Nutzer testet gerade; es läuft immer nur ein Test. |
+| `Der letzte Test ist weniger als 60 Sekunden her. Bitte warte kurz und teste erneut.` | Zwischen dem Beginn zweier Tests liegen mindestens 60 Sekunden. Darunter steht `Nächster Test frühestens um …` mit der Zeit in UTC. |
+| `Kein weiterer Test bis zum Neustart der App.` | Der letzte Test endete mit `Anmeldung vom Mailserver abgelehnt.` App-Passwort im Tab **Konfiguration** prüfen und die App neu starten. |
+
+### Im Log
+
+Die Seite schreibt keine Zeile pro Anfrage ins Log. Die einzige Zeile von ihr ist:
+
+- **`ui: unexpected <Klasse>`:** Eine Anfrage an die Seite scheiterte an einem Fehler, den der Code nicht erwartet, oder eine Verbindung brach beim Antworten ab. Gezeigt wird nur der Typ, weil sein Text Personendaten oder ein Geheimnis enthalten könnte; die Seite zeigt `Unerwarteter Fehler`. App und Seite laufen weiter. Bitte mit der Zeile melden.
+
+### Personen eines gelöschten HA-Nutzers
+
+Wird ein HA-Nutzer gelöscht, bleiben seine Personen mit allen Angaben in der Datenbank, erscheinen aber bei niemandem mehr auf der Seite. Auch ein neu angelegter Nutzer mit demselben Namen sieht sie nicht, weil er eine neue ID bekommt. Entfernen kann sie nur ein Administrator über die Kommandozeile im Container (siehe auch „Von Hand im Container“ weiter unten):
+
+```sh
+python3 -m databroker_shield --db /data/databroker-shield.sqlite3 person list
+python3 -m databroker_shield --db /data/databroker-shield.sqlite3 person delete 3
+```
+
+`person list` zeigt unter jeder Person `HA user <ID>` oder `no HA user`. Jede Person, deren ID zu keinem bestehenden HA-Nutzer mehr gehört, mit `person delete` und ihrer Nummer löschen. Frühere Backups enthalten sie weiterhin.
+
+### Wie weit „nur für den eigenen HA-Nutzer sichtbar“ reicht
+
+Innerhalb der Seite sieht und ändert jeder HA-Nutzer nur seine eigenen Personen; eine fremde Person verhält sich wie eine, die es nicht gibt. Darüber hinaus schützt das nicht:
+
+- **HA-Administratoren** kommen über ein Terminal mit der Kommandozeile und über Backups an alle Personen.
+- **Backups** enthalten die Datenbank mit allen Personen aller Nutzer.
+- **Jedes Skript auf dem Origin von Home Assistant**, etwa eine andere Ingress-App oder eine eigene Karte (Custom Card) im Dashboard, kann die Seite im Namen des gerade angemeldeten Nutzers aufrufen und dessen Personen lesen und ändern.
+
 ## Fehlermeldungen
 
 ### Die App startet nicht
@@ -82,6 +167,7 @@ Diese Fehler stoppen die App mit genau einer Zeile und einem Exit-Code ungleich 
 | `error: options file /data/options.json: mailbox_address is required when mailbox_user is no email address` | Benutzername ist keine Mailadresse; `mailbox_address` setzen. |
 | `error: options file /data/options.json: mailbox_address must be an email address` | `mailbox_address` ist keine Mailadresse. |
 | `error: database schema version … is newer than this app supports (…); update the app` | Die Datenbank stammt von einer neueren Version der App, etwa nach dem Zurückspielen eines Backups in eine ältere Version. Die App aktualisieren. |
+| `error: the panel cannot listen on 0.0.0.0:8099: …` | Die Seite kann Port 8099 im Container nicht öffnen, etwa weil AppArmor es verbietet. Siehe den Abschnitt zu AppArmor in der Installationsanleitung. |
 | `error: unexpected <Klasse>; the app stops` | Ein Fehler, den der Code nicht erwartet. Gezeigt wird nur der Typ, weil sein Text ein Geheimnis enthalten könnte. Bitte mit der Zeile melden. |
 
 ### Ein Schritt scheitert, die App läuft weiter

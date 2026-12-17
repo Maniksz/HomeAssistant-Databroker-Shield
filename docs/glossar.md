@@ -5,6 +5,7 @@ Ein Begriff, eine Bedeutung. Im Code stehen die englischen Namen.
 | Begriff | Code | Bedeutung |
 |---|---|---|
 | Person | `Person` | Ein Mensch, für den die App arbeitet (ich, Freunde, Familie). Gehört zu einem HA-Nutzer, der sie sehen darf. |
+| HA-Nutzer | `HaUser`, `parse_ha_user`, `Person.owner` (Spalte `person.owner_user_id`) | Der Home-Assistant-Nutzer, von dem eine Anfrage an die Oberfläche kommt, gelesen aus der Kopfzeile `X-Remote-User-Id`, die genau einmal vorkommen muss. Als Besitzer (`owner`) einer Person ist er der Einzige, der sie in der Oberfläche sieht und ändert. Eine Person aus der Kommandozeile hat keinen. |
 | Identität | `Identity` (`Email`, `PostalAddress`, `Phone`; `IdentityKind`, `IdentityStatus`) | Ein Merkmal einer Person, nach dem Broker suchen: Mailadresse, Postanschrift oder Telefonnummer. Mailadressen gelten erst nach Bestätigung per Code. Status: aktuell oder früher. |
 | Arbeits-Postfach | `WorkMailbox` | Das Postfach, das Anträge sendet und Antworten liest. Seine Adresse ist selbst eine geschützte Identität. |
 | Broker | `Broker` | Eine Firma, die personenbezogene Daten sammelt oder verkauft. Kommt aus der Broker-Liste oder wird von Hand ergänzt. |
@@ -34,6 +35,8 @@ Ein Begriff, eine Bedeutung. Im Code stehen die englischen Namen.
 | Statusblock | `status_text` | Die paar Zeilen, die ein Zyklus ins Log schreibt: Beginn, Abgleich als Zählzeilen, Scan pro Ordnerrolle, neue oder erweiterte Nachweise, nächster Zyklus. Nennt Personen nur mit Nummer, nie das Postfach. |
 | Dauerbetrieb | `serve` (Befehl `serve`) | Die App in Home Assistant: prüft Optionen und Datenbank einmal, dann ein Zyklus beim Start und danach alle `interval_hours` Stunden. Nur ein Fehler beim Start stoppt sie. |
 | Postfach-Einstellungen | `MailboxSettings`, `Secret`, `load_options` | Server, Port, Benutzer, App-Passwort und Mailadresse des Arbeits-Postfachs aus den App-Optionen (`/data/options.json`). Das Passwort ist ein `Secret`, das seinen Wert nie zeigt. |
+| Oberfläche | `ingress` (`PanelServer`), `ui_pages`, `ui_forms`, `ui_text` | Die eigene Seite der App in der Seitenleiste von Home Assistant über Ingress (Port 8099), für jeden HA-Nutzer. Nimmt nur Anfragen vom Supervisor (`172.30.32.2`) an, zeigt jedem nur seine eigenen Personen und kommt ohne JavaScript aus. Alle Texte stehen deutsch in `ui_text`. |
+| Verbindungstest | `mailbox_check`, `MailboxCheck`, `CheckOutcome` | Ein Test des Arbeits-Postfachs von der Oberfläche aus: per TLS verbinden, anmelden, Ordner auflisten, abmelden, ohne Mail zu lesen oder zu senden. Ergebnis sind die gefundenen Ordnerrollen oder eine feste Fehlerart. Es läuft immer nur ein Test, danach 60 Sekunden Pause; nach abgelehnter Anmeldung keiner mehr bis zum Neustart der App. |
 | Fundstelle | `Finding` | Ein Broker zusammen mit allen Nachweisen zu einer Person. |
 | Herkunft | `Origin` | Von wem ein Broker die Daten hat, laut Auskunft nach Art. 15 Abs. 1 lit. g DSGVO. |
 | Antrag | `Request` | Ein Schreiben an einen Broker in einer Runde: Auskunft (Art. 15), Löschung (Art. 17), Widerspruch (Art. 21). |
