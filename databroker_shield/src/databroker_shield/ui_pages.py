@@ -755,11 +755,18 @@ def _delete_dialog(view: PersonView) -> Markup:
         ),
         person=view.person.id,
     )
-    return _el(
+    box = _el(
         "div",
         _el("h2", ui_text.DELETE_PERSON_HEADING, id=f"{_DELETE_DIALOG}-heading"),
         _el("p", ui_text.DELETE_PERSON_TEXT),
         form,
+        class_="dialog-box",
+    )
+    # The popover itself covers the page, so a click beside the box lands on it and
+    # never on a button behind the scrim; the box is what the user sees as the dialog.
+    return _el(
+        "div",
+        box,
         class_="dialog" if as_dialog else "card",
         id=_DELETE_DIALOG,
         popover=as_dialog,

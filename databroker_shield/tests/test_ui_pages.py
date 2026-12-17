@@ -878,6 +878,17 @@ class PersonPageTest(unittest.TestCase):
             },
         )
         self.assertTrue(dialog.text.startswith("Person löschenLöscht die Person"))
+        # The popover covers the page and catches every click outside its box, so none
+        # reaches a button behind the scrim; the box holds the whole dialog.
+        (box,) = parsed.by_class("dialog-box")
+        self.assertEqual(box.text, dialog.text)
+        rules = {
+            r["selector"].split("*/")[-1].strip(): declarations(r["body"])
+            for r in _RULE.finditer(STYLE)
+        }
+        cover = rules[".dialog:popover-open"]
+        self.assertEqual((cover["position"], cover["inset"]), ("fixed", "0"))
+        self.assertEqual((cover["width"], cover["height"]), ("100%", "100%"))
 
     def test_a_refused_delete_shows_its_form_open_on_the_page(self) -> None:
         refused = FormErrors(
@@ -1581,6 +1592,7 @@ class OutlineTest(unittest.TestCase):
                 "button.button.danger",
                 "p.banner",
                 "div.dialog",
+                "div.dialog-box",
                 "h2",
                 "p",
                 "form",
