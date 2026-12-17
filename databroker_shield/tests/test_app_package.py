@@ -97,6 +97,11 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(int(INGRESS_KEYS["ingress_port"]), cli.PANEL_ADDRESS[1])
         self.assertRegex(_scalar(self.config, "panel_icon") or "", r"^mdi:[a-z-]+$")
 
+    def test_panel_listens_where_the_supervisor_connects_and_answers_only_its_proxy(self) -> None:
+        """The Supervisor contract: Ingress proxies from 172.30.32.2 to the app's port 8099."""
+        self.assertEqual(cli.PANEL_ADDRESS, ("0.0.0.0", 8099))
+        self.assertEqual(cli.INGRESS_PEER, "172.30.32.2")
+
     def test_no_port_ingress_stream_host_network_api_or_image_key(self) -> None:
         for key in FORBIDDEN_KEYS:
             with self.subTest(key=key):

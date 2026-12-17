@@ -11,6 +11,7 @@ import io
 import socket
 import sqlite3
 import tempfile
+import threading
 import time
 import unittest
 import urllib.parse
@@ -730,10 +731,10 @@ def _gmail() -> list[FakeFolder]:
 
 
 class MailboxTest(PanelTestCase):
-    def start_with_mailbox(self, **behaviour) -> tuple[Connector, Clock]:
+    def start_with_mailbox(self, before=None, **behaviour) -> tuple[Connector, Clock]:
         imap = FakeImapServer(_gmail(), Behaviour(**behaviour)).start()
         self.addCleanup(imap.stop)
-        connector, clock = Connector(), Clock()
+        connector, clock = Connector(before), Clock()
         settings = MailboxSettings(
             host="127.0.0.1",
             port=imap.port,
@@ -781,6 +782,32 @@ class MailboxTest(PanelTestCase):
         for path in self.tmp.glob("test.sqlite3*"):
             with self.subTest(path=path.name):
                 self.assertNotIn(SENTINEL.encode(), path.read_bytes())
+
+    def test_test_while_another_runs_redirects_to_the_busy_notice(self) -> None:
+        entered, release = threading.Event(), threading.Event()
+
+        def hold() -> None:
+            entered.set()
+            release.wait(timeout=5)
+
+        connector, _ = self.start_with_mailbox(before=hold)
+        first: list[Reply] = []
+        running = threading.Thread(target=lambda: first.append(self.post(Form.MAILBOX_TEST, {})))
+        running.start()
+        self.addCleanup(running.join, 5)
+        self.addCleanup(release.set)
+        self.assertTrue(entered.wait(timeout=5))
+
+        busy = self.post(Form.MAILBOX_TEST, {})
+        release.set()
+        running.join(5)
+
+        self.assertEqual((busy.status, busy.header("Location")), (303, "mailbox?done=busy"))
+        page = self.get("/mailbox?done=busy")
+        self.assertIn(ui_text.NOTICES[Notice.BUSY].encode(), page.body)
+        self.assertEqual([reply.header("Location") for reply in first], ["mailbox?done=test-run"])
+        self.assertEqual(connector.calls, 1)
+        self.assertEqual(self.err.getvalue(), "")
 
     def test_test_without_a_mailbox_returns_to_the_page(self) -> None:
         reply = self.post(Form.MAILBOX_TEST, {})
