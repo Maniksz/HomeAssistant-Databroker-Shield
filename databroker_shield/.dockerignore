@@ -1,0 +1,7 @@
+# Only the Dockerfile and the runtime package enter the image:
+# no tests, scripts, virtual environment, mutants or caches.
+*
+!Dockerfile
+!src/
+**/__pycache__
+**/*.pyc

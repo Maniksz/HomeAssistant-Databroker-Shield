@@ -1,0 +1,13 @@
+# The Supervisor passes BUILD_FROM; the default pins the base image for local builds.
+ARG BUILD_FROM=ghcr.io/home-assistant/base-python:3.14-alpine3.24-2026.11.1
+FROM ${BUILD_FROM}
+
+# Standard library only: the package is copied, nothing is installed.
+ENV PYTHONPATH=/opt/databroker_shield \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+COPY src/databroker_shield /opt/databroker_shield/databroker_shield
+
+# with-contenv gives the process the image ENV; the options are read from /data, never passed here.
+CMD ["/usr/bin/with-contenv", "/usr/local/bin/python3", "-m", "databroker_shield", "--db", "/data/databroker-shield.sqlite3", "serve", "--options", "/data/options.json"]

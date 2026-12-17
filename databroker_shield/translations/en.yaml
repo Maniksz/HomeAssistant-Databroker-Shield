@@ -1,0 +1,25 @@
+configuration:
+  interval_hours:
+    name: Interval in hours
+    description: Hours between the end of one cycle of broker sync and inbox scan and the start of the next, from 1 to 168. At most a week, so spam is scanned before Gmail deletes it after 30 days.
+  upstream_repo:
+    name: Upstream repository
+    description: The GitHub repository the broker list comes from, as owner/name.
+  upstream_ref:
+    name: Upstream branch, tag or commit
+    description: Which version of the upstream repository to read.
+  mailbox_host:
+    name: Mail server
+    description: Host name of the IMAP server of the work mailbox. Leave all mailbox fields empty to run without a scan.
+  mailbox_port:
+    name: Mail server port
+    description: IMAPS port of the mail server.
+  mailbox_user:
+    name: Mailbox user
+    description: User name for the IMAP login.
+  mailbox_password:
+    name: Mailbox password
+    description: The app password for the IMAP login. Enter a Gmail app password without the spaces Google displays.
+  mailbox_address:
+    name: Mailbox address
+    description: The address evidence is stored under. Needed only when the user name is no email address.

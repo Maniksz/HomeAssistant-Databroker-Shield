@@ -1,0 +1,53 @@
+#include <tunables/global>
+
+profile databroker_shield flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+
+  # Capabilities
+  file,
+  signal (send) set=(kill,term,int,hup,cont),
+
+  # S6-Overlay
+  /init ix,
+  /bin/** ix,
+  /usr/bin/** ix,
+  /run/{s6,s6-rc*,service}/** ix,
+  /package/** ix,
+  /command/** ix,
+  /etc/services.d/** rwix,
+  /etc/cont-init.d/** rwix,
+  /etc/cont-finish.d/** rwix,
+  /run/{,**} rwk,
+  /dev/tty rw,
+
+  # The app runs in its own, narrower profile
+  /usr/local/bin/python3.14 cx -> python,
+
+  profile python flags=(attach_disconnected,mediate_deleted) {
+    #include <abstractions/base>
+
+    # Receive signals from S6-Overlay
+    signal (receive) peer=*databroker_shield,
+
+    # The interpreter, its standard library and the shared libraries it loads
+    /usr/local/bin/python3.14 rm,
+    /usr/local/lib/{,**} rm,
+    /lib/** rm,
+    /usr/lib/** rm,
+
+    # The app's code, and what TLS and name lookups read
+    /opt/databroker_shield/{,**} r,
+    /etc/ssl/** r,
+    /etc/resolv.conf r,
+    /etc/hosts r,
+
+    # Options and database; SQLite locks its files
+    /data/{,**} rwk,
+
+    # HTTPS to GitHub and IMAPS to the mailbox; name lookups need UDP
+    network inet stream,
+    network inet6 stream,
+    network inet dgram,
+    network inet6 dgram,
+  }
+}

@@ -1,0 +1,21 @@
+name: Databroker Shield
+version: "0.1.0"
+slug: databroker_shield
+description: Keeps the data broker list current and checks a work mailbox for broker mail.
+arch:
+  - amd64
+init: false
+options:
+  interval_hours: 24
+  upstream_repo: gary23w/f-ck_data_brokers
+  upstream_ref: main
+  mailbox_port: 993
+schema:
+  interval_hours: int(1,168)
+  upstream_repo: str
+  upstream_ref: str
+  mailbox_host: str?
+  mailbox_port: port
+  mailbox_user: str?
+  mailbox_password: password?
+  mailbox_address: email?

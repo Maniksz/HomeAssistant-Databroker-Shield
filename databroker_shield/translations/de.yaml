@@ -1,0 +1,25 @@
+configuration:
+  interval_hours:
+    name: Intervall in Stunden
+    description: Stunden vom Ende eines Zyklus aus Broker-Sync und Posteingangs-Scan bis zum Beginn des nächsten, von 1 bis 168. Höchstens eine Woche, damit der Spam gelesen wird, bevor Gmail ihn nach 30 Tagen löscht.
+  upstream_repo:
+    name: Upstream-Repository
+    description: Das GitHub-Repository, aus dem die Brokerliste kommt, als Besitzer/Name.
+  upstream_ref:
+    name: Upstream-Branch, -Tag oder -Commit
+    description: Welcher Stand des Upstream-Repositorys gelesen wird.
+  mailbox_host:
+    name: Mailserver
+    description: Hostname des IMAP-Servers des Arbeitspostfachs. Alle Postfach-Felder leer lassen, um ohne Scan zu laufen.
+  mailbox_port:
+    name: Port des Mailservers
+    description: IMAPS-Port des Mailservers.
+  mailbox_user:
+    name: Postfach-Benutzer
+    description: Benutzername für die IMAP-Anmeldung.
+  mailbox_password:
+    name: Postfach-Passwort
+    description: Das App-Passwort für die IMAP-Anmeldung. Ein Gmail-App-Passwort ohne die Leerzeichen eingeben, die Google anzeigt.
+  mailbox_address:
+    name: Postfach-Adresse
+    description: Die Adresse, unter der Nachweise gespeichert werden. Nur nötig, wenn der Benutzername keine E-Mail-Adresse ist.
