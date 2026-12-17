@@ -25,6 +25,7 @@ TABLES = (
     "person_region",
     "evidence",
     "request",
+    "notified_broker",
 )
 
 
@@ -73,13 +74,13 @@ class StoreTestCase(unittest.TestCase):
 
 
 class SchemaTest(StoreTestCase):
-    def test_fresh_database_has_version_five_and_foreign_keys(self) -> None:
-        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone(), (5,))
+    def test_fresh_database_has_version_six_and_foreign_keys(self) -> None:
+        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone(), (6,))
         self.assertEqual(self.conn.execute("PRAGMA foreign_keys").fetchone(), (1,))
         self.assertEqual(self.conn.execute("PRAGMA journal_mode").fetchone(), ("wal",))
 
     def test_database_from_newer_code_is_refused_and_untouched(self) -> None:
-        self.conn.execute("PRAGMA user_version = 6")
+        self.conn.execute("PRAGMA user_version = 7")
         self.conn.close()
         before = self.path.read_bytes()
 
@@ -93,7 +94,7 @@ class SchemaTest(StoreTestCase):
         self.conn.close()
 
         with closing(store.connect(self.path)) as reopened:
-            self.assertEqual(reopened.execute("PRAGMA user_version").fetchone(), (5,))
+            self.assertEqual(reopened.execute("PRAGMA user_version").fetchone(), (6,))
             self.assertEqual(reopened.execute("SELECT count(*) FROM sync_run").fetchone(), (1,))
 
 
@@ -127,15 +128,18 @@ class UpgradeTest(unittest.TestCase):
 
     def test_slice_one_database_is_migrated_and_keeps_its_rows(self) -> None:
         with closing(store.connect(self.path)) as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (5,))
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (6,))
             self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
             rows = {
                 table: conn.execute(f"SELECT * FROM {table}").fetchall() for table in TABLES[:5]
             }
-            # The added sync_run and person columns are NULL on rows from before the upgrade.
-            self.assertEqual([row[-1] for row in rows["sync_run"] + rows["person"]], [None, None])
+            # The added sync_run and person columns are NULL on rows from before the upgrade,
+            # except the person's ha_key, which migration 6 fills.
+            self.assertEqual([row[-1] for row in rows["sync_run"]], [None])
+            self.assertEqual([row[-2] for row in rows["person"]], [None])
+            self.assertRegex(rows["person"][0][-1], "^[0-9a-f]{12}$")
             rows["sync_run"] = [row[:-1] for row in rows["sync_run"]]
-            rows["person"] = [row[:-1] for row in rows["person"]]
+            rows["person"] = [row[:-2] for row in rows["person"]]
             self.assertEqual(rows, self.v1_rows)
             self.assertEqual(conn.execute("SELECT laws_sha256 FROM sync_run").fetchall(), [(None,)])
             self.assertEqual(conn.execute("SELECT * FROM person_region").fetchall(), [])
@@ -176,11 +180,11 @@ class UpgradeFromTwoTest(unittest.TestCase):
                 }
 
             with closing(store.connect(path)) as conn:
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (5,))
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (6,))
                 after = {
                     table: conn.execute(f"SELECT * FROM {table}").fetchall() for table in TABLES[:6]
                 }
-                after["person"] = [row[:-1] for row in after["person"]]
+                after["person"] = [row[:-2] for row in after["person"]]
                 self.assertEqual(after, before)
                 self.assertEqual(conn.execute("SELECT * FROM evidence").fetchall(), [])
 
@@ -199,9 +203,11 @@ class UpgradeFromThreeTest(unittest.TestCase):
 
     def test_person_keeps_its_row_and_has_no_owner(self) -> None:
         with closing(store.connect(self.path)) as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (5,))
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (6,))
             self.assertEqual(
-                conn.execute("SELECT * FROM person").fetchall(),
+                conn.execute(
+                    "SELECT id, display_name, created_at, owner_user_id FROM person"
+                ).fetchall(),
                 [(1, "Alex Example", "2026-12-01T09:00:00+00:00", None)],
             )
 
@@ -238,11 +244,12 @@ class UpgradeFromFourTest(unittest.TestCase):
                 }
 
             with closing(store.connect(path)) as conn:
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (5,))
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (6,))
                 after = {
                     table: conn.execute(f"SELECT * FROM {table}").fetchall()
                     for table in ("person", "identity", "person_region")
                 }
+                after["person"] = [row[:-1] for row in after["person"]]
                 self.assertEqual(after, before)
                 self.assertEqual(conn.execute("SELECT * FROM request").fetchall(), [])
 
@@ -318,6 +325,136 @@ class RequestTableTest(StoreTestCase):
         people.delete_person(self.conn, self.person_id)
 
         self.assertEqual(self.conn.execute("SELECT count(*) FROM request").fetchone(), (0,))
+
+
+class UpgradeFromFiveTest(unittest.TestCase):
+    """A database written by Slice 5's first units (schema version 5) gains keys and a ledger."""
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "slice5.sqlite3"
+        with closing(sqlite3.connect(self.path, autocommit=True)) as v5:
+            v5.executescript("".join(store._MIGRATIONS[:5]))
+            v5.execute("PRAGMA user_version = 5")
+            v5.executescript(
+                """
+                INSERT INTO person VALUES (1, 'Erika Muster', '2026-12-01T09:00:00+00:00', 'a');
+                INSERT INTO person VALUES (2, 'Max Muster', '2026-12-01T09:00:00+00:00', 'b');
+                INSERT INTO person VALUES (3, 'Cli Person', '2026-12-01T09:00:00+00:00', NULL);
+                INSERT INTO identity VALUES (1, 1, 'email', 'erika@example.org',
+                    'erika@example.org', 'current', '2026-12-02T09:00:00+00:00',
+                    '2026-12-01T09:00:00+00:00');
+                INSERT INTO identity VALUES (2, 2, 'email', 'max@example.org',
+                    'max@example.org', 'current', NULL, '2026-12-01T09:00:00+00:00');
+                INSERT INTO person_region VALUES (1, 'eu', '2026-12-01T09:00:00+00:00');
+                INSERT INTO person_region VALUES (3, 'uk', '2026-12-01T09:00:00+00:00');
+                INSERT INTO request VALUES (1, 1, 'ca-1000', 'gdpr', 'statutory', '["eu"]', 1,
+                    NULL, 'manual', 'draft', '2026-12-01T09:00:00+00:00');
+                INSERT INTO evidence VALUES ('work@example.org', 'ca-1000', 'main', 'a.example',
+                    'website_domain', '2026-11-01T00:00:00+00:00', '2026-11-02T00:00:00+00:00');
+                INSERT INTO evidence VALUES ('work@example.org', 'ca-1000', 'junk', 'a.example',
+                    'website_domain', '2026-11-01T00:00:00+00:00', '2026-11-01T00:00:00+00:00');
+                INSERT INTO evidence VALUES ('erika@example.org', 'ca-1001', 'main', 'b.example',
+                    'contact_address', '2026-11-01T00:00:00+00:00', '2026-11-01T00:00:00+00:00');
+                """
+            )
+            self.before = {
+                table: v5.execute(f"SELECT * FROM {table}").fetchall()
+                for table in ("person", "identity", "person_region", "request", "evidence")
+            }
+
+    def test_rows_survive_and_each_person_gets_a_distinct_key(self) -> None:
+        with closing(store.connect(self.path)) as conn:
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (6,))
+            after = {
+                table: conn.execute(f"SELECT * FROM {table}").fetchall() for table in self.before
+            }
+            keys = [row[-1] for row in after["person"]]
+            after["person"] = [row[:-1] for row in after["person"]]
+
+            self.assertEqual(after, self.before)
+            self.assertEqual(len(set(keys)), 3)
+            for key in keys:
+                self.assertRegex(key, "^[0-9a-f]{12}$")
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_every_broker_with_evidence_is_already_notified_for_the_work_mailbox(self) -> None:
+        """Covers R14: an upgrade announces no old finding."""
+        before = datetime.now(UTC).replace(microsecond=0)
+        with closing(store.connect(self.path)) as conn:
+            rows = conn.execute(
+                "SELECT person_id, broker_key, notified_at FROM notified_broker ORDER BY 2"
+            ).fetchall()
+        after = datetime.now(UTC)
+
+        self.assertEqual([row[:2] for row in rows], [(None, "ca-1000"), (None, "ca-1001")])
+        for *_, notified_at in rows:
+            self.assertRegex(notified_at, r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00$")
+            self.assertTrue(before <= datetime.fromisoformat(notified_at) <= after)
+
+
+class HaKeyColumnTest(StoreTestCase):
+    """person.ha_key is 12 lowercase hex characters and unique (Slice 5 KTD3)."""
+
+    def insert(self, ha_key: str) -> None:
+        self.conn.execute(
+            "INSERT INTO person (display_name, created_at, ha_key) VALUES ('P', 'now', ?)",
+            (ha_key,),
+        )
+
+    def test_a_key_of_another_shape_is_refused(self) -> None:
+        for bad in ("0a1b2c3d4e5", "0a1b2c3d4e5f0", "0A1B2C3D4E5F", "0a1b2c3d4e5g", "0a1b2c 3d4e5"):
+            with (
+                self.subTest(bad),
+                self.assertRaisesRegex(sqlite3.IntegrityError, "^CHECK constraint failed"),
+            ):
+                self.insert(bad)
+        self.insert("0a1b2c3d4e5f")
+
+    def test_a_key_is_unique(self) -> None:
+        self.insert("0a1b2c3d4e5f")
+
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "^UNIQUE constraint failed"):
+            self.insert("0a1b2c3d4e5f")
+
+
+class NotifiedBrokerTableTest(StoreTestCase):
+    """One ledger row per scope and broker; a person's rows go with the person (KTD7)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.person_id = people.add_person(self.conn, "Erika Muster", now=NOW)
+
+    def insert(self, person_id: int | None, broker_key: str = "ca-1000") -> None:
+        self.conn.execute(
+            "INSERT INTO notified_broker (person_id, broker_key, notified_at) VALUES (?, ?, 'x')",
+            (person_id, broker_key),
+        )
+
+    def test_one_row_per_scope_and_broker(self) -> None:
+        self.insert(None)
+        self.insert(self.person_id)
+        self.insert(None, "ca-1001")
+
+        for person_id in (None, self.person_id):
+            with (
+                self.subTest(person_id=person_id),
+                self.assertRaisesRegex(sqlite3.IntegrityError, "^UNIQUE constraint failed"),
+            ):
+                self.insert(person_id)
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM notified_broker").fetchone(), (3,))
+
+    def test_deleting_the_person_deletes_their_rows_only(self) -> None:
+        self.insert(None)
+        self.insert(self.person_id)
+
+        people.delete_person(self.conn, self.person_id)
+
+        self.assertEqual(
+            self.conn.execute("SELECT person_id, broker_key FROM notified_broker").fetchall(),
+            [(None, "ca-1000")],
+        )
 
 
 class SyncTest(StoreTestCase):

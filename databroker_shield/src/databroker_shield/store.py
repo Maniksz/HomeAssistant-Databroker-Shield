@@ -168,6 +168,30 @@ _MIGRATIONS = (
     CREATE UNIQUE INDEX request_open_draft ON request (person_id, broker_key, law)
         WHERE status = 'draft';
     """,
+    # The random key of a person's HA entity ID, and the ledger of sent notices.
+    # person is altered, never rebuilt: dropping it would cascade-delete its rows.
+    # SQLite checks an added CHECK against existing rows, so the column stays
+    # nullable and people's inserts set every new key.
+    """
+    ALTER TABLE person ADD COLUMN ha_key TEXT
+        CHECK (length(ha_key) = 12 AND ha_key NOT GLOB '*[^0-9a-f]*');
+    UPDATE person SET ha_key = lower(hex(randomblob(6)));
+    CREATE UNIQUE INDEX person_ha_key ON person (ha_key);
+
+    -- One row per scope and broker; person_id is NULL for the work mailbox scope.
+    CREATE TABLE notified_broker (
+        person_id INTEGER REFERENCES person (id) ON DELETE CASCADE,
+        broker_key TEXT NOT NULL,
+        notified_at TEXT NOT NULL
+    ) STRICT;
+    CREATE UNIQUE INDEX notified_broker_scope
+        ON notified_broker (coalesce(person_id, 0), broker_key);
+
+    -- Evidence from before this version counts as notified, so an upgrade announces nothing.
+    INSERT INTO notified_broker (person_id, broker_key, notified_at)
+        SELECT DISTINCT NULL, broker_key, strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now')
+        FROM evidence;
+    """,
 )
 
 _RECORD_WRITES = {

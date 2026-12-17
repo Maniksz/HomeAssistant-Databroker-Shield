@@ -21,6 +21,7 @@ owners.
 import dataclasses
 import json
 import re
+import secrets
 import sqlite3
 from collections.abc import Sequence
 from datetime import datetime
@@ -258,9 +259,14 @@ def parse_ha_user(values: Sequence[str]) -> HaUser:
 
 def add_person(conn: sqlite3.Connection, display_name: str, *, now: datetime) -> int:
     return conn.execute(
-        "INSERT INTO person (display_name, created_at) VALUES (?, ?)",
-        (_person_name(display_name), utc_iso(now)),
+        "INSERT INTO person (display_name, created_at, ha_key) VALUES (?, ?, ?)",
+        (_person_name(display_name), utc_iso(now), _new_ha_key()),
     ).lastrowid
+
+
+def _new_ha_key() -> str:
+    """The random key of a person's HA entity ID; never made of the name or the row ID."""
+    return secrets.token_hex(6)
 
 
 def _person_name(display_name: str) -> str:
@@ -420,8 +426,9 @@ def add_owned_person(
     created_at = utc_iso(now)
     with transaction(conn):
         person_id = conn.execute(
-            "INSERT INTO person (display_name, created_at, owner_user_id) VALUES (?, ?, ?)",
-            (name, created_at, owner.id),
+            "INSERT INTO person (display_name, created_at, owner_user_id, ha_key)"
+            " VALUES (?, ?, ?, ?)",
+            (name, created_at, owner.id, _new_ha_key()),
         ).lastrowid
         _insert_identity(conn, person_id, email, IdentityStatus.CURRENT, created_at)
     return person_id

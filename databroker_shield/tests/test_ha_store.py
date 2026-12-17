@@ -1,0 +1,394 @@
+"""Tests for the HA store: the snapshot, pending notices and the notice ledger.
+
+Evidence reaches a person's notification scope only through a confirmed mail
+address of that person, current or former, and never through the work mailbox
+address (R2). Nothing in this slice confirms an address, so tests set
+``verified_at`` directly.
+"""
+
+import json
+import sqlite3
+import tempfile
+import unittest
+from datetime import UTC, datetime
+from pathlib import Path
+
+from databroker_shield import evidence, people, store
+from databroker_shield.applicability import applicable_entries
+from databroker_shield.ha_state import (
+    WORK_MAILBOX,
+    CycleOutcome,
+    Notices,
+    PersonFacts,
+    PersonScope,
+    ScanWord,
+    Snapshot,
+    SyncWord,
+    desired_states,
+    digest,
+)
+from databroker_shield.ha_store import pending_notices, read_snapshot, record_sent
+from databroker_shield.matching import FolderRole, MatchKind
+from databroker_shield.people import IdentityStatus
+from databroker_shield.requests import create_owned_drafts
+
+NOW = datetime(2026, 12, 17, 9, 0, tzinfo=UTC)
+UPSTREAM = Path(__file__).parent / "fixtures" / "upstream" / "new"
+WORK_ADDRESS = "work.sentinel@example.org"
+ERIKA_ADDRESS = "erika.sentinel@example.org"
+OWNER = "sentinel-user-a"
+DONE = CycleOutcome(started=NOW, sync=SyncWord.OK, scan=ScanWord.DONE, scan_finished=True)
+
+
+def _sync(conn: sqlite3.Connection) -> None:
+    store.sync_upstream(
+        conn,
+        brokers_body=(UPSTREAM / "brokers.json").read_bytes(),
+        more_body=(UPSTREAM / "more_brokers.json").read_bytes(),
+        laws_body=(UPSTREAM / "laws.py").read_bytes(),
+        source="dir:fixture",
+        commit_sha=None,
+        now=NOW,
+    )
+
+
+class HaStoreTestCase(unittest.TestCase):
+    """A synced database where owner A has Erika, with one unconfirmed address."""
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.conn = store.connect(Path(directory.name) / "test.sqlite3")
+        self.addCleanup(self.conn.close)
+        _sync(self.conn)
+        self.a = people.parse_ha_user([OWNER])
+        self.erika = self.add_person("Erika Muster", ERIKA_ADDRESS)
+
+    def add_person(self, name: str, address: str) -> int:
+        email = people.parse_email(address)
+        return people.add_owned_person(self.conn, self.a, name, email, now=NOW)
+
+    def add_region(self, person_id: int, code: str) -> None:
+        region = people.parse_region_code(code)
+        people.add_owned_region(self.conn, self.a, person_id, region, now=NOW)
+
+    def observe(
+        self, mailbox: str, broker_key: str, *, sender: str = "a.example.org", day: int = 1
+    ):
+        seen = evidence.Observation(
+            broker_key=broker_key,
+            role=FolderRole.MAIN,
+            sender_domain=sender,
+            kind=MatchKind.WEBSITE_DOMAIN,
+            received=datetime(2026, 12, day, tzinfo=UTC),
+        )
+        with store.transaction(self.conn):
+            return evidence.merge(self.conn, mailbox, [seen])
+
+    def confirm(self, person_id: int, address: str) -> None:
+        cursor = self.conn.execute(
+            "UPDATE identity SET verified_at = '2026-12-17T08:00:00+00:00'"
+            " WHERE person_id = ? AND normalized = ?",
+            (person_id, address),
+        )
+        self.assertEqual(cursor.rowcount, 1)
+
+    def key(self, person_id: int) -> str:
+        return self.conn.execute("SELECT ha_key FROM person WHERE id = ?", (person_id,)).fetchone()[
+            0
+        ]
+
+    def snapshot(self, address: str | None = WORK_ADDRESS) -> Snapshot:
+        return read_snapshot(self.conn, mailbox_address=address, last_cycle=DONE, now=NOW)
+
+    def pending(self, address: str | None = WORK_ADDRESS) -> tuple[Notices, ...]:
+        return pending_notices(self.conn, mailbox_address=address)
+
+    def person_facts(self, person_id: int) -> PersonFacts:
+        (facts,) = [p for p in self.snapshot().persons if p.ha_key == self.key(person_id)]
+        return facts
+
+
+class PersonScopeTest(HaStoreTestCase):
+    """Covers R2."""
+
+    def test_work_mailbox_evidence_enters_no_person_scope_even_through_a_confirmed_identity(
+        self,
+    ) -> None:
+        people.add_owned_identity(
+            self.conn,
+            self.a,
+            self.erika,
+            people.parse_email(WORK_ADDRESS),
+            IdentityStatus.CURRENT,
+            now=NOW,
+        )
+        self.confirm(self.erika, WORK_ADDRESS)
+        self.observe(WORK_ADDRESS, "ca-1000")
+
+        self.assertEqual(self.pending(), (Notices(scope=WORK_MAILBOX, broker_keys=("ca-1000",)),))
+
+    def test_evidence_for_an_address_counts_for_its_person_only_once_confirmed(self) -> None:
+        self.observe(ERIKA_ADDRESS, "ca-1000")
+        self.assertEqual(self.pending(), ())
+
+        self.confirm(self.erika, ERIKA_ADDRESS)
+
+        self.assertEqual(
+            self.pending(),
+            (
+                Notices(
+                    scope=PersonScope(ha_key=self.key(self.erika), name="Erika Muster"),
+                    broker_keys=("ca-1000",),
+                ),
+            ),
+        )
+
+    def test_a_former_confirmed_address_still_counts(self) -> None:
+        former = people.parse_email("old.sentinel@example.org")
+        people.add_owned_identity(
+            self.conn, self.a, self.erika, former, IdentityStatus.FORMER, now=NOW
+        )
+        self.confirm(self.erika, former.address)
+        self.observe(former.address, "ca-1001")
+
+        (notices,) = self.pending()
+
+        self.assertEqual(
+            (notices.scope.ha_key, notices.broker_keys), (self.key(self.erika), ("ca-1001",))
+        )
+
+    def test_without_a_work_mailbox_a_confirmed_address_reaches_its_person_and_nothing_else(
+        self,
+    ) -> None:
+        self.confirm(self.erika, ERIKA_ADDRESS)
+        self.observe(ERIKA_ADDRESS, "ca-1000")
+        self.observe(WORK_ADDRESS, "ca-1001")
+
+        (notices,) = self.pending(None)
+
+        self.assertEqual((notices.scope.name, notices.broker_keys), ("Erika Muster", ("ca-1000",)))
+
+
+class SnapshotTest(HaStoreTestCase):
+    def test_person_state_counts_the_brokers_a_press_drafts_from(self) -> None:
+        """Covers R1 and AE1: for eu only, one press drafts one GDPR draft per broker."""
+        self.add_region(self.erika, "eu")
+        before = self.person_facts(self.erika)
+
+        created = create_owned_drafts(self.conn, self.a, self.erika, now=NOW)
+
+        after = self.person_facts(self.erika)
+        self.assertGreater(created, 0)
+        self.assertEqual((before.applicable, before.drafts), (created, 0))
+        self.assertEqual((after.applicable, after.drafts), (created, created))
+        self.assertEqual(after.name, "Erika Muster")
+
+    def test_two_regions_count_each_broker_once_while_drafts_count_each_law(self) -> None:
+        """A broker for eu and california gets two drafts but counts once (R1)."""
+        self.add_region(self.erika, "eu")
+        self.add_region(self.erika, "california")
+        records = store.load_current(self.conn)
+        expected = len(applicable_entries(["california", "eu"], records, NOW).brokers)
+
+        create_owned_drafts(self.conn, self.a, self.erika, now=NOW)
+
+        facts = self.person_facts(self.erika)
+        self.assertEqual(facts.applicable, expected)
+        self.assertGreater(facts.drafts, facts.applicable)
+
+    def test_a_date_gated_law_counts_what_a_press_drafts_at_the_given_instant(self) -> None:
+        """No first-build-out law is date-gated today; if one were, ``now`` would decide."""
+        self.add_region(self.erika, "eu")
+        self.conn.execute(
+            "UPDATE upstream_record SET fields = json_set(fields, '$.law', 'dpdp')"
+            " WHERE kind = 'place' AND key = 'eu'"
+        )
+
+        created = create_owned_drafts(self.conn, self.a, self.erika, now=NOW)
+
+        self.assertEqual(self.person_facts(self.erika).applicable, created)
+
+    def test_no_region_or_only_regions_outside_the_first_buildout_count_zero(self) -> None:
+        uk = self.add_person("Uma Muster", "uma@example.org")
+        self.add_region(uk, "uk")
+        cli = people.add_person(self.conn, "Cli Person", now=NOW)
+
+        counts = {
+            person_id: self.person_facts(person_id).applicable
+            for person_id in (self.erika, uk, cli)
+        }
+
+        self.assertEqual(counts, {self.erika: 0, uk: 0, cli: 0})
+
+    def test_persons_come_in_creation_order_each_with_its_own_key(self) -> None:
+        max_id = self.add_person("Max Muster", "max@example.org")
+
+        persons = self.snapshot().persons
+
+        self.assertEqual(
+            [(p.ha_key, p.name) for p in persons],
+            [(self.key(self.erika), "Erika Muster"), (self.key(max_id), "Max Muster")],
+        )
+
+    def test_work_mailbox_counts_distinct_brokers_with_evidence_for_its_address(self) -> None:
+        """Covers R3."""
+        self.observe(WORK_ADDRESS, "ca-1000")
+        self.observe(WORK_ADDRESS, "ca-1000", sender="b.example.org")
+        self.observe(WORK_ADDRESS, "ca-1001")
+        self.observe("elsewhere@example.org", "ca-1002")
+
+        snapshot = self.snapshot()
+
+        self.assertEqual(snapshot.work_mailbox_brokers, 2)
+        self.assertEqual(snapshot.last_cycle, DONE)
+
+    def test_without_a_mailbox_the_work_mailbox_count_is_unknown(self) -> None:
+        self.observe(WORK_ADDRESS, "ca-1000")
+
+        self.assertIsNone(self.snapshot(None).work_mailbox_brokers)
+
+    def test_a_configured_mailbox_without_evidence_counts_zero(self) -> None:
+        self.assertEqual(self.snapshot().work_mailbox_brokers, 0)
+
+
+class NoLeakTest(HaStoreTestCase):
+    """Covers R4: states, attributes and the digest hold no address, region, broker or user."""
+
+    def test_nothing_sent_to_ha_names_an_address_region_broker_or_user(self) -> None:
+        self.add_region(self.erika, "california")
+        create_owned_drafts(self.conn, self.a, self.erika, now=NOW)
+        self.confirm(self.erika, ERIKA_ADDRESS)
+        self.observe(ERIKA_ADDRESS, "ca-1000")
+        self.observe(WORK_ADDRESS, "ca-1001")
+
+        states = desired_states(self.snapshot())
+        sent = digest(self.pending())
+        shown = json.dumps(
+            [state.body() for state in states.values()]
+            + [sorted(states), sent.title, sent.message],
+            ensure_ascii=False,
+        )
+
+        self.assertEqual(len(sent.message.splitlines()), 2)
+        sentinels = (
+            WORK_ADDRESS,
+            ERIKA_ADDRESS,
+            "sentinel",
+            "example.org",
+            "california",
+            OWNER,
+            "ca-1000",
+            "ca-1001",
+            "01Advertising",
+            "Swarm Holdings",
+        )
+        for sentinel in sentinels:
+            with self.subTest(sentinel=sentinel):
+                self.assertNotIn(sentinel, shown)
+
+
+class PendingNoticesTest(HaStoreTestCase):
+    def test_two_new_brokers_in_the_work_mailbox_give_one_scope_with_two(self) -> None:
+        for broker_key in ("ca-1001", "ca-1000"):
+            self.observe(WORK_ADDRESS, broker_key)
+
+        self.assertEqual(
+            self.pending(), (Notices(scope=WORK_MAILBOX, broker_keys=("ca-1000", "ca-1001")),)
+        )
+
+    def test_a_recorded_broker_is_not_pending_and_a_widened_row_adds_nothing(self) -> None:
+        self.observe(WORK_ADDRESS, "ca-1000")
+        record_sent(self.conn, digest(self.pending()), now=NOW)
+
+        (merged,) = self.observe(WORK_ADDRESS, "ca-1000", day=9)
+
+        self.assertEqual(merged.outcome, evidence.Outcome.WIDENED)
+        self.assertEqual(self.pending(), ())
+
+    def test_work_mailbox_comes_first_then_persons_in_creation_order(self) -> None:
+        max_id = self.add_person("Max Muster", "max@example.org")
+        for person_id, address in ((max_id, "max@example.org"), (self.erika, ERIKA_ADDRESS)):
+            self.confirm(person_id, address)
+            self.observe(address, "ca-1002")
+        self.observe(WORK_ADDRESS, "ca-1002")
+
+        self.assertEqual(
+            [notices.scope for notices in self.pending()],
+            [
+                WORK_MAILBOX,
+                PersonScope(ha_key=self.key(self.erika), name="Erika Muster"),
+                PersonScope(ha_key=self.key(max_id), name="Max Muster"),
+            ],
+        )
+
+    def test_a_broker_notified_for_one_scope_is_still_pending_for_another(self) -> None:
+        self.confirm(self.erika, ERIKA_ADDRESS)
+        self.observe(WORK_ADDRESS, "ca-1000")
+        record_sent(self.conn, digest(self.pending()), now=NOW)
+
+        self.observe(ERIKA_ADDRESS, "ca-1000")
+
+        (notices,) = self.pending()
+        self.assertEqual((notices.scope.name, notices.broker_keys), ("Erika Muster", ("ca-1000",)))
+
+    def test_a_broker_notified_for_a_person_is_still_pending_for_the_work_mailbox(self) -> None:
+        self.confirm(self.erika, ERIKA_ADDRESS)
+        self.observe(ERIKA_ADDRESS, "ca-1000")
+        record_sent(self.conn, digest(self.pending()), now=NOW)
+
+        self.observe(WORK_ADDRESS, "ca-1000")
+
+        self.assertEqual(self.pending(), (Notices(scope=WORK_MAILBOX, broker_keys=("ca-1000",)),))
+
+
+class RecordSentTest(HaStoreTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.confirm(self.erika, ERIKA_ADDRESS)
+        self.observe(WORK_ADDRESS, "ca-1000")
+        self.observe(WORK_ADDRESS, "ca-1001")
+        self.observe(ERIKA_ADDRESS, "ca-1002")
+        self.sent = digest(self.pending())
+
+    def ledger(self) -> list[tuple]:
+        return self.conn.execute(
+            "SELECT person_id, broker_key, notified_at FROM notified_broker ORDER BY 1, 2"
+        ).fetchall()
+
+    def test_recording_makes_every_sent_broker_non_pending(self) -> None:
+        """Covers R14."""
+        record_sent(self.conn, self.sent, now=NOW)
+
+        self.assertEqual(self.pending(), ())
+        notified = store.utc_iso(NOW)
+        self.assertEqual(
+            self.ledger(),
+            [
+                (None, "ca-1000", notified),
+                (None, "ca-1001", notified),
+                (self.erika, "ca-1002", notified),
+            ],
+        )
+
+    def test_recording_twice_changes_nothing(self) -> None:
+        record_sent(self.conn, self.sent, now=NOW)
+        before = self.ledger()
+
+        record_sent(self.conn, self.sent, now=datetime(2026, 12, 18, tzinfo=UTC))
+
+        self.assertEqual(self.ledger(), before)
+
+    def test_deleting_a_person_removes_their_ledger_rows(self) -> None:
+        record_sent(self.conn, self.sent, now=NOW)
+
+        people.delete_owned_person(self.conn, self.a, self.erika)
+
+        self.assertEqual([row[:2] for row in self.ledger()], [(None, "ca-1000"), (None, "ca-1001")])
+
+    def test_a_person_deleted_before_recording_is_skipped_and_the_rest_recorded(self) -> None:
+        people.delete_owned_person(self.conn, self.a, self.erika)
+
+        record_sent(self.conn, self.sent, now=NOW)
+
+        self.assertEqual([row[:2] for row in self.ledger()], [(None, "ca-1000"), (None, "ca-1001")])

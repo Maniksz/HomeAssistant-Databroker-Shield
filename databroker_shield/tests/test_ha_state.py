@@ -1,0 +1,365 @@
+"""Tests for the HA state model: sensors, their difference and the notification digest.
+
+Pure module: a snapshot in, entity states and a digest out. Every expected
+value here is written out by hand.
+"""
+
+import json
+import unittest
+from datetime import datetime, timedelta, timezone
+
+from databroker_shield import scan, store
+from databroker_shield.ha_state import (
+    WORK_MAILBOX,
+    Changes,
+    CycleOutcome,
+    Digest,
+    EntityState,
+    Notices,
+    PersonFacts,
+    PersonScope,
+    ScanWord,
+    Snapshot,
+    SyncWord,
+    clean_name,
+    desired_states,
+    diff,
+    digest,
+    next_cycle,
+)
+from databroker_shield.matching import FolderRole
+from databroker_shield.service import CycleReport, ScanNotRun, StepFailed, SyncDone
+from databroker_shield.sync import Totals
+
+STARTED = datetime(2026, 12, 17, 10, 30, 5, 123456, tzinfo=timezone(timedelta(hours=1)))
+WORK = "sensor.databroker_shield_work_mailbox"
+ERIKA = PersonFacts(ha_key="0a1b2c3d4e5f", name="Erika Muster", applicable=42, drafts=0)
+MAX = PersonFacts(ha_key="f5e4d3c2b1a0", name="Max Muster", applicable=0, drafts=3)
+DONE = CycleOutcome(started=STARTED, sync=SyncWord.OK, scan=ScanWord.DONE, scan_finished=True)
+
+SYNC_DONE = SyncDone(
+    source="dir:fixture",
+    commit_sha=None,
+    result=store.SyncResult(
+        applied=False,
+        changes=[],
+        totals=Totals(brokers=0, platforms=0, aliases=0),
+        warnings=(),
+        invalid={},
+        orphaned=(),
+    ),
+)
+SCAN_DONE = scan.ScanResult(
+    counts={FolderRole.MAIN: scan.RoleCounts(read=1, matched=0, skipped=0)}, rows=()
+)
+SECRET_LINE = StepFailed("imap: login failed for sentinel-user@example.org (pw sentinel-pw)")
+
+
+def _snapshot(*persons: PersonFacts, work: int | None = 2, cycle=DONE) -> Snapshot:
+    return Snapshot(persons=persons, work_mailbox_brokers=work, last_cycle=cycle)
+
+
+def _report(sync, scanned) -> CycleReport:
+    return CycleReport(started=STARTED, sync=sync, scan=scanned)
+
+
+class PersonSensorTest(unittest.TestCase):
+    def test_person_sensor_shows_applicable_brokers_with_the_draft_count(self) -> None:
+        """Covers R1 and KTD3: random-key entity ID, German name, no state_class."""
+        states = desired_states(_snapshot(ERIKA))
+
+        self.assertEqual(
+            states["sensor.databroker_shield_person_0a1b2c3d4e5f"],
+            EntityState(
+                entity_id="sensor.databroker_shield_person_0a1b2c3d4e5f",
+                state="42",
+                attributes={
+                    "friendly_name": "Erika Muster: zutreffende Broker",
+                    "unit_of_measurement": "Broker",
+                    "icon": "mdi:account-search",
+                    "drafts": 0,
+                },
+            ),
+        )
+
+    def test_every_person_has_exactly_one_sensor_next_to_the_work_mailbox(self) -> None:
+        states = desired_states(_snapshot(ERIKA, MAX))
+
+        self.assertEqual(
+            sorted(states),
+            [
+                "sensor.databroker_shield_person_0a1b2c3d4e5f",
+                "sensor.databroker_shield_person_f5e4d3c2b1a0",
+                WORK,
+            ],
+        )
+        self.assertEqual(
+            [
+                (states[entity_id].state, states[entity_id].attributes["drafts"])
+                for entity_id in (
+                    "sensor.databroker_shield_person_0a1b2c3d4e5f",
+                    "sensor.databroker_shield_person_f5e4d3c2b1a0",
+                )
+            ],
+            [("42", 0), ("0", 3)],
+        )
+
+    def test_body_is_what_core_receives_for_the_entity(self) -> None:
+        state = desired_states(_snapshot(MAX))["sensor.databroker_shield_person_f5e4d3c2b1a0"]
+
+        self.assertEqual(
+            state.body(),
+            {
+                "state": "0",
+                "attributes": {
+                    "friendly_name": "Max Muster: zutreffende Broker",
+                    "unit_of_measurement": "Broker",
+                    "icon": "mdi:account-search",
+                    "drafts": 3,
+                },
+            },
+        )
+
+
+class CleanNameTest(unittest.TestCase):
+    def test_control_characters_go_and_the_name_is_cut_to_120_characters(self) -> None:
+        name = "Erika\x00 Muster\x1b[31m " + "x" * 200
+
+        cleaned = clean_name(name)
+
+        self.assertEqual(cleaned, ("Erika Muster[31m " + "x" * 200)[:120])
+        self.assertEqual(len(cleaned), 120)
+
+    def test_line_breaks_of_every_kind_become_one_space(self) -> None:
+        for separator in ("\n", "\r\n", " ", " ", "\x85", "\t \v"):
+            with self.subTest(separator=repr(separator)):
+                self.assertEqual(clean_name(f"Erika{separator}Muster"), "Erika Muster")
+
+    def test_a_cut_does_not_end_in_a_space(self) -> None:
+        self.assertEqual(clean_name("x" * 119 + " yz"), "x" * 119)
+
+    def test_a_long_name_is_cut_in_the_display_name(self) -> None:
+        person = PersonFacts(ha_key="0a1b2c3d4e5f", name="E" * 200, applicable=1, drafts=0)
+
+        state = desired_states(_snapshot(person))["sensor.databroker_shield_person_0a1b2c3d4e5f"]
+
+        self.assertEqual(state.attributes["friendly_name"], "E" * 120 + ": zutreffende Broker")
+
+
+class WorkMailboxSensorTest(unittest.TestCase):
+    def test_work_mailbox_counts_brokers_with_the_last_cycle_as_fixed_words(self) -> None:
+        """Covers R3 and KTD13: only this sensor has state_class measurement."""
+        self.assertEqual(
+            desired_states(_snapshot(work=2))[WORK],
+            EntityState(
+                entity_id=WORK,
+                state="2",
+                attributes={
+                    "friendly_name": "Arbeits-Postfach: Broker mit Nachweis",
+                    "unit_of_measurement": "Broker",
+                    "icon": "mdi:email-search",
+                    "state_class": "measurement",
+                    "last_cycle": "2026-12-17T09:30:05+00:00",
+                    "sync": "ok",
+                    "scan": "done",
+                },
+            ),
+        )
+
+    def test_without_a_mailbox_the_state_is_unknown(self) -> None:
+        skipped = CycleOutcome(
+            started=STARTED, sync=SyncWord.OK, scan=ScanWord.SKIPPED, scan_finished=False
+        )
+
+        state = desired_states(_snapshot(work=None, cycle=skipped))[WORK]
+
+        self.assertEqual((state.state, state.attributes["scan"]), ("unknown", "skipped"))
+
+    def test_before_the_first_cycle_the_state_is_unknown_without_cycle_attributes(self) -> None:
+        state = desired_states(_snapshot(work=2, cycle=None))[WORK]
+
+        self.assertEqual(state.state, "unknown")
+        self.assertEqual(
+            state.attributes,
+            {
+                "friendly_name": "Arbeits-Postfach: Broker mit Nachweis",
+                "unit_of_measurement": "Broker",
+                "icon": "mdi:email-search",
+                "state_class": "measurement",
+            },
+        )
+
+    def test_until_a_scan_has_finished_the_state_is_unknown(self) -> None:
+        waiting = CycleOutcome(
+            started=STARTED, sync=SyncWord.FAILED, scan=ScanWord.WAITING, scan_finished=False
+        )
+
+        state = desired_states(_snapshot(work=0, cycle=waiting))[WORK]
+
+        self.assertEqual(
+            (state.state, state.attributes["sync"], state.attributes["scan"]),
+            ("unknown", "failed", "waiting"),
+        )
+
+    def test_a_finished_scan_without_evidence_shows_zero(self) -> None:
+        self.assertEqual(desired_states(_snapshot(work=0))[WORK].state, "0")
+
+    def test_a_failed_scan_after_a_finished_one_keeps_the_count(self) -> None:
+        failed = CycleOutcome(
+            started=STARTED, sync=SyncWord.OK, scan=ScanWord.FAILED, scan_finished=True
+        )
+
+        state = desired_states(_snapshot(work=5, cycle=failed))[WORK]
+
+        self.assertEqual((state.state, state.attributes["scan"]), ("5", "failed"))
+
+
+class NextCycleTest(unittest.TestCase):
+    """The cycle report becomes fixed words; a failure's text never reaches HA."""
+
+    def test_each_outcome_maps_to_its_fixed_word(self) -> None:
+        cases = {
+            "done": (SYNC_DONE, SCAN_DONE, SyncWord.OK, ScanWord.DONE),
+            "skipped": (SYNC_DONE, ScanNotRun.NO_MAILBOX, SyncWord.OK, ScanWord.SKIPPED),
+            "waiting": (SECRET_LINE, ScanNotRun.NO_SYNC, SyncWord.FAILED, ScanWord.WAITING),
+            "failed": (SECRET_LINE, SECRET_LINE, SyncWord.FAILED, ScanWord.FAILED),
+        }
+        for name, (synced, scanned, sync_word, scan_word) in cases.items():
+            with self.subTest(name):
+                outcome = next_cycle(None, _report(synced, scanned))
+
+                self.assertEqual(
+                    outcome,
+                    CycleOutcome(
+                        started=STARTED,
+                        sync=sync_word,
+                        scan=scan_word,
+                        scan_finished=scan_word is ScanWord.DONE,
+                    ),
+                )
+
+    def test_a_finished_scan_stays_finished_through_later_cycles(self) -> None:
+        first = next_cycle(None, _report(SYNC_DONE, SCAN_DONE))
+        later = STARTED + timedelta(hours=6)
+
+        second = next_cycle(first, CycleReport(started=later, sync=SECRET_LINE, scan=SECRET_LINE))
+
+        self.assertEqual(
+            second,
+            CycleOutcome(
+                started=later, sync=SyncWord.FAILED, scan=ScanWord.FAILED, scan_finished=True
+            ),
+        )
+
+    def test_unfinished_scans_do_not_count_as_finished(self) -> None:
+        first = next_cycle(None, _report(SYNC_DONE, ScanNotRun.NO_SYNC))
+
+        self.assertFalse(next_cycle(first, _report(SYNC_DONE, SECRET_LINE)).scan_finished)
+
+    def test_a_failure_text_reaches_no_attribute(self) -> None:
+        outcome = next_cycle(None, _report(SECRET_LINE, SECRET_LINE))
+
+        shown = json.dumps(desired_states(_snapshot(cycle=outcome))[WORK].body())
+
+        for sentinel in ("sentinel-user", "sentinel-pw", "login failed", "imap"):
+            self.assertNotIn(sentinel, shown)
+
+
+class DiffTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.sent = desired_states(_snapshot(ERIKA, MAX))
+
+    def test_identical_sets_give_no_change(self) -> None:
+        self.assertEqual(diff(desired_states(_snapshot(ERIKA, MAX)), self.sent), Changes((), ()))
+
+    def test_a_changed_draft_count_posts_only_that_sensor(self) -> None:
+        pressed = PersonFacts(ha_key=ERIKA.ha_key, name=ERIKA.name, applicable=42, drafts=42)
+        desired = desired_states(_snapshot(pressed, MAX))
+
+        self.assertEqual(
+            diff(desired, self.sent),
+            Changes(posts=(desired["sensor.databroker_shield_person_0a1b2c3d4e5f"],), deletes=()),
+        )
+
+    def test_a_removed_person_deletes_only_that_sensor(self) -> None:
+        self.assertEqual(
+            diff(desired_states(_snapshot(ERIKA)), self.sent),
+            Changes(posts=(), deletes=("sensor.databroker_shield_person_f5e4d3c2b1a0",)),
+        )
+
+    def test_a_full_push_against_nothing_sent_posts_every_state_in_entity_order(self) -> None:
+        desired = desired_states(_snapshot(MAX, ERIKA))
+
+        self.assertEqual(
+            diff(desired, {}),
+            Changes(
+                posts=(
+                    desired["sensor.databroker_shield_person_0a1b2c3d4e5f"],
+                    desired["sensor.databroker_shield_person_f5e4d3c2b1a0"],
+                    desired[WORK],
+                ),
+                deletes=(),
+            ),
+        )
+
+    def test_deletes_come_in_entity_order(self) -> None:
+        self.assertEqual(
+            diff({}, self.sent).deletes,
+            (
+                "sensor.databroker_shield_person_0a1b2c3d4e5f",
+                "sensor.databroker_shield_person_f5e4d3c2b1a0",
+                WORK,
+            ),
+        )
+
+
+ERIKA_SCOPE = PersonScope(ha_key="0a1b2c3d4e5f", name="Erika Muster")
+
+
+class DigestTest(unittest.TestCase):
+    def test_one_title_and_one_line_per_scope_without_broker_names(self) -> None:
+        """Covers R13, AE4 and KTD6."""
+        notices = (
+            Notices(scope=WORK_MAILBOX, broker_keys=("ca-1000", "ca-2000")),
+            Notices(scope=ERIKA_SCOPE, broker_keys=("ca-3000",)),
+        )
+
+        self.assertEqual(
+            digest(notices),
+            Digest(
+                title="Databroker Shield",
+                message="Arbeits-Postfach: 2 neue Broker\nErika Muster: 1 neuer Broker",
+                notices=notices,
+            ),
+        )
+
+    def test_a_line_break_in_a_name_cannot_add_a_line(self) -> None:
+        intruder = PersonScope(ha_key="0a1b2c3d4e5f", name="Eve\nArbeits-Postfach: 9 neue Broker")
+        notices = (
+            Notices(scope=intruder, broker_keys=("ca-1000",)),
+            Notices(scope=WORK_MAILBOX, broker_keys=("ca-2000",)),
+        )
+
+        message = digest(notices).message
+
+        self.assertEqual(
+            message.splitlines(),
+            [
+                "Eve Arbeits-Postfach: 9 neue Broker: 1 neuer Broker",
+                "Arbeits-Postfach: 1 neuer Broker",
+            ],
+        )
+
+    def test_a_person_name_is_cleaned_like_the_display_name(self) -> None:
+        scope = PersonScope(ha_key="0a1b2c3d4e5f", name=" " + "E" * 200)
+
+        message = digest((Notices(scope=scope, broker_keys=("ca-1000",)),)).message
+
+        self.assertEqual(message, "E" * 120 + ": 1 neuer Broker")
+
+    def test_no_notices_give_no_digest(self) -> None:
+        self.assertIsNone(digest(()))
+
+    def test_notices_need_at_least_one_broker(self) -> None:
+        with self.assertRaisesRegex(ValueError, "^notices need at least one broker$"):
+            Notices(scope=WORK_MAILBOX, broker_keys=())

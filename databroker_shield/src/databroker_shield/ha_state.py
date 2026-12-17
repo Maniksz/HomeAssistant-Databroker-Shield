@@ -1,0 +1,234 @@
+"""What Home Assistant should show: the sensors, their difference and the notification digest.
+
+Pure module: a snapshot of persons and the work mailbox in, entity states and a
+digest out. No database, no network, no clock. Nothing here names a mail
+address, region, broker or HA user: a person appears by display name and a
+random key, the work mailbox by fixed words.
+
+A person's sensor counts the brokers that apply to the person's first-build-out
+regions; its one attribute counts the person's open drafts. The work mailbox
+sensor counts the brokers with evidence for the configured mailbox address and
+gives the last cycle's outcome as fixed words.
+"""
+
+import dataclasses
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
+from enum import StrEnum
+
+from databroker_shield.scan import ScanResult
+from databroker_shield.service import CycleReport, ScanNotRun, StepFailed
+
+NAME_LIMIT = 120
+PERSON_ENTITY_PREFIX = "sensor.databroker_shield_person_"
+WORK_MAILBOX_ENTITY = "sensor.databroker_shield_work_mailbox"
+TITLE = "Databroker Shield"
+_WORK_MAILBOX_NAME = "Arbeits-Postfach"
+_UNKNOWN = "unknown"
+
+
+class SyncWord(StrEnum):
+    OK = "ok"
+    FAILED = "failed"
+
+
+class ScanWord(StrEnum):
+    DONE = "done"
+    SKIPPED = "skipped"
+    """No mailbox is configured."""
+    WAITING = "waiting"
+    """No broker list yet; the scan runs after the first sync."""
+    FAILED = "failed"
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class CycleOutcome:
+    """The last cycle as fixed words. Create with ``next_cycle``."""
+
+    started: datetime
+    sync: SyncWord
+    scan: ScanWord
+    scan_finished: bool
+    """True once a scan has finished since the app started; a later failed scan keeps it."""
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class PersonFacts:
+    ha_key: str
+    """12 lowercase hex characters, random per person."""
+    name: str
+    applicable: int
+    """The brokers on the broker list that apply to the person's first-build-out regions."""
+    drafts: int
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class Snapshot:
+    persons: tuple[PersonFacts, ...]
+    work_mailbox_brokers: int | None
+    """Distinct brokers with evidence for the mailbox address; None without a mailbox."""
+    last_cycle: CycleOutcome | None
+    """None before the first cycle since the app started."""
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class EntityState:
+    entity_id: str
+    state: str
+    attributes: Mapping[str, str | int]
+
+    def body(self) -> dict[str, object]:
+        """The JSON body Core's ``POST /api/states/<entity_id>`` takes."""
+        return {"state": self.state, "attributes": dict(self.attributes)}
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Changes:
+    """What to send so Core holds the desired states: posts in entity order, then deletes."""
+
+    posts: tuple[EntityState, ...]
+    deletes: tuple[str, ...]
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class WorkMailboxScope:
+    """The work mailbox's notification scope; use ``WORK_MAILBOX``."""
+
+
+WORK_MAILBOX = WorkMailboxScope()
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class PersonScope:
+    ha_key: str
+    name: str
+
+
+type Scope = WorkMailboxScope | PersonScope
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class Notices:
+    """The brokers with evidence in one scope that were never notified for it."""
+
+    scope: Scope
+    broker_keys: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if not self.broker_keys:
+            raise ValueError("notices need at least one broker")
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class Digest:
+    """One notification for a whole cycle. Create with ``digest``."""
+
+    title: str
+    message: str
+    notices: tuple[Notices, ...]
+    """What the digest announces; recorded in the ledger once Core accepted it."""
+
+
+def next_cycle(previous: CycleOutcome | None, report: CycleReport) -> CycleOutcome:
+    """The outcome after ``report``; a failure's text is dropped, only its word stays."""
+    scan = _scan_word(report.scan)
+    return CycleOutcome(
+        started=report.started,
+        sync=SyncWord.FAILED if isinstance(report.sync, StepFailed) else SyncWord.OK,
+        scan=scan,
+        scan_finished=scan is ScanWord.DONE or (previous is not None and previous.scan_finished),
+    )
+
+
+_NOT_RUN = {ScanNotRun.NO_MAILBOX: ScanWord.SKIPPED, ScanNotRun.NO_SYNC: ScanWord.WAITING}
+
+
+def _scan_word(outcome: ScanResult | ScanNotRun | StepFailed) -> ScanWord:
+    if isinstance(outcome, ScanResult):
+        return ScanWord.DONE
+    if isinstance(outcome, StepFailed):
+        return ScanWord.FAILED
+    return _NOT_RUN[outcome]
+
+
+def clean_name(name: str) -> str:
+    """A name without control characters, line breaks or runs of spaces, cut to 120 characters."""
+    printable = "".join(char for char in name if char.isspace() or char.isprintable())
+    return " ".join(printable.split())[:NAME_LIMIT].rstrip()
+
+
+def person_entity_id(ha_key: str) -> str:
+    return f"{PERSON_ENTITY_PREFIX}{ha_key}"
+
+
+def desired_states(snapshot: Snapshot) -> dict[str, EntityState]:
+    """Every entity state HA should hold, by entity ID: one per person and the work mailbox."""
+    states = [*map(_person_state, snapshot.persons), _work_mailbox_state(snapshot)]
+    return {state.entity_id: state for state in states}
+
+
+def _person_state(person: PersonFacts) -> EntityState:
+    # No state_class: long-term statistics of a deleted person would stay behind.
+    return EntityState(
+        entity_id=person_entity_id(person.ha_key),
+        state=str(person.applicable),
+        attributes={
+            "friendly_name": f"{clean_name(person.name)}: zutreffende Broker",
+            "unit_of_measurement": "Broker",
+            "icon": "mdi:account-search",
+            "drafts": person.drafts,
+        },
+    )
+
+
+def _work_mailbox_state(snapshot: Snapshot) -> EntityState:
+    cycle = snapshot.last_cycle
+    attributes: dict[str, str | int] = {
+        "friendly_name": f"{_WORK_MAILBOX_NAME}: Broker mit Nachweis",
+        "unit_of_measurement": "Broker",
+        "icon": "mdi:email-search",
+        "state_class": "measurement",
+    }
+    if cycle is None:
+        return EntityState(entity_id=WORK_MAILBOX_ENTITY, state=_UNKNOWN, attributes=attributes)
+    attributes |= {
+        "last_cycle": cycle.started.astimezone(UTC).isoformat(timespec="seconds"),
+        "sync": cycle.sync.value,
+        "scan": cycle.scan.value,
+    }
+    brokers = snapshot.work_mailbox_brokers
+    known = brokers is not None and cycle.scan_finished
+    return EntityState(
+        entity_id=WORK_MAILBOX_ENTITY,
+        state=str(brokers) if known else _UNKNOWN,
+        attributes=attributes,
+    )
+
+
+def diff(desired: Mapping[str, EntityState], sent: Mapping[str, EntityState]) -> Changes:
+    """Posts for new or changed states, deletes for entities no longer desired.
+
+    A full re-push is the difference against nothing sent.
+    """
+    return Changes(
+        posts=tuple(desired[key] for key in sorted(desired) if sent.get(key) != desired[key]),
+        deletes=tuple(sorted(sent.keys() - desired.keys())),
+    )
+
+
+def digest(notices: Sequence[Notices]) -> Digest | None:
+    """One title and one line per scope with its number of new brokers; None without notices."""
+    if not notices:
+        return None
+    return Digest(
+        title=TITLE,
+        message="\n".join(map(_digest_line, notices)),
+        notices=tuple(notices),
+    )
+
+
+def _digest_line(notices: Notices) -> str:
+    scope = notices.scope
+    shown = _WORK_MAILBOX_NAME if isinstance(scope, WorkMailboxScope) else clean_name(scope.name)
+    count = len(notices.broker_keys)
+    return f"{shown}: 1 neuer Broker" if count == 1 else f"{shown}: {count} neue Broker"

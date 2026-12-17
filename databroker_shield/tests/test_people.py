@@ -158,6 +158,11 @@ class PeopleStoreTestCase(unittest.TestCase):
     def count(self, table: str) -> int:
         return self.conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
 
+    def ha_key(self, person_id: int) -> str:
+        return self.conn.execute("SELECT ha_key FROM person WHERE id = ?", (person_id,)).fetchone()[
+            0
+        ]
+
 
 class PersonTest(PeopleStoreTestCase):
     def test_blank_name_is_rejected(self) -> None:
@@ -174,6 +179,27 @@ class PersonTest(PeopleStoreTestCase):
         self.assertEqual(
             (person.id, person.display_name, person.identities), (person_id, "Anna Beispiel", ())
         )
+
+    def test_every_new_person_gets_its_own_random_key(self) -> None:
+        """Covers R5: the key is not made of the name or the row ID."""
+        first = self.add_person("Anna Beispiel")
+        second = self.add_person("Anna Beispiel")
+
+        keys = [self.ha_key(first), self.ha_key(second)]
+
+        for key in keys:
+            self.assertRegex(key, "^[0-9a-f]{12}$")
+        self.assertNotEqual(keys[0], keys[1])
+
+    def test_a_person_deleted_and_added_again_gets_a_different_key(self) -> None:
+        person_id = self.add_person("Anna Beispiel")
+        old_key = self.ha_key(person_id)
+        people.delete_person(self.conn, person_id)
+
+        again = self.add_person("Anna Beispiel")
+
+        self.assertEqual(again, person_id)  # SQLite hands out the freed row ID again
+        self.assertNotEqual(self.ha_key(again), old_key)
 
     def test_deleting_a_person_removes_their_identities(self) -> None:
         person_id = self.add_person()
@@ -627,6 +653,23 @@ class OwnedPersonTest(OwnedPersonsTestCase):
                 )
             ],
         )
+
+    def test_an_owned_person_gets_its_own_random_key(self) -> None:
+        keys = [self.ha_key(person_id) for person_id in (self.erika, self.max, self.cli)]
+
+        for key in keys:
+            self.assertRegex(key, "^[0-9a-f]{12}$")
+        self.assertEqual(len(set(keys)), 3)
+
+    def test_an_owned_person_deleted_and_added_again_gets_a_different_key(self) -> None:
+        old_key = self.ha_key(self.erika)
+        people.delete_owned_person(self.conn, self.a, self.erika)
+
+        again = people.add_owned_person(
+            self.conn, self.a, "Erika Muster", people.parse_email("erika@example.org"), now=NOW
+        )
+
+        self.assertNotEqual(self.ha_key(again), old_key)
 
     def test_blank_name_stores_neither_person_nor_email(self) -> None:
         before = self.dump()
