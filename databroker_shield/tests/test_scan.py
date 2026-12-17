@@ -1,11 +1,13 @@
 """End-to-end tests of the read-only scan: real imaplib against a loopback fake server."""
 
+import gc
 import imaplib
 import shutil
 import socket
 import ssl
 import tempfile
 import unittest
+import weakref
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
@@ -401,6 +403,32 @@ class SyncThenScanTest(ScanTestCase):
             scan.run(self.conn, _never_called, factory=_never_called)
 
         self.assertEqual(str(caught.exception), "no brokers known yet; run sync first")
+
+
+class ConnectionLifetimeTest(ScanTestCase):
+    def test_connection_object_is_dropped_when_the_session_ends(self) -> None:
+        """imaplib logs the LOGIN line, password included: nothing may keep the connection."""
+        server = self.serve(_gmail([_mail(1)], []))
+        opened = []
+
+        def factory(host: str, port: int) -> imaplib.IMAP4:
+            conn = _plain_imap(host, port)
+            opened.append(weakref.ref(conn))
+            return conn
+
+        settings = MailboxSettings(
+            host="127.0.0.1",
+            port=server.port,
+            user=MAILBOX,
+            password=Secret(SENTINEL),
+            address=MAILBOX,
+        )
+        with imap_client.open_mailbox(settings, factory) as mailbox:
+            mailbox.folders()
+        gc.collect()
+
+        self.assertIsNone(opened[0]())
+        self.assertIsNotNone(mailbox)
 
 
 class ProductionFactoryTest(unittest.TestCase):

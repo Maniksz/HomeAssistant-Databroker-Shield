@@ -46,7 +46,7 @@ class Mailbox:
     """A logged-in, read-only session. Create with ``open_mailbox``."""
 
     def __init__(self, conn: imaplib.IMAP4) -> None:
-        self._conn = conn
+        self._conn: imaplib.IMAP4 | None = conn
 
     def folders(self) -> tuple[Folder, ...]:
         with _failures(_Failure.PROTOCOL):
@@ -69,10 +69,11 @@ def open_mailbox(settings: MailboxSettings, factory: Factory) -> Iterator[Mailbo
     """Connect and log in; log out when the block ends, or drop the connection on failure."""
     with _failures(_Failure.CONNECT):
         conn = factory(settings.host, settings.port)
+    mailbox = Mailbox(conn)
     try:
         with _failures(_Failure.LOGIN):
             conn.login(settings.user, settings.password.reveal())
-        yield Mailbox(conn)
+        yield mailbox
         with _failures(_Failure.PROTOCOL):
             conn.logout()
     except BaseException:
@@ -80,7 +81,9 @@ def open_mailbox(settings: MailboxSettings, factory: Factory) -> Iterator[Mailbo
             conn.shutdown()
         raise
     finally:
-        # imaplib keeps the LOGIN line, password included, in its command log.
+        # imaplib keeps the LOGIN line, password included, in its command log:
+        # no reference may outlive the session, the caller's Mailbox included.
+        mailbox._conn = None
         del conn
 
 
