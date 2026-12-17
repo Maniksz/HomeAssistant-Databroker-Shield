@@ -12,7 +12,7 @@ COPY src/databroker_shield /opt/databroker_shield/databroker_shield
 # Source and licence labels follow once the repository is published and licensed.
 LABEL \
     org.opencontainers.image.title="Home Assistant App: Databroker Shield" \
-    org.opencontainers.image.description="Keeps the data broker list current and checks a work mailbox for broker mail."
+    org.opencontainers.image.description="Keeps the data broker list current, checks a work mailbox for broker mail and shows the results as Home Assistant sensors and notifications."
 
 # with-contenv gives the process the image ENV; the options are read from /data, never passed here.
 CMD ["/usr/bin/with-contenv", "/usr/local/bin/python3", "-m", "databroker_shield", "--db", "/data/databroker-shield.sqlite3", "serve", "--options", "/data/options.json"]

@@ -23,3 +23,6 @@ configuration:
   mailbox_address:
     name: Postfach-Adresse
     description: Die Adresse, unter der Nachweise gespeichert werden. Nur nötig, wenn der Benutzername keine E-Mail-Adresse ist.
+  notify_entity:
+    name: Benachrichtigungs-Entität
+    description: Die Notify-Entität, an die die App meldet, wenn ein Scan einen bisher nicht gesehenen Broker findet, zum Beispiel notify.mobile_app_ und der Name des Telefons. Leer lassen, um ohne Benachrichtigung zu laufen; die Sensoren arbeiten dann wie gewohnt.

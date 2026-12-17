@@ -23,3 +23,6 @@ configuration:
   mailbox_address:
     name: Mailbox address
     description: The address evidence is stored under. Needed only when the user name is no email address.
+  notify_entity:
+    name: Notify entity
+    description: The notify entity the app reports to when a scan finds a broker it has not seen before, for example notify.mobile_app_ followed by the name of the phone. Leave empty to run without notifications; the sensors work as usual.

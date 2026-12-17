@@ -2,10 +2,11 @@
 
 The files are read as text, because the standard library has no YAML
 parser. The checks pin what the requirements depend on, so a stray port,
-Ingress stream or API key, or a changed Ingress setting, fails here rather
-than in a review.
+Ingress stream or API key, a changed Ingress setting, or a mail-sending
+module, fails here rather than in a review.
 """
 
+import ast
 import json
 import re
 import tomllib
@@ -28,7 +29,6 @@ FORBIDDEN_KEYS = (
     "ports",
     "host_network",
     "ingress_stream",
-    "homeassistant_api",
     "hassio_api",
     "auth_api",
     "docker_api",
@@ -52,7 +52,10 @@ OPTION_KEYS = {
     "mailbox_user",
     "mailbox_password",
     "mailbox_address",
+    "notify_entity",
 }
+MAIL_SUBMISSION_PORTS = frozenset({25, 465, 587})
+PORT_WORD = re.compile(r"(?<![a-z])port(?![a-z])")
 
 
 def _read(name: str, folder: Path = APP) -> str:
@@ -73,6 +76,68 @@ def _scalar(text: str, key: str) -> str | None:
     return None if match is None else match.group(1).strip()
 
 
+def _is_mail_port(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Constant)
+        and type(node.value) is int
+        and node.value in MAIL_SUBMISSION_PORTS
+    )
+
+
+def _port_candidates(node: ast.AST) -> list[ast.AST]:
+    """Values that name a port: call arguments (also inside tuples) and values bound to *port*."""
+    if isinstance(node, ast.Call):
+        values = [*node.args, *(keyword.value for keyword in node.keywords)]
+        return [
+            item
+            for value in values
+            for item in (value.elts if isinstance(value, ast.Tuple | ast.List) else [value])
+        ]
+    if isinstance(node, ast.Assign | ast.AnnAssign):
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        named = any(PORT_WORD.search(ast.unparse(target).lower()) for target in targets)
+        return [node.value] if named and node.value is not None else []
+    if isinstance(node, ast.arguments):
+        positional = [*node.posonlyargs, *node.args]
+        params = [*positional, *node.kwonlyargs]
+        defaults = [
+            *[None] * (len(positional) - len(node.defaults)),
+            *node.defaults,
+            *node.kw_defaults,
+        ]
+        return [
+            default
+            for param, default in zip(params, defaults, strict=True)
+            if default is not None and PORT_WORD.search(param.arg.lower())
+        ]
+    return []
+
+
+def mail_sending_findings(source: str) -> list[str]:
+    """Imports of smtplib and mail submission ports passed to a call or bound to a port name."""
+    findings = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            modules = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            modules = [node.module or ""]
+        else:
+            modules = []
+        findings += [
+            f"line {node.lineno}: imports {name}"
+            for name in modules
+            if name.split(".")[0] == "smtplib"
+        ]
+        if isinstance(node, ast.Constant) and node.value == "smtplib":
+            findings.append(f"line {node.lineno}: names smtplib")
+        findings += [
+            f"line {value.lineno}: port {value.value}"
+            for value in _port_candidates(node)
+            if _is_mail_port(value)
+        ]
+    return findings
+
+
 class ConfigTest(unittest.TestCase):
     def setUp(self) -> None:
         self.config = _read("config.yaml")
@@ -81,7 +146,7 @@ class ConfigTest(unittest.TestCase):
         project = tomllib.loads(_read("pyproject.toml"))["project"]
 
         self.assertEqual(_scalar(self.config, "version"), f'"{project["version"]}"')
-        self.assertEqual(project["version"], "0.2.0")
+        self.assertEqual(project["version"], "0.3.0")
 
     def test_slug_architecture_and_init(self) -> None:
         self.assertEqual(_scalar(self.config, "slug"), "databroker_shield")
@@ -102,6 +167,9 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(cli.PANEL_ADDRESS, ("0.0.0.0", 8099))
         self.assertEqual(cli.INGRESS_PEER, "172.30.32.2")
 
+    def test_core_api_is_granted_for_the_sensors_and_notifications(self) -> None:
+        self.assertEqual(_scalar(self.config, "homeassistant_api"), "true")
+
     def test_no_port_ingress_stream_host_network_api_or_image_key(self) -> None:
         for key in FORBIDDEN_KEYS:
             with self.subTest(key=key):
@@ -113,6 +181,7 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(set(schema), OPTION_KEYS)
         self.assertEqual(schema["mailbox_password"], "password?")
         self.assertEqual(schema["interval_hours"], "int(1,168)")
+        self.assertEqual(schema["notify_entity"], "str?")
         for key in ("mailbox_host", "mailbox_user", "mailbox_address"):
             with self.subTest(key=key):
                 self.assertTrue(schema[key].endswith("?"))
@@ -132,6 +201,70 @@ class ConfigTest(unittest.TestCase):
                 mailbox=None,
             ),
         )
+
+
+class TranslationsTest(unittest.TestCase):
+    def test_both_languages_name_and_describe_every_option(self) -> None:
+        for language in ("de", "en"):
+            text = _read(f"translations/{language}.yaml")
+            described = re.findall(
+                r"(?m)^  ([a-z_]+):\n    name: \S.*\n    description: \S.*$", text
+            )
+            with self.subTest(language=language):
+                self.assertEqual(set(described), OPTION_KEYS)
+                self.assertEqual(len(described), len(OPTION_KEYS))
+
+
+class MailSendingTest(unittest.TestCase):
+    """No draft is sent in this slice, so no module can submit mail (KTD11)."""
+
+    def test_no_source_module_imports_smtplib_or_names_a_mail_submission_port(self) -> None:
+        modules = sorted((APP / "src" / "databroker_shield").rglob("*.py"))
+
+        self.assertGreater(len(modules), 20)
+        for module in modules:
+            with self.subTest(module=module.name):
+                self.assertEqual(mail_sending_findings(module.read_text(encoding="utf-8")), [])
+
+    def test_the_scan_finds_smtplib_imports(self) -> None:
+        sources = {
+            "import smtplib": ["line 1: imports smtplib"],
+            "import os, smtplib as mail": ["line 1: imports smtplib"],
+            "from smtplib import SMTP_SSL": ["line 1: imports smtplib"],
+            "import importlib\nimportlib.import_module('smtplib')": ["line 2: names smtplib"],
+        }
+        for source, expected in sources.items():
+            with self.subTest(source=source):
+                self.assertEqual(mail_sending_findings(source), expected)
+
+    def test_the_scan_finds_mail_submission_ports_used_as_ports(self) -> None:
+        sources = {
+            'socket.create_connection(("mail.example.org", 587))': ["line 1: port 587"],
+            'connect("mail.example.org", port=465)': ["line 1: port 465"],
+            'Client("mail.example.org", 25)': ["line 1: port 25"],
+            "SUBMISSION_PORT = 587": ["line 1: port 587"],
+            "mail_port: int = 25": ["line 1: port 25"],
+            "def open_mail(host, port=465): pass": ["line 1: port 465"],
+            "def open_mail(host, *, port=587): pass": ["line 1: port 587"],
+            "def open_mail(host, port=465, *, timeout=None): pass": ["line 1: port 465"],
+        }
+        for source, expected in sources.items():
+            with self.subTest(source=source):
+                self.assertEqual(mail_sending_findings(source), expected)
+
+    def test_the_scan_ignores_the_same_numbers_when_they_are_no_port(self) -> None:
+        sources = (
+            "limit = 25",
+            "def page(size=465): pass",
+            "report_limit = 25",
+            "def deliver(transport=587): pass",
+            'connect("mail.example.org", 993)',
+            "text = 'smtplib is not used'",
+            "import imaplib",
+        )
+        for source in sources:
+            with self.subTest(source=source):
+                self.assertEqual(mail_sending_findings(source), [])
 
 
 class DockerfileTest(unittest.TestCase):
