@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0
+
+- The sidebar panel looks like a Home Assistant page: a top bar with tabs, cards, and buttons and input fields in Home Assistant's style, light or dark following the device setting.
+- People are listed as rows with the number of their regions or the note `Region fehlt` (region missing). If the work mailbox is not set up, the overview says so.
+- A person's page starts with the status: regions, applicable brokers and drafts, with the draft buttons. Contact details and regions sit next to it; the forms to add entries are collapsed. **Person löschen** (delete person) sits at the top and asks for confirmation in a dialog.
+- The mailbox page is called **Arbeits-Postfach** (work mailbox), explains what it is for, and shows the setup steps when no mailbox is configured. The connection test result is shown in green or red.
+
 ## 0.3.0
 
 - Sensors in Home Assistant: one sensor per protected person, "<Name>: zutreffende Broker", with the number of brokers that apply to that person's regions, and one sensor, "Arbeits-Postfach: Broker mit Nachweis", for the findings in the shared work mailbox. The app keeps them current and recreates them after Home Assistant restarts.

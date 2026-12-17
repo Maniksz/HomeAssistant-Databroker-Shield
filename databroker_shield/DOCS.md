@@ -70,9 +70,9 @@ Through Ingress the app shows its own panel in the Home Assistant sidebar, as so
 
 ### What every user sees
 
-- **Personen** (people): the people this HA user created, and the form **Person hinzufügen** (add person) with a name and a first mail address. Nobody sees other users' people on the panel, not even an administrator. A person created through the command line belongs to no HA user and appears on the panel for nobody. The name and numbers of every person, however, are shown by the sensors to all HA users (see "Sensors in Home Assistant" below).
-- **One person:** their mail addresses, phone numbers and postal addresses, each `aktuell` (current) or `früher` (former), with buttons to switch and delete and one form each to add. Below that are their regions with a selection, the **Antrags-Entwürfe** (request drafts, see below) and, at the end, **Person löschen** (delete person). Deleting requires the checkbox "Ja, diese Person endgültig löschen" (yes, delete this person permanently) and also deletes the person's drafts. Earlier backups still contain the data.
-- **Postfach** (mailbox): whether a work mailbox is set up, and the connection test (see below).
+- **Personen** (people): the people this HA user created, each as a row with the number of their regions or the note `Region fehlt` (region missing), and below them **Person hinzufügen** (add person) with a name and a first mail address. The form is collapsed as long as there are people already. If no work mailbox is set up, a notice with the link **Postfach einrichten** (set up mailbox) appears above the list. Nobody sees other users' people on the panel, not even an administrator. A person created through the command line belongs to no HA user and appears on the panel for nobody. The name and numbers of every person, however, are shown by the sensors to all HA users (see "Sensors in Home Assistant" below).
+- **One person:** at the top the name and the button **Person löschen** (delete person); below it the card **Stand** (status) with the number of regions, applicable brokers and drafts, and the buttons for the request drafts (see below). Next to it, or below it on narrow screens: **Kontaktdaten** (contact details) with all mail addresses, phone numbers and postal addresses, each `aktuell` (current) or `früher` (former), with buttons to switch and delete and one collapsed form each to add; and **Regionen** (regions) with the selection, which stays open as long as the person has no region. **Person löschen** opens a dialog. Deleting requires the checkbox "Ja, diese Person endgültig löschen" (yes, delete this person permanently) and also deletes the person's drafts. Earlier backups still contain the data.
+- **Postfach** (mailbox): the page **Arbeits-Postfach** (work mailbox): whether a work mailbox is set up (`eingerichtet`, set up, or `nicht eingerichtet`, not set up), the four steps to set one up when there is none, and the connection test (see below).
 
 Notes on the panel:
 
@@ -84,7 +84,7 @@ Notes on the panel:
 
 ### Request drafts
 
-On a person's page, the **Antrags-Entwürfe** section shows the number of drafts (`Entwürfe: <Zahl>`, drafts: <number>) and the note `Entwürfe werden noch nicht gesendet.` (Drafts are not sent yet.)
+On a person's page, the card **Stand** shows the number of drafts (`<Zahl> Entwürfe`, <number> drafts), next to it the number of brokers that apply to the person's regions (`<Zahl> zutreffende Broker`, <number> applicable brokers, the same number as the person's sensor), and the note `Entwürfe werden noch nicht gesendet.` (Drafts are not sent yet.)
 
 - **Entwürfe anlegen** (create drafts) creates with one press a draft for every broker on the broker list that applies to a region of the person in the first rollout (EU and USA), one per broker and law. That can be hundreds: for a person in `eu` it was 807 in testing. Platforms and company data get no draft. Afterwards the top shows `Entwürfe angelegt; nichts wurde gesendet.` (Drafts created; nothing was sent.)
 - A second press creates only what is still missing. If nothing is missing, it shows `War schon vorhanden; nichts geändert.` (Already there; nothing changed.) There are no duplicate drafts.
@@ -125,7 +125,7 @@ Pages that show no data:
 
 ### Why the mailbox is in the Configuration tab
 
-Server, user and app password are entered only in the **Configuration** tab of the app, which only HA administrators can open. The panel never receives the password and therefore cannot reveal it. It shows only whether a mailbox is set up: `Postfach: nicht eingerichtet` (mailbox: not set up) or server and port. It never shows the user or the mail address, and neither does any sensor or notification. They belong to the login to the mailbox and therefore stay in the **Configuration** tab, which only administrators open. The work mailbox is a shared mailbox for everyone. Requests are meant to go out from it later, so that nobody has to send from their own address. It belongs to no person.
+Server, user and app password are entered only in the **Configuration** tab of the app, which only HA administrators can open. The panel never receives the password and therefore cannot reveal it. It shows only whether a mailbox is set up: `nicht eingerichtet` (not set up) with the steps to set one up, or `eingerichtet` (set up) with server and port. It never shows the user or the mail address, and neither does any sensor or notification. They belong to the login to the mailbox and therefore stay in the **Configuration** tab, which only administrators open. The work mailbox is a shared mailbox for everyone. Requests are meant to go out from it later, so that nobody has to send from their own address. It belongs to no person.
 
 Status and test use the settings from the last start of the app. After saving new options, restart the app.
 
