@@ -146,7 +146,7 @@ class ConfigTest(unittest.TestCase):
         project = tomllib.loads(_read("pyproject.toml"))["project"]
 
         self.assertEqual(_scalar(self.config, "version"), f'"{project["version"]}"')
-        self.assertEqual(project["version"], "0.3.0")
+        self.assertEqual(project["version"], "0.4.0")
 
     def test_slug_architecture_and_init(self) -> None:
         self.assertEqual(_scalar(self.config, "slug"), "databroker_shield")
