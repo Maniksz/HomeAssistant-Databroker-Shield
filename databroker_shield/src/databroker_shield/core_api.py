@@ -18,6 +18,9 @@ from databroker_shield.settings import NotifyEntity, Secret
 
 DEFAULT_BASE = "http://supervisor/core/api"
 TIMEOUT_SECONDS = 10
+"""For the state calls."""
+NOTIFY_TIMEOUT_SECONDS = 30
+"""For a notify call, which may wait on a phone push before Core answers."""
 MAX_ANSWER_BYTES = 16 * 1024 * 1024
 MAX_STATE_LENGTH = 255
 """Core refuses a longer state, so a longer one is no answer from Core."""
@@ -132,7 +135,15 @@ class UnexpectedStatus(Exception):
 class CoreApi:
     """Calls Core's REST API; each method returns one closed outcome and never raises."""
 
-    __slots__ = ("_connection", "_host", "_port", "_prefix", "_timeout", "_token")
+    __slots__ = (
+        "_connection",
+        "_host",
+        "_notify_timeout",
+        "_port",
+        "_prefix",
+        "_timeout",
+        "_token",
+    )
 
     def __init__(
         self,
@@ -140,6 +151,7 @@ class CoreApi:
         *,
         base: str = DEFAULT_BASE,
         timeout: float = TIMEOUT_SECONDS,
+        notify_timeout: float = NOTIFY_TIMEOUT_SECONDS,
         connection: Connection = http.client.HTTPConnection,
     ) -> None:
         parts = urllib.parse.urlsplit(base)
@@ -148,6 +160,7 @@ class CoreApi:
         self._port = parts.port
         self._prefix = parts.path.rstrip("/")
         self._timeout = timeout
+        self._notify_timeout = notify_timeout
         self._connection = connection
 
     def __repr__(self) -> str:
@@ -172,7 +185,13 @@ class CoreApi:
 
     def send_message(self, entity: NotifyEntity, title: str, message: str) -> Done | Failure:
         body = {"entity_id": entity.entity_id, "title": title, "message": message}
-        return self._call("POST", "/services/notify/send_message", body, lambda *_: Done())
+        return self._call(
+            "POST",
+            "/services/notify/send_message",
+            body,
+            lambda *_: Done(),
+            timeout=self._notify_timeout,
+        )
 
     def _call[T](
         self,
@@ -180,9 +199,14 @@ class CoreApi:
         path: str,
         body: object,
         done: Callable[[int, http.client.HTTPResponse], T],
+        *,
+        timeout: float | None = None,
     ) -> T | Failure:
+        """One request; ``timeout`` replaces the state calls' timeout."""
         try:
-            connection = self._connection(self._host, self._port, timeout=self._timeout)
+            connection = self._connection(
+                self._host, self._port, timeout=self._timeout if timeout is None else timeout
+            )
             try:
                 response = self._send(connection, method, path, body)
                 failure = _failure(response.status)

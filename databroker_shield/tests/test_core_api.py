@@ -49,6 +49,8 @@ class Answer:
     """Hold the connection open after the headers and body until the test ends."""
     declared_length: int | None = None
     """A Content-Length that differs from the body actually sent."""
+    delay: float = 0.0
+    """Seconds to hold the answer back before its status line."""
 
 
 class FakeCore(http.server.ThreadingHTTPServer):
@@ -82,6 +84,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         answer = self.server.answers.pop(0) if self.server.answers else Answer()
         if isinstance(answer, BaseException):
             raise answer
+        self.server.release.wait(answer.delay)
         self.send_response(answer.status)
         for name, value in answer.headers:
             self.send_header(name, value)
@@ -309,7 +312,9 @@ class RequestShapeTest(CoreApiTestCase):
                 CoreApi(Secret(SENTINEL), base=base).list_states()
                 self.assertEqual(self.core.recorded[-1].path, path)
 
-    def test_defaults_reach_the_supervisor_proxy_with_a_ten_second_timeout(self) -> None:
+    def test_defaults_reach_the_supervisor_proxy_with_10_s_for_states_and_30_s_for_notices(
+        self,
+    ) -> None:
         opened = []
         port = self.core.server_address[1]
 
@@ -317,10 +322,11 @@ class RequestShapeTest(CoreApiTestCase):
             opened.append((host, port_given, timeout))
             return http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
 
-        CoreApi(Secret(SENTINEL), connection=to_fake_core).list_states()
+        api = CoreApi(Secret(SENTINEL), connection=to_fake_core)
+        self.every_call(api)
 
-        self.assertEqual(opened, [("supervisor", None, 10)])
-        self.assertEqual(self.core.recorded[0].path, "/core/api/states")
+        self.assertEqual(opened, [("supervisor", None, 10)] * 4 + [("supervisor", None, 30)])
+        self.assertEqual(self.core.recorded[2].path, "/core/api/states")
         self.assertEqual(core_api.MAX_ANSWER_BYTES, 16 * 1024 * 1024)
 
 
@@ -385,6 +391,14 @@ class StatusTest(CoreApiTestCase):
 
         self.assertEqual(outcome, Unavailable(status=None))
         self.assertGreaterEqual(time.monotonic() - started, SHORT_TIMEOUT * 0.9)
+
+    def test_a_notice_waits_longer_for_its_answer_than_a_state_call(self) -> None:
+        """A notify call may wait on a phone push; a state call gives up sooner."""
+        api = self.client(timeout=SHORT_TIMEOUT, notify_timeout=10)
+        self.answer(Answer(delay=SHORT_TIMEOUT * 3), Answer(delay=SHORT_TIMEOUT * 3))
+
+        self.assertEqual(api.get_state(ENTITY), Unavailable(status=None))
+        self.assertEqual(api.send_message(NOTIFY, "Databroker Shield", "x"), Done())
 
     def test_body_that_breaks_off_is_unavailable(self) -> None:
         for body in (b'{"state": "on"', b'{"state": "on"}'):
