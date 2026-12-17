@@ -1,17 +1,19 @@
 """End-to-end tests for the command line, on a temporary database."""
 
 import contextlib
+import http.client
 import io
 import json
 import shutil
 import socket
 import sqlite3
 import tempfile
+import threading
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
 
-from databroker_shield import people, store
+from databroker_shield import people, store, ui_text
 from databroker_shield.cli import main
 from tests.imap_fake import (
     Behaviour,
@@ -668,6 +670,16 @@ def _stop_sleep(seconds: float) -> None:
     raise Stop
 
 
+LOOPBACK = ("127.0.0.1", 0)
+"""Where serve's panel listens in tests: never the app's 0.0.0.0:8099."""
+
+
+def _free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
 class ServeCommandTest(CliTestCase):
     def options(self, **changes) -> str:
         path = self.tmp / "options.json"
@@ -684,16 +696,26 @@ class ServeCommandTest(CliTestCase):
         path.write_text(json.dumps(options | changes))
         return str(path)
 
-    def serve(self, options: str, *, clock=lambda: NOW, sleep=_stop_sleep) -> tuple[int, str, str]:
+    def serve(
+        self,
+        options: str,
+        *,
+        clock=lambda: NOW,
+        sleep=_stop_sleep,
+        opener=None,
+        panel_address=LOOPBACK,
+    ) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
         code = main(
             ["--db", self.db, "serve", "--options", options],
             out=out,
             err=err,
-            opener=_serve_fixture("new"),
+            opener=opener or _serve_fixture("new"),
             clock=clock,
             imap_factory=_no_imap,
             sleep=sleep,
+            panel_address=panel_address,
+            panel_peer="127.0.0.1",
         )
         return code, out.getvalue(), err.getvalue()
 
@@ -797,6 +819,7 @@ class ServeCommandTest(CliTestCase):
                 clock=lambda: NOW,
                 imap_factory=_no_imap_but_refused,
                 sleep=_stop_sleep,
+                panel_address=LOOPBACK,
             )
 
         lines = out.getvalue().splitlines()
@@ -805,6 +828,67 @@ class ServeCommandTest(CliTestCase):
         self.assertEqual(lines[-1], "Next cycle: 2026-12-18T09:00:00+00:00")
         for secret in (SENTINEL, USER, MAILBOX):
             self.assertNotIn(secret, out.getvalue())
+
+    def test_port_already_taken_stops_at_start_without_a_cycle(self) -> None:
+        opened = []
+
+        def opener(request, timeout):
+            opened.append(request.full_url)
+            raise AssertionError("no cycle may run")
+
+        with socket.socket() as taken:
+            taken.bind(("127.0.0.1", 0))
+            taken.listen()
+            port = taken.getsockname()[1]
+            result = self.serve(self.options(), opener=opener, panel_address=("127.0.0.1", port))
+
+        self.assert_stops(
+            result, f"the panel cannot listen on 127.0.0.1:{port}: Address already in use"
+        )
+        self.assertEqual(opened, [])
+        with contextlib.closing(store.connect(self.db)) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM sync_run").fetchone(), (0,))
+
+    def test_panel_answers_while_the_first_cycle_is_still_blocked(self) -> None:
+        """Covers R16: the panel is bound and serving before the first cycle starts."""
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        fixture = _serve_fixture("new")
+
+        def opener(request, timeout):
+            entered.set()
+            release.wait(10)
+            return fixture(request, timeout)
+
+        port = _free_port()
+        ended = []
+
+        def run() -> None:
+            try:
+                self.serve(self.options(), opener=opener, panel_address=("127.0.0.1", port))
+            except Stop:
+                ended.append("stopped")
+
+        loop = threading.Thread(target=run)
+        loop.start()
+        self.addCleanup(loop.join, 10)
+        self.assertTrue(entered.wait(10))
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request("GET", "/", headers={"X-Remote-User-Id": "user-a"})
+            response = conn.getresponse()
+            status, body = response.status, response.read()
+        finally:
+            conn.close()
+
+        self.assertEqual(status, 200)
+        self.assertIn(ui_text.NO_PERSONS.encode(), body)
+        release.set()
+        loop.join(10)
+        self.assertEqual(ended, ["stopped"])
+        with self.assertRaises(ConnectionRefusedError):
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
 
 
 def _no_imap_but_refused(host, port):

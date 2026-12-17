@@ -7,6 +7,8 @@ it is stopped and returns 1 only when it cannot go on.
 
 import argparse
 import dataclasses
+import functools
+import secrets
 import sqlite3
 import sys
 import time
@@ -21,6 +23,7 @@ from databroker_shield import (
     evidence,
     fetch,
     imap_client,
+    ingress,
     people,
     report,
     scan,
@@ -37,6 +40,10 @@ from databroker_shield.sync import Change, ChangeType
 from databroker_shield.upstream import ParseError, RecordKind
 
 DEFAULT_DB = "databroker-shield.sqlite3"
+PANEL_ADDRESS = ("0.0.0.0", 8099)
+"""Where the panel listens inside the app container; Ingress connects to port 8099."""
+INGRESS_PEER = "172.30.32.2"
+"""The Supervisor's Ingress proxy: the only peer the panel answers."""
 
 _EXPECTED_ERRORS = (
     fetch.FetchError,
@@ -48,7 +55,7 @@ _EXPECTED_ERRORS = (
     sqlite3.Error,
 )
 # Only these stop the app with their message; any other error shows its class only.
-_START_ERRORS = (SettingsError, store.SchemaTooNewError, sqlite3.Error)
+_START_ERRORS = (SettingsError, store.SchemaTooNewError, sqlite3.Error, ingress.BindError)
 _SHOWS_FIELDS = (ChangeType.CHANGED, ChangeType.READDED)
 _NO_PLACES = "No legal regions yet; run sync first."
 _REASONS = {
@@ -67,6 +74,8 @@ class _Env:
     clock: Callable[[], datetime]
     imap_factory: imap_client.Factory
     sleep: Callable[[float], None]
+    panel_address: tuple[str, int]
+    panel_peer: str
 
 
 def main(
@@ -78,12 +87,23 @@ def main(
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     imap_factory: imap_client.Factory = imap_client.tls_connection,
     sleep: Callable[[float], None] = time.sleep,
+    panel_address: tuple[str, int] = PANEL_ADDRESS,
+    panel_peer: str = INGRESS_PEER,
 ) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
     if args.command == "sync" and args.from_dir and (args.repo or args.ref):
         parser.error("--from-dir cannot be combined with --repo or --ref")
-    env = _Env(out or sys.stdout, err or sys.stderr, opener, clock, imap_factory, sleep)
+    env = _Env(
+        out or sys.stdout,
+        err or sys.stderr,
+        opener,
+        clock,
+        imap_factory,
+        sleep,
+        panel_address,
+        panel_peer,
+    )
     if args.command == "serve":
         # Before the shared connection: a cycle opens its own, and serve owns its errors.
         return _serve(args, env)
@@ -198,19 +218,32 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _serve(args: argparse.Namespace, env: _Env) -> int:
-    """Check options and database once, then loop; only a start-time error ends it."""
+    """Check options and database once, start the panel, then loop; only a start error ends it."""
     try:
         options = load_app_options(args.options)
         store.connect(args.db).close()
-        service.serve(
-            args.db,
-            options,
-            out=env.out,
-            opener=env.opener,
+        panel = ingress.Panel(
+            trusted_peer=env.panel_peer,
+            open_database=functools.partial(store.connect, args.db),
+            mailbox=options.mailbox,
             imap_factory=env.imap_factory,
+            key=secrets.token_bytes(32),
             clock=env.clock,
-            sleep=env.sleep,
+            err=env.err,
         )
+        server = ingress.start(env.panel_address, panel)
+        try:
+            service.serve(
+                args.db,
+                options,
+                out=env.out,
+                opener=env.opener,
+                imap_factory=env.imap_factory,
+                clock=env.clock,
+                sleep=env.sleep,
+            )
+        finally:
+            ingress.stop(server)
     except _START_ERRORS as error:
         print(f"error: {error}", file=env.err)
     except Exception as error:  # its text could carry a secret (R10, R12)

@@ -1,0 +1,428 @@
+"""The panel's HTTP shell behind Home Assistant Ingress.
+
+Thin I/O around the pure core: ``ui_forms`` parses a submission, the owned
+functions of ``people`` read and write, ``ui_pages`` renders. A connection
+from any peer but the trusted one is closed before a handler thread starts
+and before a byte is sent. Every answer, the stdlib's own refusals included,
+is one of the shell's pages with the policy headers; nothing is logged per
+request, and an unexpected error logs its class only.
+
+Each request that needs the database opens its own connection and closes it
+before the answer is written, so no ``-wal`` file outlives a request.
+"""
+
+import dataclasses
+import importlib.resources
+import re
+import sqlite3
+import sys
+import threading
+import urllib.parse
+from collections.abc import Callable, Mapping
+from contextlib import closing
+from datetime import datetime
+from email.message import Message
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import BinaryIO, TextIO
+
+from databroker_shield import people, ui_pages
+from databroker_shield.imap_client import Factory
+from databroker_shield.mailbox_check import (
+    BlockedUntilRestart,
+    Busy,
+    CheckAnswer,
+    CoolingDown,
+    MailboxCheck,
+    NotConfigured,
+)
+from databroker_shield.people import HaUser
+from databroker_shield.settings import MailboxSettings
+from databroker_shield.ui_forms import (
+    MAX_BODY_BYTES,
+    AddIdentity,
+    AddPerson,
+    AddRegion,
+    BadForm,
+    Command,
+    DeleteIdentity,
+    DeletePerson,
+    Field,
+    Form,
+    FormErrors,
+    RemoveRegion,
+    SetIdentityStatus,
+    check_token,
+    decode_body,
+    form_for_path,
+    parse_command,
+    parse_row_id,
+)
+from databroker_shield.ui_pages import MailboxView, OverviewView, PersonView, form_tokens
+from databroker_shield.ui_text import Banner, FixedPage, Notice
+
+_HTML = "text/html; charset=utf-8"
+_CSS = "text/css; charset=utf-8"
+_FORM_TYPE = "application/x-www-form-urlencoded"
+_USER_HEADER = "X-Remote-User-Id"
+_POLICY_HEADERS = (
+    (
+        "Content-Security-Policy",
+        "default-src 'none'; style-src 'self'; form-action 'self';"
+        " frame-ancestors 'self'; base-uri 'none'",
+    ),
+    ("Cache-Control", "no-store"),
+    ("X-Content-Type-Options", "nosniff"),
+    ("Referrer-Policy", "no-referrer"),
+)
+# ASCII digits only: int() would also take '+5', '1_0' or other scripts' digits.
+_LENGTH = re.compile(r"[0-9]{1,18}")
+_STYLE = (importlib.resources.files("databroker_shield") / "style.css").read_bytes()
+_TEST_NOTICES: Mapping[type, Notice | None] = {
+    NotConfigured: None,
+    Busy: Notice.BUSY,
+    CoolingDown: Notice.COOLING,
+    BlockedUntilRestart: Notice.BLOCKED,
+}
+"""The notice after a connection test that did not run; one that ran shows its result."""
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class Panel:
+    """Everything the shell needs, injected; ``cli`` wires the production values."""
+
+    trusted_peer: str
+    """The only peer address served: the Supervisor's Ingress proxy in production."""
+    open_database: Callable[[], sqlite3.Connection]
+    mailbox: MailboxSettings | None
+    """The mailbox settings the app started with; the options file is never read again."""
+    imap_factory: Factory
+    key: bytes
+    """The per-process CSRF key."""
+    clock: Callable[[], datetime]
+    err: TextIO
+    timeout: float = 10.0
+    """Seconds a connection may stay silent before it is closed."""
+
+
+class BindError(Exception):
+    """The panel cannot listen on its address; the message holds no secret."""
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class Answer:
+    status: HTTPStatus
+    body: bytes = b""
+    content_type: str = _HTML
+    location: str | None = None
+    """A relative URL, for a redirect."""
+
+
+class PanelServer(ThreadingHTTPServer):
+    """The panel's server; its connection test is the one of the process."""
+
+    def __init__(self, address: tuple[str, int], panel: Panel) -> None:
+        self.panel = panel
+        self.check = MailboxCheck(panel.mailbox, connect=panel.imap_factory, clock=panel.clock)
+        super().__init__(address, _Handler)
+        self.thread = threading.Thread(
+            target=self.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
+
+    def verify_request(self, request: object, client_address: tuple[str, int]) -> bool:
+        """Runs before a handler thread starts; False closes the connection without a byte."""
+        return client_address[0] == self.panel.trusted_peer
+
+    def handle_error(self, request: object, client_address: tuple[str, int]) -> None:
+        """An error outside an answer, such as a client gone while writing: one line only."""
+        _log_unexpected(self.panel.err, sys.exception())
+
+
+def start(address: tuple[str, int], panel: Panel) -> PanelServer:
+    """Bind ``address`` and serve from a daemon thread."""
+    try:
+        server = PanelServer(address, panel)
+    except OSError as error:
+        host, port = address
+        raise BindError(f"the panel cannot listen on {host}:{port}: {error.strerror}") from None
+    server.thread.start()
+    return server
+
+
+def stop(server: PanelServer) -> None:
+    server.shutdown()
+    server.server_close()
+    server.thread.join()
+
+
+class _Handler(BaseHTTPRequestHandler):
+    """One request: user header, then the GET or POST flow; HTTP/1.0, one answer per connection."""
+
+    server: PanelServer
+
+    def setup(self) -> None:
+        self.timeout = self.server.panel.timeout
+        super().setup()
+
+    def parse_request(self) -> bool:
+        """The stdlib's parse, refusing HTTP/0.9: such a request carries no headers at all."""
+        if not super().parse_request():
+            return False
+        if self.request_version == "HTTP/0.9":
+            self.send_error(HTTPStatus.BAD_REQUEST)
+            return False
+        return True
+
+    def do_GET(self) -> None:
+        self._reply(self._get)
+
+    def do_POST(self) -> None:
+        self._reply(self._post)
+
+    def send_error(self, code: int, message: str | None = None, explain: str | None = None):
+        """The stdlib's own refusals, such as a bad request line, get the fixed page too."""
+        _write(self.wfile, _fixed(HTTPStatus(code), FixedPage.BAD_REQUEST))
+
+    def log_message(self, format: str, *args: object) -> None:
+        """Silenced: the panel writes no access log (R15)."""
+
+    def _reply(self, respond: Callable[[HaUser], Answer]) -> None:
+        try:
+            user = _user(self.headers)
+            if user is None:
+                answer = _fixed(HTTPStatus.FORBIDDEN, FixedPage.NO_USER)
+            else:
+                answer = respond(user)
+        except Exception as error:  # every failure becomes a page; its text is never shown
+            answer = _failure(error, self.server.panel.err)
+        _write(self.wfile, answer)
+
+    def _get(self, user: HaUser) -> Answer:
+        panel = self.server.panel
+        url = urllib.parse.urlsplit(self.path)
+        query = urllib.parse.parse_qs(url.query)
+        notice = ui_pages.parse_notice(_one(query, "done"))
+        match url.path:
+            case "/style.css":
+                return Answer(status=HTTPStatus.OK, body=_STYLE, content_type=_CSS)
+            case "/mailbox":
+                view = MailboxView(
+                    tokens=form_tokens(panel.key, user),
+                    mailbox=panel.mailbox,
+                    last=self.server.check.last(),
+                    notice=notice,
+                )
+                return Answer(status=HTTPStatus.OK, body=ui_pages.mailbox_page(view))
+            case "/":
+                person_id = None
+            case "/person":
+                person_id = parse_row_id(_one(query, "id"))
+                if person_id is None:
+                    raise people.NotFound()
+            case _:
+                raise people.NotFound()
+        with closing(panel.open_database()) as conn:
+            page = _form_page(conn, panel.key, user, person_id, notice=notice)
+        return Answer(status=HTTPStatus.OK, body=page)
+
+    def _post(self, user: HaUser) -> Answer:
+        panel = self.server.panel
+        form = form_for_path(urllib.parse.urlsplit(self.path).path.removeprefix("/"))
+        if form is None:
+            raise people.NotFound()
+        length = _body_length(self.headers)
+        if isinstance(length, Answer):
+            return length
+        fields = decode_body(self.rfile.read(length))
+        if _forged(self.headers, panel.key, user, form, fields):
+            return _fixed(HTTPStatus.FORBIDDEN, FixedPage.FORBIDDEN)
+        if form is Form.MAILBOX_TEST:
+            return _redirect(_mailbox_location(self.server.check.run()))
+        with closing(panel.open_database()) as conn:
+            return _submit(conn, panel, user, form, fields)
+
+
+def _user(headers: Message) -> HaUser | None:
+    try:
+        return people.parse_ha_user(headers.get_all(_USER_HEADER, []))
+    except people.InvalidValue:
+        return None
+
+
+def _one(query: Mapping[str, list[str]], name: str) -> str | None:
+    values = query.get(name, [])
+    return values[0] if len(values) == 1 else None
+
+
+def _body_length(headers: Message) -> int | Answer:
+    """The body's length, checked before a byte of it is read; or the refusal."""
+    lengths = headers.get_all("Content-Length", [])
+    if (
+        "Transfer-Encoding" in headers
+        or len(lengths) != 1
+        or not _LENGTH.fullmatch(lengths[0])
+        or headers.get_content_type() != _FORM_TYPE
+    ):
+        return _fixed(HTTPStatus.BAD_REQUEST, FixedPage.BAD_REQUEST)
+    length = int(lengths[0])
+    if length > MAX_BODY_BYTES:
+        return _fixed(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, FixedPage.BAD_REQUEST)
+    return length
+
+
+def _forged(
+    headers: Message, key: bytes, user: HaUser, form: Form, fields: Mapping[str, str]
+) -> bool:
+    """A cross-site POST, or one without this process's token for this user and form (KTD6)."""
+    sites = headers.get_all("Sec-Fetch-Site", [])
+    if any(site != "same-origin" for site in sites):
+        return True
+    return not check_token(key, user, form, fields.get(Field.TOKEN))
+
+
+def _submit(
+    conn: sqlite3.Connection, panel: Panel, user: HaUser, form: Form, fields: Mapping[str, str]
+) -> Answer:
+    """Parse and carry out one form: redirect, or the page again with why it was not done."""
+    listed = {place.code for place in people.listed_places(conn)}
+    command = parse_command(form, fields, listed=listed)
+    if isinstance(command, FormErrors):
+        page = _form_page(conn, panel.key, user, command.person_id, refill=command)
+        return Answer(status=HTTPStatus.BAD_REQUEST, body=page)
+    try:
+        return _redirect(_execute(conn, user, command, panel.clock()))
+    except people.LastCurrentEmail:
+        page = _form_page(
+            conn, panel.key, user, command.person_id, banner=Banner.LAST_CURRENT_EMAIL
+        )
+        return Answer(status=HTTPStatus.BAD_REQUEST, body=page)
+    except sqlite3.OperationalError as error:
+        if not _is_busy(error):
+            raise
+        values = {name: value for name, value in fields.items() if name != Field.TOKEN}
+        refill = FormErrors(
+            form=form,
+            person_id=parse_row_id(fields.get(Field.PERSON)),
+            values=values,
+            errors={},
+        )
+        page = _form_page(
+            conn, panel.key, user, refill.person_id, refill=refill, banner=Banner.BUSY
+        )
+        return Answer(status=HTTPStatus.SERVICE_UNAVAILABLE, body=page)
+
+
+def _execute(conn: sqlite3.Connection, user: HaUser, command: Command, now: datetime) -> str:
+    """Carry out one owned write; return the relative URL to show next."""
+    match command:
+        case AddPerson(name=name, email=email):
+            person_id = people.add_owned_person(conn, user, name, email, now=now)
+            return _person_url(person_id, Notice.ADDED)
+        case AddIdentity(person_id=person_id, value=value, status=status):
+            created = people.add_owned_identity(conn, user, person_id, value, status, now=now)
+            return _person_url(person_id, _added(created))
+        case SetIdentityStatus(person_id=person_id, identity_id=identity_id, status=status):
+            people.set_owned_identity_status(conn, user, identity_id, status)
+            return _person_url(person_id, Notice.SAVED)
+        case DeleteIdentity(person_id=person_id, identity_id=identity_id):
+            people.delete_owned_identity(conn, user, identity_id)
+            return _person_url(person_id, Notice.DELETED)
+        case AddRegion(person_id=person_id, region=region):
+            created = people.add_owned_region(conn, user, person_id, region, now=now)
+            return _person_url(person_id, _added(created))
+        case RemoveRegion(person_id=person_id, region=region):
+            people.remove_owned_region(conn, user, person_id, region)
+            return _person_url(person_id, Notice.REMOVED)
+        case DeletePerson(person_id=person_id):
+            people.delete_owned_person(conn, user, person_id)
+            return f"./?done={Notice.DELETED}"
+
+
+def _added(created: bool) -> Notice:
+    return Notice.ADDED if created else Notice.UNCHANGED
+
+
+def _person_url(person_id: int, notice: Notice) -> str:
+    return f"person?id={person_id}&done={notice}"
+
+
+def _mailbox_location(answer: CheckAnswer) -> str:
+    notice = _TEST_NOTICES.get(type(answer), Notice.TEST_RUN)
+    return "mailbox" if notice is None else f"mailbox?done={notice}"
+
+
+def _form_page(
+    conn: sqlite3.Connection,
+    key: bytes,
+    user: HaUser,
+    person_id: int | None,
+    *,
+    refill: FormErrors | None = None,
+    banner: Banner | None = None,
+    notice: Notice | None = None,
+) -> bytes:
+    """The overview, or the page of a person ``user`` owns; NotFound for any other person."""
+    tokens = form_tokens(key, user)
+    if person_id is None:
+        persons = tuple(people.list_owned_persons(conn, user))
+        view = OverviewView(
+            tokens=tokens, persons=persons, refill=refill, banner=banner, notice=notice
+        )
+        return ui_pages.overview_page(view)
+    person = people.owned_person(conn, user, person_id)
+    places = people.listed_places(conn)
+    return ui_pages.person_page(
+        PersonView(
+            tokens=tokens,
+            person=person,
+            places=places,
+            refill=refill,
+            banner=banner,
+            notice=notice,
+        )
+    )
+
+
+def _failure(error: Exception, err: TextIO) -> Answer:
+    """The page for a request that raised: one decision for every handler."""
+    match error:
+        case people.NotFound():
+            return _fixed(HTTPStatus.NOT_FOUND, FixedPage.NOT_FOUND)
+        case BadForm():
+            return _fixed(HTTPStatus.BAD_REQUEST, FixedPage.BAD_REQUEST)
+        case sqlite3.OperationalError() if _is_busy(error):
+            return _fixed(HTTPStatus.SERVICE_UNAVAILABLE, FixedPage.RETRY)
+    _log_unexpected(err, error)
+    return _fixed(HTTPStatus.INTERNAL_SERVER_ERROR, FixedPage.ERROR)
+
+
+def _is_busy(error: sqlite3.OperationalError) -> bool:
+    """The database is locked by another connection past the busy timeout."""
+    return error.sqlite_errorcode & 0xFF == sqlite3.SQLITE_BUSY
+
+
+def _log_unexpected(err: TextIO, error: BaseException | None) -> None:
+    # The class only: an error's text could carry personal data or a secret (R15).
+    print(f"ui: unexpected {type(error).__name__}", file=err)
+
+
+def _fixed(status: HTTPStatus, page: FixedPage) -> Answer:
+    return Answer(status=status, body=ui_pages.fixed_page(page))
+
+
+def _redirect(location: str) -> Answer:
+    return Answer(status=HTTPStatus.SEE_OTHER, location=location)
+
+
+def _write(wfile: BinaryIO, answer: Answer) -> None:
+    """The one writer of every answer: status line and headers written whatever the request."""
+    headers = [
+        ("Content-Type", answer.content_type),
+        ("Content-Length", str(len(answer.body))),
+        *_POLICY_HEADERS,
+    ]
+    if answer.location is not None:
+        headers.append(("Location", answer.location))
+    lines = [f"HTTP/1.0 {answer.status.value} {answer.status.phrase}"]
+    lines += [f"{name}: {value}" for name, value in headers]
+    wfile.write(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + answer.body)

@@ -1,0 +1,799 @@
+"""The panel's HTTP shell: a real server on loopback, driven with http.client and raw sockets.
+
+The trusted peer is 127.0.0.1 here; one test sets another address to prove the refusal.
+"""
+
+import contextlib
+import dataclasses
+import http.client
+import importlib.resources
+import io
+import socket
+import sqlite3
+import tempfile
+import time
+import unittest
+import urllib.parse
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from databroker_shield import ingress, people, store, ui_pages, ui_text
+from databroker_shield.people import HaUser
+from databroker_shield.settings import MailboxSettings, Secret
+from databroker_shield.ui_forms import Form, mint_token
+from databroker_shield.ui_text import Banner, FixedPage, Notice
+from tests.imap_fake import Behaviour, FakeFolder, FakeImapServer, plain_imap
+from tests.test_ui_pages import Parsed
+
+NOW = datetime(2026, 12, 17, 9, 0, tzinfo=UTC)
+KEY = b"k" * 32
+OTHER_KEY = b"o" * 32
+USER_A = "user-a"
+USER_B = "user-b"
+# Invented values only: no real mailbox or password belongs in the repository.
+SENTINEL = "Sentinel-Pw-3c8e!"
+IMAP_USER = "scan.worker@mail.example.org"
+MAILBOX = "shield@mail.example.org"
+UPSTREAM = Path(__file__).parent / "fixtures" / "upstream" / "new"
+MISSING = "999999"
+KTD8_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'none'; style-src 'self'; form-action 'self';"
+        " frame-ancestors 'self'; base-uri 'none'"
+    ),
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+}
+FORM_TYPE = "application/x-www-form-urlencoded"
+
+
+def _no_imap(host, port):
+    raise AssertionError("unexpected mail server connection")
+
+
+@dataclasses.dataclass(frozen=True)
+class Reply:
+    status: int
+    headers: list[tuple[str, str]]
+    body: bytes
+
+    def header(self, name: str) -> str | None:
+        values = [value for key, value in self.headers if key.lower() == name.lower()]
+        if len(values) > 1:
+            raise AssertionError(f"{name} occurs {len(values)} times")
+        return values[0] if values else None
+
+    def text(self) -> str:
+        """Status, headers and body as one text, for leak checks."""
+        lines = [f"{key}: {value}" for key, value in self.headers]
+        return "\n".join([str(self.status), *lines, self.body.decode("utf-8", "replace")])
+
+
+def split_raw(raw: bytes) -> tuple[str, dict[str, str], bytes]:
+    """Status line, headers and body of one raw HTTP response."""
+    head, _, body = raw.partition(b"\r\n\r\n")
+    status_line, *lines = head.decode("latin-1").split("\r\n")
+    return status_line, dict(line.split(": ", 1) for line in lines), body
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = NOW
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+class Connector:
+    """An IMAP factory that counts its connections."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __call__(self, host: str, port: int):
+        self.calls += 1
+        return plain_imap(host, port)
+
+
+class PanelTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.tmp = Path(directory.name)
+        self.db = str(self.tmp / "test.sqlite3")
+        store.connect(self.db).close()
+        self.err = io.StringIO()
+        self.start()
+
+    def start(self, **changes) -> ingress.PanelServer:
+        """Start a panel server on a free loopback port and make it the one requests go to."""
+        settings = {
+            "trusted_peer": "127.0.0.1",
+            "open_database": lambda: store.connect(self.db),
+            "mailbox": None,
+            "imap_factory": _no_imap,
+            "key": KEY,
+            "clock": lambda: NOW,
+            "err": self.err,
+            "timeout": 2.0,
+        }
+        server = ingress.start(("127.0.0.1", 0), ingress.Panel(**(settings | changes)))
+        self.addCleanup(ingress.stop, server)
+        self.server = server
+        self.port = server.server_address[1]
+        return server
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        headers: list[tuple[str, str]] = (),
+        body: bytes = b"",
+        *,
+        port: int | None = None,
+    ) -> Reply:
+        """Send exactly these headers (plus Host) and this body; nothing is added."""
+        conn = http.client.HTTPConnection("127.0.0.1", port or self.port, timeout=5)
+        try:
+            conn.putrequest(method, path, skip_accept_encoding=True)
+            for name, value in headers:
+                conn.putheader(name, value)
+            conn.endheaders(body or None)
+            response = conn.getresponse()
+            return Reply(response.status, response.getheaders(), response.read())
+        finally:
+            conn.close()
+
+    def get(self, path: str, user: str | None = USER_A, *, port: int | None = None) -> Reply:
+        headers = [] if user is None else [("X-Remote-User-Id", user)]
+        return self.request("GET", path, headers, port=port)
+
+    def post(
+        self,
+        form: Form,
+        fields: dict[str, str],
+        user: str = USER_A,
+        *,
+        token: str | None = "mint",
+        headers: list[tuple[str, str]] = (),
+    ) -> Reply:
+        if token == "mint":
+            token = mint_token(KEY, HaUser(id=user), form)
+        sent = fields if token is None else {"csrf": token} | fields
+        body = urllib.parse.urlencode(sent).encode()
+        return self.request(
+            "POST",
+            f"/{form}",
+            [
+                ("X-Remote-User-Id", user),
+                ("Content-Type", FORM_TYPE),
+                ("Content-Length", str(len(body))),
+                *headers,
+            ],
+            body,
+        )
+
+    def raw(self, data: bytes, *, port: int | None = None) -> bytes:
+        """Send raw bytes and read until the server closes; a reset ends the read too."""
+        received = b""
+        with socket.create_connection(("127.0.0.1", port or self.port), timeout=5) as sock:
+            with contextlib.suppress(ConnectionResetError, BrokenPipeError):
+                sock.sendall(data)
+                while chunk := sock.recv(65536):
+                    received += chunk
+        return received
+
+    def add_person(self, user: str = USER_A, name: str = "Erika Muster") -> int:
+        reply = self.post(Form.ADD_PERSON, {"name": name, "email": "erika@example.org"}, user)
+        self.assertEqual(reply.status, 303)
+        query = urllib.parse.urlsplit(reply.header("Location")).query
+        return int(urllib.parse.parse_qs(query)["id"][0])
+
+    def query(self, sql: str, params: tuple = ()) -> list[tuple]:
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
+            return conn.execute(sql, params).fetchall()
+
+    def identity_ids(self, person_id: int) -> list[int]:
+        rows = self.query("SELECT id FROM identity WHERE person_id = ? ORDER BY id", (person_id,))
+        return [row_id for (row_id,) in rows]
+
+    def dump(self) -> list[list[tuple]]:
+        return [
+            self.query(f"SELECT * FROM {table} ORDER BY 1, 2")
+            for table in ("person", "identity", "person_region")
+        ]
+
+    def sync(self) -> None:
+        with contextlib.closing(store.connect(self.db)) as conn:
+            store.sync_upstream(
+                conn,
+                brokers_body=(UPSTREAM / "brokers.json").read_bytes(),
+                more_body=(UPSTREAM / "more_brokers.json").read_bytes(),
+                laws_body=(UPSTREAM / "laws.py").read_bytes(),
+                source="dir:fixture",
+                commit_sha=None,
+                now=NOW,
+            )
+
+    def assert_fixed(self, reply: Reply, status: int, page: FixedPage) -> None:
+        self.assertEqual(reply.status, status)
+        self.assertEqual(reply.body, ui_pages.fixed_page(page))
+
+    def assert_ktd8_headers(self, headers: dict[str, str] | list[tuple[str, str]]) -> None:
+        names = dict(headers)
+        for name, value in KTD8_HEADERS.items():
+            self.assertEqual(names.get(name), value, name)
+        self.assertNotIn("X-Frame-Options", names)
+        self.assertNotIn("Python", names.get("Server", ""))
+
+
+class PeerTest(PanelTestCase):
+    def test_every_request_from_a_foreign_peer_gets_no_byte(self) -> None:
+        """Covers AE2: the refusal comes before a byte, whatever the request holds."""
+        self.start(trusted_peer="127.0.0.2")
+        token = mint_token(KEY, HaUser(id=USER_A), Form.ADD_PERSON)
+        body = f"csrf={token}&name=Erika&email=erika%40example.org".encode()
+        requests = {
+            "get": b"GET / HTTP/1.1\r\nHost: x\r\nX-Remote-User-Id: user-a\r\n\r\n",
+            "post": (
+                b"POST /add-person HTTP/1.1\r\nHost: x\r\nX-Remote-User-Id: user-a\r\n"
+                b"Content-Type: " + FORM_TYPE.encode() + b"\r\n"
+                b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
+            ),
+            "garbage": b"GARBAGE LINE WITHOUT SENSE\r\n\r\n",
+            "head": b"HEAD / HTTP/1.1\r\nHost: x\r\n\r\n",
+        }
+        for name, data in requests.items():
+            with self.subTest(request=name):
+                self.assertEqual(self.raw(data), b"")
+        self.assertEqual(self.query("SELECT count(*) FROM person"), [(0,)])
+        self.assertEqual(self.err.getvalue(), "")
+
+    def test_silent_connection_from_the_trusted_peer_is_closed_after_the_timeout(self) -> None:
+        self.start(timeout=0.2)
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            started = time.monotonic()
+            self.assertEqual(sock.recv(1), b"")
+            waited = time.monotonic() - started
+        self.assertGreaterEqual(waited, 0.15)
+        self.assertLess(waited, 4)
+        self.assertEqual(self.err.getvalue(), "")
+
+
+class UserHeaderTest(PanelTestCase):
+    def test_request_without_one_well_formed_user_gets_the_no_user_page(self) -> None:
+        """Covers AE2: a person created with the CLI shows in no answer."""
+        with contextlib.closing(store.connect(self.db)) as conn:
+            people.add_person(conn, "Cli Only Person", now=NOW)
+        cases = {
+            "missing": [],
+            "malformed": [("X-Remote-User-Id", "bad id")],
+            "twice": [("X-Remote-User-Id", USER_A), ("X-Remote-User-Id", USER_A)],
+        }
+        for name, headers in cases.items():
+            with self.subTest(header=name):
+                reply = self.request("GET", "/", headers)
+                self.assert_fixed(reply, 403, FixedPage.NO_USER)
+                self.assertNotIn(b"Cli Only Person", reply.body)
+
+        overview = self.get("/")
+        self.assertEqual(overview.status, 200)
+        self.assertIn(ui_text.NO_PERSONS.encode(), overview.body)
+        self.assertNotIn(b"Cli Only Person", overview.body)
+
+    def test_post_without_a_user_gets_the_no_user_page_and_writes_nothing(self) -> None:
+        body = b"name=Erika&email=erika%40example.org"
+        reply = self.request(
+            "POST",
+            "/add-person",
+            [("Content-Type", FORM_TYPE), ("Content-Length", str(len(body)))],
+            body,
+        )
+
+        self.assert_fixed(reply, 403, FixedPage.NO_USER)
+        self.assertEqual(self.query("SELECT count(*) FROM person"), [(0,)])
+
+
+class IsolationTest(PanelTestCase):
+    def test_person_added_by_a_is_shown_to_a_and_not_to_b(self) -> None:
+        """Covers AE1."""
+        reply = self.post(Form.ADD_PERSON, {"name": "Erika Muster", "email": "erika@example.org"})
+
+        self.assertEqual(reply.status, 303)
+        location = reply.header("Location")
+        self.assertRegex(location, r"\Aperson\?id=[1-9][0-9]*&done=added\Z")
+        page = self.get(f"/{location}")
+        self.assertEqual(page.status, 200)
+        self.assertIn(b"Erika Muster", page.body)
+        self.assertIn(b"erika@example.org", page.body)
+        self.assertIn(ui_text.NOTICES[Notice.ADDED].encode(), page.body)
+        self.assertIn(b"Erika Muster", self.get("/").body)
+        other = self.get("/", USER_B)
+        self.assertIn(ui_text.NO_PERSONS.encode(), other.body)
+        self.assertNotIn(b"Erika", other.body)
+        self.assertEqual(self.query("SELECT owner_user_id FROM person"), [(USER_A,)])
+
+    def test_every_request_of_b_naming_a_ids_answers_like_a_missing_id(self) -> None:
+        """Covers AE1: same status, headers and bytes as for an ID that does not exist."""
+        self.sync()
+        person = str(self.add_person())
+        (identity,) = map(str, self.identity_ids(int(person)))
+        self.assertEqual(self.post(Form.ADD_REGION, {"person": person, "region": "eu"}).status, 303)
+        before = self.dump()
+
+        def requests(person_id: str, identity_id: str) -> dict[str, Callable[[], Reply]]:
+            both = {"person": person_id, "identity": identity_id}
+            return {
+                "view": lambda: self.get(f"/person?id={person_id}", USER_B),
+                Form.ADD_IDENTITY: lambda: self.post(
+                    Form.ADD_IDENTITY,
+                    {"person": person_id, "kind": "email", "status": "current"}
+                    | {"email": "b@example.org"},
+                    USER_B,
+                ),
+                Form.SET_IDENTITY_STATUS: lambda: self.post(
+                    Form.SET_IDENTITY_STATUS, both | {"status": "former"}, USER_B
+                ),
+                Form.DELETE_IDENTITY: lambda: self.post(Form.DELETE_IDENTITY, both, USER_B),
+                Form.ADD_REGION: lambda: self.post(
+                    Form.ADD_REGION, {"person": person_id, "region": "california"}, USER_B
+                ),
+                "add-unlisted-region": lambda: self.post(
+                    Form.ADD_REGION, {"person": person_id, "region": "atlantis"}, USER_B
+                ),
+                Form.REMOVE_REGION: lambda: self.post(
+                    Form.REMOVE_REGION, {"person": person_id, "region": "eu"}, USER_B
+                ),
+                Form.DELETE_PERSON: lambda: self.post(
+                    Form.DELETE_PERSON, {"person": person_id, "confirm": "yes"}, USER_B
+                ),
+                "delete-unconfirmed": lambda: self.post(
+                    Form.DELETE_PERSON, {"person": person_id}, USER_B
+                ),
+            }
+
+        foreign = requests(person, identity)
+        missing = requests(MISSING, MISSING)
+        for name, send in foreign.items():
+            with self.subTest(request=name):
+                answer = send()
+                self.assertEqual(answer, missing[name]())
+                self.assert_fixed(answer, 404, FixedPage.NOT_FOUND)
+        self.assertEqual(self.dump(), before)
+
+
+class LastCurrentEmailTest(PanelTestCase):
+    def test_retiring_or_deleting_the_only_current_mail_is_refused(self) -> None:
+        """Covers AE4."""
+        person = self.add_person()
+        (identity,) = self.identity_ids(person)
+        fields = {"person": str(person), "identity": str(identity)}
+        attempts = {
+            Form.SET_IDENTITY_STATUS: fields | {"status": "former"},
+            Form.DELETE_IDENTITY: fields,
+        }
+        for form, sent in attempts.items():
+            with self.subTest(form=form):
+                reply = self.post(form, sent)
+
+                self.assertEqual(reply.status, 400)
+                parsed = Parsed(reply.body)
+                (banner,) = parsed.by_class("banner")
+                self.assertEqual(banner.text, ui_text.BANNERS[Banner.LAST_CURRENT_EMAIL])
+                (item,) = parsed.by_class("identity")
+                self.assertIn("erika@example.org", item.text)
+                self.assertIn(ui_text.STATUSES[people.IdentityStatus.CURRENT], item.text)
+                self.assertIn(ui_text.UNCONFIRMED, item.text)
+        self.assertEqual(
+            self.query("SELECT status, verified_at FROM identity"), [("current", None)]
+        )
+
+
+class FormTest(PanelTestCase):
+    def test_field_errors_answer_400_with_the_form_refilled_and_escaped(self) -> None:
+        reply = self.post(Form.ADD_PERSON, {"name": "<script>x</script>", "email": "not-a-mail"})
+
+        self.assertEqual(reply.status, 400)
+        self.assertNotIn(b"<script>", reply.body)
+        form = Parsed(reply.body).form(Form.ADD_PERSON)
+        self.assertEqual(form.field("name").attrs["value"], "<script>x</script>")
+        self.assertEqual(len(form.by_tag("p", **{"class": "field-error"})), 1)
+        self.assertEqual(self.query("SELECT count(*) FROM person"), [(0,)])
+
+    def test_field_error_on_a_person_page_refills_that_form(self) -> None:
+        person = str(self.add_person())
+        reply = self.post(
+            Form.ADD_IDENTITY,
+            {"person": person, "kind": "phone", "status": "former", "phone": "0301234"},
+        )
+
+        self.assertEqual(reply.status, 400)
+        form = Parsed(reply.body).form(Form.ADD_IDENTITY, kind="phone")
+        self.assertEqual(form.field("phone").attrs["value"], "0301234")
+        self.assertEqual(len(self.identity_ids(int(person))), 1)
+
+    def test_each_write_redirects_to_its_page_with_its_notice(self) -> None:
+        self.sync()
+        person = str(self.add_person())
+        email = {"person": person, "kind": "email", "status": "current"}
+        steps = [
+            (Form.ADD_IDENTITY, email | {"email": "e2@example.org"}, Notice.ADDED),
+            (Form.ADD_IDENTITY, email | {"email": "e2@example.org"}, Notice.UNCHANGED),
+            (Form.ADD_REGION, {"person": person, "region": "eu"}, Notice.ADDED),
+            (Form.ADD_REGION, {"person": person, "region": "eu"}, Notice.UNCHANGED),
+            (Form.REMOVE_REGION, {"person": person, "region": "eu"}, Notice.REMOVED),
+        ]
+        for form, fields, notice in steps:
+            with self.subTest(form=form, notice=notice):
+                reply = self.post(form, fields)
+                self.assertEqual(reply.status, 303)
+                self.assertEqual(reply.header("Location"), f"person?id={person}&done={notice}")
+        first, second = self.identity_ids(int(person))
+        pair = {"person": person, "identity": str(first)}
+        for form, fields, notice in [
+            (Form.SET_IDENTITY_STATUS, pair | {"status": "former"}, Notice.SAVED),
+            (Form.DELETE_IDENTITY, pair, Notice.DELETED),
+        ]:
+            with self.subTest(form=form):
+                reply = self.post(form, fields)
+                self.assertEqual(reply.header("Location"), f"person?id={person}&done={notice}")
+        self.assertEqual(self.identity_ids(int(person)), [second])
+
+        deleted = self.post(Form.DELETE_PERSON, {"person": person, "confirm": "yes"})
+        self.assertEqual((deleted.status, deleted.header("Location")), (303, "./?done=deleted"))
+        self.assertIn(ui_text.NOTICES[Notice.DELETED].encode(), self.get("/?done=deleted").body)
+        self.assertEqual(self.query("SELECT count(*) FROM person"), [(0,)])
+
+    def test_malformed_body_or_unknown_path_is_refused(self) -> None:
+        repeated = self.request(
+            "POST",
+            "/add-person",
+            [
+                ("X-Remote-User-Id", USER_A),
+                ("Content-Type", FORM_TYPE),
+                ("Content-Length", "13"),
+            ],
+            b"name=a&name=b",
+        )
+        self.assert_fixed(repeated, 400, FixedPage.BAD_REQUEST)
+        self.assert_fixed(self.get("/nowhere"), 404, FixedPage.NOT_FOUND)
+        self.assert_fixed(self.post("nowhere", {}), 404, FixedPage.NOT_FOUND)
+        self.assert_fixed(self.get("/person?id=01"), 404, FixedPage.NOT_FOUND)
+        self.assert_fixed(self.get("/person?id=1&id=1"), 404, FixedPage.NOT_FOUND)
+
+
+class CsrfTest(PanelTestCase):
+    def test_missing_or_foreign_token_gets_the_fixed_forbidden_page(self) -> None:
+        other = self.start(key=OTHER_KEY)
+        page = Parsed(self.get("/", port=other.server_address[1]).body)
+        foreign_token = page.form(Form.ADD_PERSON).value("csrf")
+        self.start()
+        fields = {"name": "Posted-Name-5e1d", "email": "posted@example.org"}
+
+        for name, token in (("missing", None), ("other key", foreign_token)):
+            with self.subTest(token=name):
+                reply = self.post(Form.ADD_PERSON, fields, token=token)
+
+                self.assert_fixed(reply, 403, FixedPage.FORBIDDEN)
+                self.assertIn(b"Bitte lade die Seite neu", reply.body)
+                self.assertNotIn(b"Posted-Name-5e1d", reply.body)
+                self.assertNotIn(b"posted@example.org", reply.body)
+        self.assertEqual(self.query("SELECT count(*) FROM person"), [(0,)])
+
+    def test_cross_site_post_with_a_valid_token_is_refused(self) -> None:
+        fields = {"name": "Erika Muster", "email": "erika@example.org"}
+        reply = self.post(Form.ADD_PERSON, fields, headers=[("Sec-Fetch-Site", "cross-site")])
+
+        self.assert_fixed(reply, 403, FixedPage.FORBIDDEN)
+        self.assertEqual(self.query("SELECT count(*) FROM person"), [(0,)])
+        same = self.post(Form.ADD_PERSON, fields, headers=[("Sec-Fetch-Site", "same-origin")])
+        self.assertEqual(same.status, 303)
+
+
+class BoundsTest(PanelTestCase):
+    def post_raw(self, headers: list[tuple[str, str]], body: bytes) -> Reply:
+        return self.request("POST", "/add-person", [("X-Remote-User-Id", USER_A), *headers], body)
+
+    def test_post_without_content_length_is_refused(self) -> None:
+        reply = self.post_raw([("Content-Type", FORM_TYPE)], b"name=Erika")
+
+        self.assert_fixed(reply, 400, FixedPage.BAD_REQUEST)
+
+    def test_post_over_16_kib_is_refused_before_the_body_is_read(self) -> None:
+        """No body is sent: a server waiting for it would time out instead of answering 413."""
+        reply = self.post_raw([("Content-Type", FORM_TYPE), ("Content-Length", "16385")], b"")
+
+        self.assert_fixed(reply, 413, FixedPage.BAD_REQUEST)
+        self.assertEqual(self.err.getvalue(), "")
+
+    def test_malformed_length_transfer_encoding_or_type_is_refused(self) -> None:
+        cases = {
+            "signed length": [("Content-Type", FORM_TYPE), ("Content-Length", "+5")],
+            "two lengths": [
+                ("Content-Type", FORM_TYPE),
+                ("Content-Length", "5"),
+                ("Content-Length", "5"),
+            ],
+            "chunked": [
+                ("Content-Type", FORM_TYPE),
+                ("Transfer-Encoding", "chunked"),
+                ("Content-Length", "5"),
+            ],
+            "json": [("Content-Type", "application/json"), ("Content-Length", "5")],
+        }
+        for name, headers in cases.items():
+            with self.subTest(case=name):
+                self.assert_fixed(self.post_raw(headers, b"name="), 400, FixedPage.BAD_REQUEST)
+        self.assertEqual(self.query("SELECT count(*) FROM person"), [(0,)])
+
+    def test_oversize_post_carrying_a_second_request_gets_one_response(self) -> None:
+        token = mint_token(KEY, HaUser(id=USER_B), Form.ADD_PERSON)
+        smuggled_body = f"csrf={token}&name=Smuggled&email=b%40example.org".encode()
+        smuggled = (
+            b"POST /add-person HTTP/1.0\r\nX-Remote-User-Id: user-b\r\n"
+            b"Content-Type: " + FORM_TYPE.encode() + b"\r\n"
+            b"Content-Length: " + str(len(smuggled_body)).encode() + b"\r\n\r\n" + smuggled_body
+        )
+        outer = (
+            b"POST /add-person HTTP/1.1\r\nHost: x\r\nX-Remote-User-Id: user-a\r\n"
+            b"Content-Type: " + FORM_TYPE.encode() + b"\r\n"
+            b"Content-Length: 16385\r\n\r\n"
+        )
+
+        received = self.raw(outer + smuggled)
+
+        self.assertEqual(received.count(b"HTTP/1.0 "), 1)
+        self.assertTrue(received.startswith(b"HTTP/1.0 413 "))
+        self.assertEqual(self.query("SELECT count(*) FROM person"), [(0,)])
+
+
+class StdlibAnswerTest(PanelTestCase):
+    def test_garbage_request_line_and_head_get_the_fixed_page(self) -> None:
+        requests = {
+            "garbage": (b"GARBAGE LINE WITHOUT SENSE\r\n\r\n", "400"),
+            "http/0.9": (b"GET /\r\n", "400"),
+            "head": (b"HEAD / HTTP/1.1\r\nHost: x\r\nX-Remote-User-Id: user-a\r\n\r\n", "501"),
+        }
+        for name, (data, status) in requests.items():
+            with self.subTest(request=name):
+                status_line, headers, body = split_raw(self.raw(data))
+
+                self.assertEqual(status_line.split(" ")[:2], ["HTTP/1.0", status])
+                self.assert_ktd8_headers(headers)
+                self.assertEqual(headers["Content-Type"], "text/html; charset=utf-8")
+                self.assertEqual(body, ui_pages.fixed_page(FixedPage.BAD_REQUEST))
+        self.assertEqual(self.err.getvalue(), "")
+
+    def test_no_request_writes_an_access_log_line(self) -> None:
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.get("/")
+            self.get("/nowhere")
+            self.get("/", None)
+            self.raw(b"GARBAGE LINE WITHOUT SENSE\r\n\r\n")
+            self.add_person()
+
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(self.err.getvalue(), "")
+
+
+class HeadersTest(PanelTestCase):
+    def test_every_response_carries_the_policy_headers(self) -> None:
+        person = self.add_person()
+        replies = {
+            "overview": self.get("/"),
+            "person": self.get(f"/person?id={person}&done=saved"),
+            "mailbox": self.get("/mailbox"),
+            "style": self.get("/style.css"),
+            "not found": self.get(f"/person?id={MISSING}"),
+            "no user": self.get("/", None),
+            "redirect": self.post(
+                Form.ADD_PERSON, {"name": "Max Muster", "email": "max@example.org"}
+            ),
+            "forbidden": self.post(Form.ADD_PERSON, {}, token=None),
+            "bad request": self.post_without_length(),
+        }
+        for name, reply in replies.items():
+            with self.subTest(answer=name):
+                self.assert_ktd8_headers(reply.headers)
+                self.assertEqual(reply.header("Content-Length"), str(len(reply.body)))
+
+    def post_without_length(self) -> Reply:
+        return self.request("POST", "/add-person", [("X-Remote-User-Id", USER_A)], b"x")
+
+    def test_style_sheet_is_the_package_file(self) -> None:
+        reply = self.get("/style.css")
+
+        self.assertEqual(reply.status, 200)
+        self.assertEqual(reply.header("Content-Type"), "text/css; charset=utf-8")
+        expected = (importlib.resources.files("databroker_shield") / "style.css").read_bytes()
+        self.assertEqual(reply.body, expected)
+
+    def test_pages_are_utf8_html(self) -> None:
+        reply = self.get("/mailbox")
+
+        self.assertEqual(reply.status, 200)
+        self.assertEqual(reply.header("Content-Type"), "text/html; charset=utf-8")
+        self.assertIn(ui_text.NOT_CONFIGURED.encode(), reply.body)
+
+
+class ErrorTest(PanelTestCase):
+    def test_unexpected_error_in_a_view_logs_one_line_with_its_class_only(self) -> None:
+        def broken():
+            raise RuntimeError(f"{SENTINEL} {MAILBOX}")
+
+        self.start(open_database=broken)
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            reply = self.get("/")
+
+        self.assert_fixed(reply, 500, FixedPage.ERROR)
+        self.assertEqual(self.err.getvalue(), "ui: unexpected RuntimeError\n")
+        self.assertEqual(stderr.getvalue(), "")
+
+    def test_database_error_other_than_busy_is_unexpected(self) -> None:
+        self.start(
+            open_database=lambda: sqlite3.connect(
+                f"file:{self.db}?mode=ro", uri=True, autocommit=True
+            )
+        )
+
+        reply = self.post(Form.ADD_PERSON, {"name": "Erika Muster", "email": "e@example.org"})
+
+        self.assert_fixed(reply, 500, FixedPage.ERROR)
+        self.assertEqual(self.err.getvalue(), "ui: unexpected OperationalError\n")
+
+    def test_error_outside_an_answer_logs_one_line_without_a_traceback(self) -> None:
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            try:
+                raise BrokenPipeError(SENTINEL)
+            except BrokenPipeError:
+                self.server.handle_error(None, ("127.0.0.1", 1))
+
+        self.assertEqual(self.err.getvalue(), "ui: unexpected BrokenPipeError\n")
+        self.assertEqual(stderr.getvalue(), "")
+
+
+def _quick(conn: sqlite3.Connection) -> sqlite3.Connection:
+    conn.execute("PRAGMA busy_timeout = 50")
+    return conn
+
+
+class BusyTest(PanelTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.start(open_database=lambda: _quick(store.connect(self.db)))
+
+    def test_write_while_another_connection_holds_the_lock_answers_503_with_the_form(self) -> None:
+        holder = store.connect(self.db)
+        self.addCleanup(holder.close)
+        holder.execute("BEGIN IMMEDIATE")
+
+        reply = self.post(Form.ADD_PERSON, {"name": "Erika Muster", "email": "e@example.org"})
+
+        self.assertEqual(reply.status, 503)
+        parsed = Parsed(reply.body)
+        (banner,) = parsed.by_class("banner")
+        self.assertEqual(banner.text, ui_text.BUSY)
+        form = parsed.form(Form.ADD_PERSON)
+        self.assertEqual(form.field("name").attrs["value"], "Erika Muster")
+        self.assertEqual(form.field("email").attrs["value"], "e@example.org")
+        holder.execute("ROLLBACK")
+        self.assertEqual(self.query("SELECT count(*) FROM person"), [(0,)])
+        self.assertEqual(self.err.getvalue(), "")
+
+    def test_request_while_the_database_is_locked_exclusively_gets_the_retry_page(self) -> None:
+        holder = sqlite3.connect(self.db, autocommit=True)
+        self.addCleanup(holder.close)
+        holder.execute("PRAGMA locking_mode = EXCLUSIVE")
+        holder.execute("BEGIN EXCLUSIVE")
+        # store.connect would wait its own 5 s in the WAL pragma before the read is tried.
+        self.start(open_database=lambda: sqlite3.connect(self.db, autocommit=True, timeout=0.05))
+
+        self.assert_fixed(self.get("/"), 503, FixedPage.RETRY)
+        self.assertEqual(self.err.getvalue(), "")
+
+
+def _gmail() -> list[FakeFolder]:
+    return [
+        FakeFolder("INBOX", "\\HasNoChildren", []),
+        FakeFolder('"[Gmail]/All Mail"', "\\All \\HasNoChildren", []),
+        FakeFolder('"[Gmail]/Spam"', "\\HasNoChildren \\Junk", []),
+    ]
+
+
+class MailboxTest(PanelTestCase):
+    def start_with_mailbox(self, **behaviour) -> tuple[Connector, Clock]:
+        imap = FakeImapServer(_gmail(), Behaviour(**behaviour)).start()
+        self.addCleanup(imap.stop)
+        connector, clock = Connector(), Clock()
+        settings = MailboxSettings(
+            host="127.0.0.1",
+            port=imap.port,
+            user=IMAP_USER,
+            password=Secret(SENTINEL),
+            address=MAILBOX,
+        )
+        self.start(mailbox=settings, imap_factory=connector, clock=clock)
+        return connector, clock
+
+    def test_test_redirects_and_the_page_shows_the_stored_result_without_a_new_test(self) -> None:
+        connector, clock = self.start_with_mailbox()
+
+        reply = self.post(Form.MAILBOX_TEST, {})
+
+        self.assertEqual((reply.status, reply.header("Location")), (303, "mailbox?done=test-run"))
+        for _ in range(2):
+            page = self.get("/mailbox?done=test-run")
+            self.assertEqual(page.status, 200)
+            self.assertIn(b"Verbindung erfolgreich. Gefundene Ordner: Hauptordner, Spam", page.body)
+        self.assertEqual(connector.calls, 1)
+        clock.now += timedelta(seconds=10)
+        cooling = self.post(Form.MAILBOX_TEST, {})
+        self.assertEqual(cooling.header("Location"), "mailbox?done=cooling")
+        self.assertEqual(connector.calls, 1)
+
+    def test_refused_login_blocks_the_next_test_and_the_password_never_leaks(self) -> None:
+        """Covers AE3."""
+        connector, clock = self.start_with_mailbox(refuse_login=True)
+        replies = [self.post(Form.MAILBOX_TEST, {})]
+        replies.append(self.get("/mailbox?done=test-run"))
+        clock.now += timedelta(minutes=5)
+        replies.append(self.post(Form.MAILBOX_TEST, {}))
+        replies.append(self.get("/mailbox?done=blocked"))
+
+        self.assertEqual(replies[0].header("Location"), "mailbox?done=test-run")
+        self.assertIn(b"Anmeldung vom Mailserver abgelehnt", replies[1].body)
+        self.assertEqual(replies[2].header("Location"), "mailbox?done=blocked")
+        self.assertIn(ui_text.NOTICES[Notice.BLOCKED].encode(), replies[3].body)
+        self.assertEqual(connector.calls, 1)
+        for reply in replies:
+            for secret in (SENTINEL, IMAP_USER, MAILBOX):
+                self.assertNotIn(secret, reply.text())
+        self.assertEqual(self.err.getvalue(), "")
+        for path in self.tmp.glob("test.sqlite3*"):
+            with self.subTest(path=path.name):
+                self.assertNotIn(SENTINEL.encode(), path.read_bytes())
+
+    def test_test_without_a_mailbox_returns_to_the_page(self) -> None:
+        reply = self.post(Form.MAILBOX_TEST, {})
+
+        self.assertEqual((reply.status, reply.header("Location")), (303, "mailbox"))
+
+
+class WalTest(PanelTestCase):
+    def wal(self) -> Path:
+        return Path(f"{self.db}-wal")
+
+    def test_no_wal_file_remains_after_any_panel_write(self) -> None:
+        self.sync()
+        self.assertFalse(self.wal().exists())
+        person = str(self.add_person())
+        self.assertFalse(self.wal().exists(), "add person")
+        writes = {
+            Form.ADD_IDENTITY: {"person": person, "kind": "email", "status": "former"}
+            | {"email": "old@example.org"},
+            Form.ADD_REGION: {"person": person, "region": "eu"},
+            Form.DELETE_PERSON: {"person": person, "confirm": "yes"},
+        }
+        for form, fields in writes.items():
+            with self.subTest(form=form):
+                self.assertEqual(self.post(form, fields).status, 303)
+                self.assertFalse(self.wal().exists())
+
+    def test_write_during_a_cycle_leaves_no_wal_once_the_cycle_closes(self) -> None:
+        cycle = store.connect(self.db)
+        try:
+            self.add_person()
+            self.assertTrue(self.wal().exists())
+        finally:
+            cycle.close()
+
+        self.assertFalse(self.wal().exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
