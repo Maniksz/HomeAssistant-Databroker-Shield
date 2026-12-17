@@ -15,8 +15,8 @@
 # answers as http://supervisor/core/api, checks the sentinel token and records
 # every request. The last section runs the app with that token and checks the
 # sensors, drafts, notification, recovery and secret hygiene against it
-# (scripts/smoke_core.py); the sections before it run without a token, as Slices
-# 3 and 4 did. A final run on fresh data and a fresh fake starts inside a 502
+# (scripts/smoke_core.py), and then a Core that answers 405 to every delete; the
+# sections before it run without a token, as Slices 3 and 4 did. A final run on fresh data and a fresh fake starts inside a 502
 # window and proves the cycle's notification is sent once Core answers again.
 #
 # Usage: scripts/docker_smoke.sh   (exits 0 when every check passed)
@@ -515,6 +515,35 @@ core_check final --since "$mark" \
     --absent "$ADDRESS" --absent "$USER_NAME" --absent "$USER_A" --absent "$USER_B" \
     --absent example.org --absent ca-1461 --absent "33 Mile Radius"
 no_sentinel "$("$DOCKER" logs "$APP" 2>&1)" "app log"
+
+step "HA: a Core that answers 405 to DELETE gets the deleted person's sensor blanked (RR1)"
+listed=$(cli_on ha person list)
+[[ $listed =~ ^([0-9]+)\ \ ([^$'\n']+) ]] || fail "no person left: $listed"
+blank_person=${BASH_REMATCH[1]}
+blank_name=${BASH_REMATCH[2]}
+blank=$(core_check entity --name "$blank_name")
+cli_on ha person delete "$blank_person" >/dev/null
+pass "person $blank_person deleted while the app is stopped; its sensor $blank stays in Core"
+core_check refuse-delete --status 405
+mark=$(core_check mark)
+"$DOCKER" start "$APP" >/dev/null
+wait_for_log "$APP" "^Next cycle: " 3
+remove_line="ha: could not remove a sensor (rejected HTTP 405)"
+wait_for_log "$APP" "^$remove_line\$" 1 30
+core_check blanked --since "$mark" --entity "$blank" --name "$blank_name"
+ha_log=$("$DOCKER" logs "$APP" 2>&1)
+[[ $(grep -cxF "$remove_line" <<<"$ha_log") == 1 ]] || fail "not one line: $remove_line"
+pass "$remove_line"
+other=$(grep '^ha: ' <<<"$ha_log" |
+    grep -vxF -e "$down_line" -e "ha: Home Assistant answers again" -e "$remove_line" || true)
+[[ -z $other ]] || fail "other publisher lines: $other"
+pass "no other publisher line"
+no_sentinel "$ha_log" "app log"
+started=$(date +%s)
+"$DOCKER" stop -t 10 "$APP" >/dev/null
+stopped=$(($(date +%s) - started))
+((stopped < 10)) || fail "stop took $stopped s"
+pass "stopped after $stopped s"
 "$DOCKER" rm -f "$APP" >/dev/null
 
 step "AE5: a first cycle during 502 notifies once Core answers again"

@@ -15,7 +15,8 @@ A fake Home Assistant Core answers in every mode as the Supervisor's proxy,
 holds), always holds the notify entity ``notify.smoke_phone``, and records
 every request with the status it answered. A control port that is not under
 ``/core/api`` dumps the records and states, clears the states as a Core
-restart does, and makes Core answer 502 for a number of seconds.
+restart does, makes Core answer 502 for a number of seconds, and makes every
+state delete answer a fixed status, as a proxy that does not pass DELETE on.
 """
 
 import argparse
@@ -73,6 +74,8 @@ class CoreState:
         self.states: dict[str, dict[str, object]] = {}
         self.requests: list[dict[str, object]] = []
         self.down_until = 0.0
+        self.delete_status: int | None = None
+        """Every state delete answers this while set."""
         self.restart()
 
     def restart(self) -> None:
@@ -145,13 +148,22 @@ class FakeCore(http.server.BaseHTTPRequestHandler):
                 core.states[entity_id] = state
                 return (201 if held is None else 200), state
             case _:
-                if core.states.pop(entity_id, None) is None:
-                    return 404, {"message": "Entity not found."}
-                return 200, {"message": "Entity removed."}
+                return _delete(core, entity_id)
+
+
+def _delete(core: CoreState, entity_id: str) -> tuple[int, object]:
+    if core.delete_status is not None:
+        return core.delete_status, {"message": "Method Not Allowed"}
+    if core.states.pop(entity_id, None) is None:
+        return 404, {"message": "Entity not found."}
+    return 200, {"message": "Entity removed."}
 
 
 class CoreControl(http.server.BaseHTTPRequestHandler):
-    """``GET /dump``, ``POST /clear`` and ``POST /down?seconds=N``; never under /core/api."""
+    """``GET /dump`` and ``POST`` ``/clear``, ``/down?seconds=N``, ``/delete-status?status=N``.
+
+    Never under /core/api.
+    """
 
     core: CoreState
 
@@ -176,6 +188,8 @@ class CoreControl(http.server.BaseHTTPRequestHandler):
             elif parts.path == "/down":
                 seconds = float(urllib.parse.parse_qs(parts.query)["seconds"][0])
                 self.core.down_until = time.monotonic() + seconds
+            elif parts.path == "/delete-status":
+                self.core.delete_status = int(urllib.parse.parse_qs(parts.query)["status"][0])
             else:
                 self.send_error(404)
                 return

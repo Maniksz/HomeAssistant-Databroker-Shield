@@ -151,6 +151,7 @@ The concept's next step after evidence is a request. Slice 6 sends requests, but
   - `ha: Home Assistant does not answer (<outcome>); sensors follow when it does`;
   - `ha: Home Assistant answers again`;
   - `ha: token refused (HTTP <status>)`;
+  - `ha: could not update a sensor (<outcome>)`, `ha: could not remove a sensor (<outcome>)` and `ha: could not list the sensors (<outcome>)`, each once while calls of its kind fail. Only an unavailable or refused outcome stops a pass; any other failure belongs to one entity, and a person sensor Core will not delete is posted as `unavailable` without a name (review RR1);
   - `ha: notification failed (<outcome>); it is tried again after the next cycle`;
   - `ha: notify entity not found or unavailable; notifications wait`, once per change;
   - `ha: unexpected <Class>`.

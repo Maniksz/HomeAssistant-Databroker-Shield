@@ -207,6 +207,8 @@ Die App legt in Home Assistant zwei Arten von Sensoren an und hält sie aktuell.
 
 - Eine Änderung auf der Seite, etwa eine neue Region oder neue Entwürfe, steht nach wenigen Sekunden im Sensor; das Ergebnis eines Zyklus direkt nach dem Zyklus.
 - Wird eine Person auf der Seite gelöscht, verschwindet ihr Sensor nach wenigen Sekunden. Nach `person delete` auf der Kommandozeile verschwindet er nach dem nächsten Zyklus, nach einem Löschen bei gestoppter App beim nächsten Start.
+- Lehnt Home Assistant das Löschen ab (`rejected HTTP <Status>`, etwa 405, wenn der Supervisor das Löschen nicht weiterreicht), setzt die App den Sensor stattdessen auf `unavailable` und seinen Namen auf „Databroker Shield: entfernte Person“. Der Sensor einer gelöschten Person zeigt dann bis zum nächsten HA-Neustart „Nicht verfügbar“, ihr Name steht aber nicht mehr darin. Nach dem Neustart ist er weg.
+- Nimmt Home Assistant einen einzelnen Sensor nicht an oder lässt sich ein Sensor nicht löschen, laufen die anderen Sensoren und die Benachrichtigungen trotzdem weiter. Die App versucht es alle 30 Sekunden wieder und schreibt dazu eine Zeile ins Log (siehe unten).
 - Wird eine Person umbenannt, bekommt ihr Sensor sofort den neuen Namen. Den Verlauf mit dem alten Namen behält Home Assistant trotzdem, sichtbar für alle HA-Nutzer, bis er nach der Aufbewahrungszeit des Recorders gelöscht wird. Das gilt auch für den Verlauf einer gelöschten Person. Ein Administrator kann ihn früher mit der Aktion `recorder.purge_entities` und der Entität des Sensors entfernen.
 - Nach einem Neustart von Home Assistant sind die Sensoren zunächst weg und spätestens eine Minute, nachdem Home Assistant wieder antwortet, wieder da. Die App prüft das alle 30 Sekunden.
 - Die Sensoren sind reine Zustände ohne eindeutige ID. Name, Symbol und Bereich lassen sich deshalb in Home Assistant nicht bearbeiten.
@@ -270,7 +272,7 @@ Den Zugangsschlüssel (`SUPERVISOR_TOKEN`) gibt der Supervisor der App beim Star
 
 ### Zeilen im Log
 
-Diese Zeilen schreibt die App nur, wenn sich etwas ändert, nie eine pro Versuch. Keine nennt eine Person, einen Broker oder das Postfach.
+Diese Zeilen schreibt die App nur, wenn sich etwas ändert, nie eine pro Versuch. Keine nennt eine Person, einen Broker, einen Sensor oder das Postfach.
 
 | Zeile | Bedeutung |
 |---|---|
@@ -278,6 +280,9 @@ Diese Zeilen schreibt die App nur, wenn sich etwas ändert, nie eine pro Versuch
 | `ha: Home Assistant does not answer (<Ergebnis>); sensors follow when it does` | Home Assistant antwortet nicht, etwa während eines Neustarts. Die App versucht es weiter und bringt die Sensoren zurück, sobald es wieder antwortet. |
 | `ha: Home Assistant answers again` | Home Assistant antwortet wieder. Wartende Benachrichtigungen gehen jetzt raus. |
 | `ha: token refused (HTTP <Status>)` | Home Assistant lehnt den Zugangsschlüssel der App ab (401 oder 403). Die App neu starten; bleibt die Zeile, bitte melden. |
+| `ha: could not update a sensor (<Ergebnis>)` | Home Assistant hat den Zustand eines Sensors nicht angenommen. Die anderen Sensoren und die Benachrichtigungen laufen weiter; die App versucht es alle 30 Sekunden wieder. |
+| `ha: could not remove a sensor (<Ergebnis>)` | Home Assistant hat den Sensor einer gelöschten Person nicht gelöscht. Bei `rejected HTTP <Status>` setzt die App ihn stattdessen auf `unavailable` ohne Namen; er verschwindet beim nächsten HA-Neustart (siehe „Wann sich die Sensoren ändern“). Sonst versucht sie es alle 30 Sekunden wieder. Der Rest läuft weiter. |
+| `ha: could not list the sensors (<Ergebnis>)` | Beim Start konnte die App die Liste der Zustände nicht lesen, etwa weil sie größer als 16 MiB ist. Sensoren von Personen, die bei gestoppter App gelöscht wurden, bleiben dann vorerst stehen; die App fragt bei der nächsten Änderung oder dem nächsten Zyklus wieder. Alles andere läuft weiter. |
 | `ha: notification failed (<Ergebnis>); it is tried again after the next cycle` | Siehe „Benachrichtigungen“ oben. |
 | `ha: notify entity not found or unavailable; notifications wait` | Siehe „Benachrichtigungen“ oben; `notify_entity` prüfen. |
 | `ha: unexpected <Klasse>` | Ein Fehler, den der Code nicht erwartet. Gezeigt wird nur der Typ. Die App versucht es beim nächsten Durchgang wieder. Bitte mit der Zeile melden. |

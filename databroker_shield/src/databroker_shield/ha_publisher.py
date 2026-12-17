@@ -10,6 +10,11 @@ cycle, and when Core answers again after a failure, the pending notices go out
 as one digest; the ledger is written only after Core accepted it, and a
 digest Core did not accept waits for the next cycle.
 
+Only a Core that does not answer or refuses the token stops a pass. Any other
+failure belongs to one entity: the other sensors and the notices go on, and a
+tick sends it again. A sensor no person has that Core will not delete (the
+proxy may not pass DELETE on) is blanked instead, so no name stays in its state.
+
 Home Assistant's state as the publisher sees it is a closed value, and a log
 line is written only when it changes (KTD10). No line names a person, a broker
 or the mailbox, and nothing reaches Core that does not come from the snapshot
@@ -32,8 +37,10 @@ from databroker_shield.core_api import (
     NotFound,
     Posted,
     Refused,
+    Rejected,
     StateRead,
     StatesListed,
+    Unavailable,
 )
 from databroker_shield.ha_state import (
     PERSON_ENTITY_PREFIX,
@@ -57,6 +64,11 @@ NO_TOKEN_LINE = "ha: no SUPERVISOR_TOKEN; sensors and notifications are off"
 _ANSWERS_AGAIN = "ha: Home Assistant answers again"
 _ENTITY_MISSING = "ha: notify entity not found or unavailable; notifications wait"
 _BUSY = (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+_UNREACHABLE = (Unavailable, Refused)
+"""The failures that stop a pass; any other failure is one entity's."""
+type Unreachable = Unavailable | Refused
+_BLANK_STATE = "unavailable"
+_BLANK_NAME = "Databroker Shield: entfernte Person"
 
 
 class Core(Protocol):
@@ -86,11 +98,20 @@ _DOWN = (Seen.UNAVAILABLE, Seen.REFUSED)
 
 
 class Topic(enum.Enum):
-    """A kind of log line that is written once per change of its text."""
+    """A kind of log line that is written once per change of its text.
+
+    The value of a topic for one entity's failures is its line, with the outcome to fill in.
+    """
 
     NOTIFY = enum.auto()
     """The notify entity is missing, or a notification failed."""
     UNEXPECTED = enum.auto()
+    LIST = "ha: could not list the sensors ({})"
+    """Core did not list its states, so sensors of deleted persons stay for now."""
+    REMOVE = "ha: could not remove a sensor ({})"
+    """Core did not delete a sensor no person has."""
+    UPDATE = "ha: could not update a sensor ({})"
+    """Core did not take a sensor's state."""
 
 
 class Publisher:
@@ -126,8 +147,12 @@ class Publisher:
         self._pending: tuple[Notices, ...] = ()
         self._unrecorded: Digest | None = None
         """A digest Core accepted whose ledger write failed; recorded before the next read."""
-        self._cleaned = False
-        """True once the start-time listing removed every stale person sensor."""
+        self._listed = False
+        """True once Core listed its states; every stale person sensor is then known."""
+        self._stale: set[str] = set()
+        """Person sensors Core holds that no person has and that are not removed yet."""
+        self._blanked: set[str] = set()
+        """Sensors blanked because Core would not delete them; never blanked twice."""
         self._seen = Seen.UNKNOWN
         self._said: dict[Topic, str | None] = {}
         """The last line written per topic; None once the topic is quiet again."""
@@ -191,52 +216,101 @@ class Publisher:
         self._desired = desired_states(snapshot)
         return True
 
-    def _send_states(self, dirty: bool) -> Failure | None:
-        """Bring Core in step with the desired states; the failure that stopped it, if any."""
-        if not self._cleaned and (failure := self._clean_up()):
-            return failure
+    def _send_states(self, dirty: bool) -> Unreachable | None:
+        """Bring Core in step with the desired states; the failure that stopped it, if any.
+
+        A listing Core did not give is asked for again at a dirty pass, never per tick.
+        """
+        if not self._listed and (dirty or self._seen is not Seen.AVAILABLE):
+            if failure := self._list_stale():
+                return failure
         if self._seen is not Seen.AVAILABLE:
             return self._push(full=True)
-        if dirty:
+        if dirty or self._owed():
             return self._push(full=False)
         read = self._core.get_state(WORK_MAILBOX_ENTITY)
         if isinstance(read, NotFound):
             return self._push(full=True)
-        return None if isinstance(read, StateRead) else read
+        return read if isinstance(read, _UNREACHABLE) else None
 
-    def _clean_up(self) -> Failure | None:
-        """Delete every person sensor Core holds that is not desired."""
+    def _list_stale(self) -> Unreachable | None:
+        """Note every person sensor Core holds that no person has; the push removes it."""
         listed = self._core.list_states()
-        if not isinstance(listed, StatesListed):
+        if isinstance(listed, _UNREACHABLE):
             return listed
-        for entity_id in listed.entity_ids:
-            if entity_id.startswith(PERSON_ENTITY_PREFIX) and entity_id not in self._desired:
-                if failure := self._delete(entity_id):
-                    return failure
-        self._cleaned = True
+        if not isinstance(listed, StatesListed):
+            self._tell(Topic.LIST, listed)
+            return None
+        self._listed = True
+        self._stale = {
+            entity_id
+            for entity_id in listed.entity_ids
+            if entity_id.startswith(PERSON_ENTITY_PREFIX)
+            and entity_id not in self._desired
+            and entity_id not in self._blanked
+        }
         return None
 
-    def _push(self, *, full: bool) -> Failure | None:
-        """Send the difference, or every desired state; a 201 for a sent sensor sends all."""
+    def _owed(self) -> bool:
+        """Whether a removal or a post that failed earlier waits to be sent again."""
         changes = diff(self._desired, self._sent)
+        return bool(self._stale or changes.posts or changes.deletes)
+
+    def _push(self, *, full: bool) -> Unreachable | None:
+        """Remove what no person has, then send the difference or every desired state.
+
+        A 201 for a sent sensor means Core lost its states, and every state is sent again.
+        """
+        changes = diff(self._desired, self._sent)
+        if failure := self._remove((*sorted(self._stale), *changes.deletes)):
+            return failure
         posts = diff(self._desired, {}).posts if full else changes.posts
+        trouble = None
         for state in posts:
             posted = self._core.post_state(state.entity_id, state.state, state.attributes)
-            if not isinstance(posted, Posted):
+            if isinstance(posted, _UNREACHABLE):
                 return posted
+            if not isinstance(posted, Posted):
+                trouble = posted
+                self._sent.pop(state.entity_id, None)  # so the next push sends it
+                continue
             lost = posted.created and state.entity_id in self._sent
             self._sent[state.entity_id] = state
             if lost and not full:
                 return self._push(full=True)
-        for entity_id in changes.deletes:
-            if failure := self._delete(entity_id):
-                return failure
-            del self._sent[entity_id]
+        if posts:
+            self._tell(Topic.UPDATE, trouble)
         return None
 
-    def _delete(self, entity_id: str) -> Failure | None:
-        deleted = self._core.delete_state(entity_id)
-        return None if isinstance(deleted, Done | NotFound) else deleted
+    def _remove(self, entity_ids: tuple[str, ...]) -> Unreachable | None:
+        """Delete sensors no person has; one Core will not delete is blanked instead.
+
+        A blanked sensor keeps no name and is gone after Home Assistant's next restart.
+        """
+        trouble = None
+        for entity_id in entity_ids:
+            answer = self._core.delete_state(entity_id)
+            if isinstance(answer, Rejected):  # e.g. 405: the proxy does not pass DELETE on
+                trouble = answer
+                answer = self._core.post_state(
+                    entity_id, _BLANK_STATE, {"friendly_name": _BLANK_NAME}
+                )
+                if isinstance(answer, Posted):
+                    self._blanked.add(entity_id)
+            if isinstance(answer, _UNREACHABLE):
+                return answer
+            if isinstance(answer, Done | NotFound | Posted):
+                self._sent.pop(entity_id, None)
+                self._stale.discard(entity_id)
+            else:
+                trouble = answer
+        if entity_ids:
+            self._tell(Topic.REMOVE, trouble)
+        return None
+
+    def _tell(self, topic: Topic, trouble: Failure | None) -> None:
+        """One line while calls of a kind fail; None once all of a round succeeded."""
+        self._say(topic, None if trouble is None else topic.value.format(trouble))
 
     def _notify(self) -> None:
         """Send the pending notices as one digest once the notify entity is there."""
@@ -271,8 +345,8 @@ class Publisher:
             record_sent(conn, sent, now=self._clock())
         self._unrecorded = None
 
-    def _saw(self, failure: Failure) -> None:
-        """Core failed a call; write a line when that changes how HA is seen."""
+    def _saw(self, failure: Unreachable) -> None:
+        """Core did not answer or refused; write a line when that changes how HA is seen."""
         if isinstance(failure, Refused):
             seen, line = Seen.REFUSED, f"ha: token refused (HTTP {failure.status})"
         else:

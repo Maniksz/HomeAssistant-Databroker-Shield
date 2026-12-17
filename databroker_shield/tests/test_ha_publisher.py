@@ -26,9 +26,11 @@ from databroker_shield.core_api import (
     NotFound,
     Posted,
     Refused,
+    Rejected,
     StateRead,
     StatesListed,
     Unavailable,
+    Unexpected,
 )
 from databroker_shield.ha_publisher import Publisher, PublisherThread
 from databroker_shield.ha_state import WORK_MAILBOX_ENTITY, desired_states, next_cycle
@@ -51,6 +53,12 @@ CYCLE = CycleReport(started=NOW, sync=StepFailed("sync"), scan=ScanResult(counts
 DOWN_LINE = "ha: Home Assistant does not answer (unavailable HTTP 502); sensors follow when it does"
 AGAIN_LINE = "ha: Home Assistant answers again"
 MISSING_LINE = "ha: notify entity not found or unavailable; notifications wait"
+BLANKED = {
+    "state": "unavailable",
+    "attributes": {"friendly_name": "Databroker Shield: entfernte Person"},
+}
+"""What a person sensor shows when Core will not delete it: no name is left."""
+OLD_BODY = {"state": "3", "attributes": {"friendly_name": "Alte Person: zutreffende Broker"}}
 
 
 class FakeCore:
@@ -64,12 +72,14 @@ class FakeCore:
         """Every call answers this while set."""
         self.notify_answer: Done | Failure = Done()
         self.raises: Exception | None = None
+        self.failing: dict[tuple, Failure] = {}
+        """Per call, e.g. ("delete",) for every delete or ("post", entity) for one entity."""
 
     def _answer(self, *call: object) -> Failure | None:
         self.calls.append(call)
         if self.raises is not None:
             raise self.raises
-        return self.down
+        return self.failing.get(call[:2]) or self.failing.get(call[:1]) or self.down
 
     def post_state(self, entity_id, state, attributes):
         if failure := self._answer("post", entity_id):
@@ -257,23 +267,46 @@ class FirstPassTest(PublisherTestCase):
         self.assertEqual(self.core.take_calls()[:2], [("list",), ("delete", STALE)])
         self.assertEqual(self.core.shield_bodies(), self.expected())
 
-    def test_failed_stale_delete_stops_the_pass_and_the_next_pass_lists_again(self) -> None:
+    def test_failed_stale_delete_sends_the_rest_and_each_tick_tries_it_again(self) -> None:
+        """A 500 for one delete is that sensor's trouble: one line, no outage."""
         self.core.states[STALE] = "3"
-        failing = self.core.delete_state
-        self.core.delete_state = lambda entity_id: Failed(status=500)
+        self.core.failing[("delete",)] = Failed(status=500)
         self.publisher.run_pass()
-        self.assertEqual(self.core.take_calls(), [("list",)])
+        self.publisher.run_pass()
+
+        self.assertEqual(self.core.shield_bodies(), self.expected())
+        self.assertIn(STALE, self.core.states)
+        self.assertEqual(self.lines(), ["ha: could not remove a sensor (failed HTTP 500)"])
+
+        del self.core.failing[("delete",)]
+        self.publisher.run_pass()
+
+        self.assertNotIn(STALE, self.core.states)
+        self.assertEqual(self.core.calls.count(("list",)), 1)
+        self.assertEqual(self.core.calls.count(("delete", STALE)), 3)
+        self.assertEqual(len(self.lines()), 1)
+
+    def test_stale_delete_without_an_answer_stops_the_pass_and_the_next_pass_removes_it(
+        self,
+    ) -> None:
+        self.core.states[STALE] = "3"
+        self.core.failing[("delete",)] = Unavailable(status=None)
+        self.publisher.run_pass()
+        self.assertEqual(self.core.take_calls(), [("list",), ("delete", STALE)])
+
+        del self.core.failing[("delete",)]
+        self.publisher.run_pass()
+
+        self.assertEqual(self.core.take_calls()[0], ("delete", STALE))
+        self.assertNotIn(STALE, self.core.states)
+        self.assertEqual(self.core.shield_bodies(), self.expected())
         self.assertEqual(
             self.lines(),
-            ["ha: Home Assistant does not answer (failed HTTP 500); sensors follow when it does"],
+            [
+                "ha: Home Assistant does not answer (unavailable); sensors follow when it does",
+                AGAIN_LINE,
+            ],
         )
-
-        self.core.delete_state = failing
-        self.publisher.run_pass()
-
-        self.assertEqual(self.core.take_calls()[:2], [("list",), ("delete", STALE)])
-        self.assertEqual(self.core.shield_bodies(), self.expected())
-        self.assertEqual(self.lines()[1:], [AGAIN_LINE])
 
 
 class DirtyPassTest(PublisherTestCase):
@@ -675,6 +708,239 @@ class AvailabilityTest(PublisherTestCase):
 
         for secret in (WORK_ADDRESS, "Erika", "ca-1000", OWNER):
             self.assertNotIn(secret, self.err.getvalue())
+
+
+class EntityFailureTest(PublisherTestCase):
+    """A call that fails for one entity stops neither the other sensors nor the notices."""
+
+    REMOVE_405 = "ha: could not remove a sensor (rejected HTTP 405)"
+
+    def test_core_that_rejects_every_delete_blanks_the_stale_sensor_and_sends_the_rest(
+        self,
+    ) -> None:
+        """The proxy may not pass DELETE on: the old name leaves Core's state all the same."""
+        self.core.states[STALE] = "3"
+        self.core.bodies[STALE] = OLD_BODY
+        self.core.failing[("delete",)] = Rejected(status=405)
+        self.observe("ca-1000")
+        self.cycle_done()
+
+        self.publisher.run_pass()
+        for _ in range(3):
+            self.publisher.run_pass()
+        self.publisher.changed()
+        self.publisher.run_pass()
+
+        self.assertEqual(self.core.bodies.pop(STALE), BLANKED)
+        self.assertEqual(self.core.shield_bodies(), self.expected())
+        self.assertEqual(self.core.calls.count(("post", STALE)), 1)
+        self.assertEqual(len(self.notify_calls(self.core.calls)), 1)
+        self.assertEqual(self.ledger(), [(None, "ca-1000")])
+        self.assertEqual(self.lines(), [self.REMOVE_405])
+
+    def test_persons_deleted_while_core_rejects_deletes_lose_their_names_with_one_line(
+        self,
+    ) -> None:
+        max_id = self.add_person("Max Muster", "eu")
+        self.publisher.run_pass()
+        erika, max_entity = self.entity(self.erika), self.entity(max_id)
+        self.assertIn("Erika", str(self.core.bodies[erika]))
+        self.core.failing[("delete",)] = Rejected(status=405)
+
+        for person_id in (self.erika, max_id):
+            with self.database() as conn:
+                people.delete_owned_person(conn, self.owner, person_id)
+            self.publisher.changed()
+            self.publisher.run_pass()
+            self.publisher.run_pass()
+
+        self.assertEqual(self.core.bodies.pop(erika), BLANKED)
+        self.assertEqual(self.core.bodies.pop(max_entity), BLANKED)
+        self.assertEqual(self.core.shield_bodies(), self.expected())
+        self.assertEqual(self.core.calls.count(("post", erika)), 2)
+        self.assertEqual(self.core.calls.count(("post", max_entity)), 2)
+        self.assertEqual(self.lines(), [self.REMOVE_405])
+
+    def test_blanking_that_fails_is_tried_again_at_the_next_tick(self) -> None:
+        self.core.states[STALE] = "3"
+        self.core.bodies[STALE] = OLD_BODY
+        self.core.failing[("delete",)] = Rejected(status=405)
+        self.core.failing[("post", STALE)] = Failed(status=500)
+        self.publisher.run_pass()
+        self.publisher.run_pass()
+        self.assertEqual(self.core.bodies[STALE], OLD_BODY)
+
+        del self.core.failing[("post", STALE)]
+        self.publisher.run_pass()
+        self.publisher.run_pass()
+
+        self.assertEqual(self.core.bodies.pop(STALE), BLANKED)
+        self.assertEqual(self.core.shield_bodies(), self.expected())
+        self.assertEqual(self.core.calls.count(("post", STALE)), 3)
+        self.assertEqual(
+            self.lines(), ["ha: could not remove a sensor (failed HTTP 500)", self.REMOVE_405]
+        )
+
+    def test_blanked_sensor_is_not_blanked_again_when_a_late_listing_finds_it(self) -> None:
+        self.core.failing[("list",)] = Unexpected(name="AnswerTooLarge")
+        self.publisher.run_pass()
+        erika = self.entity(self.erika)
+        self.core.failing[("delete",)] = Rejected(status=405)
+        with self.database() as conn:
+            people.delete_owned_person(conn, self.owner, self.erika)
+        self.publisher.changed()
+        self.publisher.run_pass()
+        self.assertEqual(self.core.bodies[erika], BLANKED)
+
+        del self.core.failing[("list",)]
+        self.publisher.changed()
+        self.publisher.run_pass()
+
+        self.assertEqual(self.core.calls.count(("list",)), 3)
+        self.assertEqual(self.core.calls.count(("post", erika)), 2)
+
+    def test_listing_over_the_size_cap_still_sends_the_sensors_and_the_notice(self) -> None:
+        self.core.states[STALE] = "3"
+        self.core.failing[("list",)] = Unexpected(name="AnswerTooLarge")
+        self.observe("ca-1000")
+        self.cycle_done()
+
+        for _ in range(3):
+            self.publisher.run_pass()
+
+        self.assertEqual(self.core.shield_bodies(), self.expected())
+        self.assertIn(STALE, self.core.states)
+        self.assertEqual(self.core.calls.count(("list",)), 1)
+        self.assertEqual(len(self.notify_calls(self.core.calls)), 1)
+        self.assertEqual(self.ledger(), [(None, "ca-1000")])
+        self.assertEqual(
+            self.lines(), ["ha: could not list the sensors (unexpected AnswerTooLarge)"]
+        )
+
+        del self.core.failing[("list",)]
+        self.publisher.changed()
+        self.publisher.run_pass()
+
+        self.assertNotIn(STALE, self.core.states)
+        self.assertEqual(len(self.lines()), 1)
+
+    def test_rejected_post_for_one_person_sends_the_others_and_a_tick_tries_it_again(
+        self,
+    ) -> None:
+        max_id = self.add_person("Max Muster", "eu")
+        erika = self.entity(self.erika)
+        self.core.failing[("post", erika)] = Rejected(status=400)
+        self.observe("ca-1000")
+        self.cycle_done()
+
+        self.publisher.run_pass()
+        self.publisher.run_pass()
+
+        expected = self.expected()
+        self.assertNotIn(erika, self.core.states)
+        self.assertEqual(self.core.bodies[self.entity(max_id)], expected[self.entity(max_id)])
+        self.assertEqual(self.core.bodies[WORK_MAILBOX_ENTITY], expected[WORK_MAILBOX_ENTITY])
+        self.assertEqual(self.core.calls.count(("post", erika)), 2)
+        self.assertEqual(len(self.notify_calls(self.core.calls)), 1)
+        self.assertEqual(self.lines(), ["ha: could not update a sensor (rejected HTTP 400)"])
+
+        del self.core.failing[("post", erika)]
+        self.publisher.run_pass()
+        self.publisher.run_pass()
+
+        self.assertEqual(self.core.shield_bodies(), expected)
+        self.assertEqual(self.core.take_calls()[-1], ("get", WORK_MAILBOX_ENTITY))
+        self.assertEqual(len(self.lines()), 1)
+
+    def test_post_that_fails_again_after_a_success_writes_its_line_again(self) -> None:
+        erika = self.entity(self.erika)
+        self.core.failing[("post", erika)] = Rejected(status=400)
+        self.publisher.run_pass()
+        del self.core.failing[("post", erika)]
+        self.publisher.run_pass()
+
+        self.press(self.erika)
+        self.core.failing[("post", erika)] = Rejected(status=400)
+        self.publisher.changed()
+        self.publisher.run_pass()
+
+        self.assertEqual(self.lines(), ["ha: could not update a sensor (rejected HTTP 400)"] * 2)
+
+    def test_delete_that_fails_again_after_a_success_writes_its_line_again(self) -> None:
+        self.core.states[STALE] = "3"
+        self.core.failing[("delete",)] = Failed(status=500)
+        self.publisher.run_pass()
+        del self.core.failing[("delete",)]
+        self.publisher.run_pass()
+
+        self.core.failing[("delete",)] = Failed(status=500)
+        with self.database() as conn:
+            people.delete_owned_person(conn, self.owner, self.erika)
+        self.publisher.changed()
+        self.publisher.run_pass()
+
+        self.assertEqual(self.lines(), ["ha: could not remove a sensor (failed HTTP 500)"] * 2)
+
+    def test_failing_removals_and_posts_each_keep_their_one_line(self) -> None:
+        self.core.states[STALE] = "3"
+        self.core.failing[("delete",)] = Failed(status=500)
+        self.core.failing[("post", self.entity(self.erika))] = Rejected(status=400)
+
+        for _ in range(3):
+            self.publisher.run_pass()
+
+        self.assertEqual(
+            self.lines(),
+            [
+                "ha: could not remove a sensor (failed HTTP 500)",
+                "ha: could not update a sensor (rejected HTTP 400)",
+            ],
+        )
+
+    def test_failed_post_after_core_lost_its_states_is_sent_at_the_next_tick(self) -> None:
+        self.publisher.run_pass()
+        erika = self.entity(self.erika)
+        self.core.restart()
+        self.core.failing[("post", erika)] = Failed(status=500)
+        self.publisher.run_pass()
+        self.assertNotIn(erika, self.core.states)
+
+        del self.core.failing[("post", erika)]
+        self.publisher.run_pass()
+
+        self.assertEqual(self.core.shield_bodies(), self.expected())
+
+    def test_tick_whose_read_fails_in_core_writes_no_outage_line(self) -> None:
+        self.publisher.run_pass()
+        self.core.failing[("get", WORK_MAILBOX_ENTITY)] = Failed(status=500)
+        self.publisher.run_pass()
+        self.publisher.run_pass()
+        del self.core.failing[("get", WORK_MAILBOX_ENTITY)]
+        self.publisher.run_pass()
+
+        self.assertEqual(self.core.take_calls()[-3:], [("get", WORK_MAILBOX_ENTITY)] * 3)
+        self.assertEqual(self.err.getvalue(), "")
+
+    def test_core_without_an_answer_still_stops_the_pass_with_one_line(self) -> None:
+        """Reachability alone holds back sensors and notices."""
+        self.core.states[STALE] = "3"
+        self.observe("ca-1000")
+        self.cycle_done()
+        self.core.down = Unavailable(status=502)
+        for _ in range(3):
+            self.publisher.run_pass()
+
+        self.assertEqual(self.notify_calls(self.core.calls), [])
+        self.assertEqual(self.core.shield_bodies(), {})
+        self.assertEqual(self.lines(), [DOWN_LINE])
+
+        self.core.down = None
+        self.publisher.run_pass()
+
+        self.assertNotIn(STALE, self.core.states)
+        self.assertEqual(self.core.shield_bodies(), self.expected())
+        self.assertEqual(len(self.notify_calls(self.core.calls)), 1)
+        self.assertEqual(self.lines(), [DOWN_LINE, AGAIN_LINE])
 
 
 class NotificationTest(PublisherTestCase):

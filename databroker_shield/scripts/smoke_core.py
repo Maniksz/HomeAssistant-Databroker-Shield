@@ -16,6 +16,8 @@ Modes:
   pending   the first cycle's notice waits out a 502 window, which it then ends,
             and goes out once Core answers again (AE5)
   once      after the app stopped, that notice is still the only notify call (AE5)
+  refuse-delete  every state delete answers a status, as a proxy without DELETE
+  blanked   a person's sensor Core would not delete was posted once without the name
 
 Prints one ``ok`` line per check; the first violation prints ``FAIL`` and exits 1.
 The sentinels come in ``SMOKE_TOKEN`` and ``SMOKE_SENTINEL``. Also imported by
@@ -132,6 +134,9 @@ class Control:
     def down(self, seconds: int) -> None:
         self._call("POST", f"/down?seconds={seconds}")
 
+    def refuse_delete(self, status: int) -> None:
+        self._call("POST", f"/delete-status?status={status}")
+
     def wait(self, ready: Callable[[Dump], bool], seconds: float, what: str) -> Dump:
         """The first dump for which ``ready`` holds; fails after ``seconds``."""
         deadline = time.monotonic() + seconds
@@ -227,6 +232,25 @@ def recovery(control: Control, mark: int, gone: str) -> None:
     latest = max(sent[key] for key in own) - dump.down_until
     check(latest <= RECOVERY_SECONDS, f"the last sensor came {latest:.0f} s after the outage")
     ok(f"AE3: all {len(own)} sensors re-sent {latest:.0f} s after Core answered again")
+
+
+def blanked(control: Control, mark: int, entity: str, name: str) -> None:
+    """Core refused the delete; the sensor was posted once as unavailable, without the name."""
+    dump = control.dump()
+    path = f"{CORE_PATH}/states/{entity}"
+    requests = [request for request in dump.since(mark) if request["path"] == path]
+    deletes = [request["status"] for request in requests if request["method"] == "DELETE"]
+    check(deletes and set(deletes) == {405}, f"deletes of {entity} answered {deletes}")
+    posts = [request for request in requests if request["method"] == "POST"]
+    check(len(posts) == 1, f"{len(posts)} posts of {entity} after the delete was refused")
+    expected = {
+        "entity_id": entity,
+        "state": "unavailable",
+        "attributes": {"friendly_name": "Databroker Shield: entfernte Person"},
+    }
+    check(dump.states.get(entity) == expected, f"{entity} holds {dump.states.get(entity)}")
+    check(dump.person(name) is None, "a sensor still shows the deleted person's name")
+    ok(f"RR1: DELETE answered 405, so {entity} was posted once as unavailable without the name")
 
 
 def woken_in_outage(dump: Dump) -> bool:
@@ -331,29 +355,36 @@ def main() -> int:
     final_parser = modes.add_parser("final")
     final_parser.add_argument("--since", type=int, required=True)
     final_parser.add_argument("--absent", action="append", default=[])
+    modes.add_parser("refuse-delete").add_argument("--status", type=int, required=True)
+    blanked_parser = modes.add_parser("blanked")
+    blanked_parser.add_argument("--since", type=int, required=True)
+    blanked_parser.add_argument("--entity", required=True)
+    blanked_parser.add_argument("--name", required=True)
     modes.add_parser("pending").add_argument("--message", required=True)
     modes.add_parser("once").add_argument("--message", required=True)
     args = parser.parse_args()
     control = Control(args.control)
+    modes_run: dict[str, Callable[[], object]] = {
+        "notify": lambda: notify(control, args.message, args.brokers),
+        "restart": lambda: restart(control),
+        "entity": lambda: entity(control, args.name),
+        "mark": lambda: print(len(control.dump().requests), flush=True),
+        "down": lambda: control.down(args.seconds),
+        "recovery": lambda: recovery(control, args.since, args.gone),
+        "refuse-delete": lambda: control.refuse_delete(args.status),
+        "blanked": lambda: blanked(control, args.since, args.entity, args.name),
+        "final": lambda: final(
+            control,
+            os.environ["SMOKE_TOKEN"],
+            [os.environ["SMOKE_SENTINEL"]],
+            args.absent,
+            args.since,
+        ),
+        "pending": lambda: pending(control, args.message),
+        "once": lambda: once(control, args.message),
+    }
     try:
-        match args.mode:
-            case "notify":
-                notify(control, args.message, args.brokers)
-            case "restart":
-                restart(control)
-            case "entity":
-                entity(control, args.name)
-            case "mark":
-                print(len(control.dump().requests), flush=True)
-            case "down":
-                control.down(args.seconds)
-            case "recovery":
-                recovery(control, args.since, args.gone)
-            case "final":
-                secrets = [os.environ["SMOKE_SENTINEL"]]
-                final(control, os.environ["SMOKE_TOKEN"], secrets, args.absent, args.since)
-            case "pending" | "once":
-                (pending if args.mode == "pending" else once)(control, args.message)
+        modes_run[args.mode]()
     except Failure as failure:
         print(f"FAIL {failure}", file=sys.stderr, flush=True)
         return 1
