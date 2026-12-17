@@ -89,6 +89,8 @@ def _table(assigned: Mapping[str, ast.expr], name: str) -> dict:
 
 
 def _places(table: dict) -> dict[str, Place]:
+    if not table:
+        raise ParseError("laws.py table PLACES lists no place")
     places: dict[str, Place] = {}
     for code, value in table.items():
         if not isinstance(code, str) or not PLACE_CODE.fullmatch(code):

@@ -293,7 +293,7 @@ U1, U2 and U3 are independent. U4 needs U1–U3. U5 needs U4. U6 needs U2 and U4
   - `region add` then `person list` shows the region; a person without region is flagged;
   - `region add` before sync exits 1 with "run sync first";
   - `person brokers` for `{eu}` prints one line per broker with its bases and a count line; for a person without region it prints the reason and exits 0;
-  - Covers AE5. a sync that removes `eu` prints the orphan warning naming the person;
+  - Covers AE5. a sync that removes `eu` prints the orphan warning identifying the person by ID only (every Home Assistant admin can read the sync log);
   - a `--from-dir` directory without `laws.py` exits 1 with the file named, and the database is unchanged;
   - an upstream place label containing a control character is shown escaped.
 - **Verification:** AE1–AE5 pass end to end through the CLI or store; both runners green.

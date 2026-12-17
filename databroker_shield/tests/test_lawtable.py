@@ -231,6 +231,10 @@ class RefusalTest(unittest.TestCase):
         deep = "def applicable(law):\n    return " + "+".join(["law"] * 3000) + "\n"
         self.assertRefused(_body(extra=deep), "applicable")
 
+    def test_empty_place_table(self) -> None:
+        """An empty list would orphan every person's regions; the last good one stays."""
+        self.assertRefused(_body(places="{}"), "PLACES", "no place")
+
     def test_non_text_place_code(self) -> None:
         self.assertRefused(_body(places="{7: ('Atlantis', 'atl_dpa')}"), "PLACES")
 

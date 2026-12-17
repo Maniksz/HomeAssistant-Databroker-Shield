@@ -30,7 +30,11 @@ class Reason(StrEnum):
 class Basis:
     kind: BasisKind
     law: str | None
-    """The law key the request cites; ``None`` for an unknown region."""
+    """The law key upstream's ``applicable`` returns, which sets regulator and deadline.
+
+    ``None`` for an unknown region. A voluntary basis from a date gate keeps the
+    gated key (dpdp, me_pdpl) but its request must not quote that law's text.
+    """
     law_name: str | None
     regions: tuple[str, ...]
 
