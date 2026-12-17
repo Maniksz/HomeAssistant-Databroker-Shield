@@ -3,12 +3,13 @@
 One ``Publisher.run_pass`` per wake (KTD5). A pass marked dirty opens the
 database, reads the snapshot and the pending notices, and closes it again; the
 mark is cleared only by a read that succeeded. Then it sends the difference
-between the desired states and the states it sent (KTD4). A plain tick only
-reads the work mailbox sensor; a 404 there, or a 201 for a sensor it had sent,
-means Core lost its states, and every desired state is sent again. After a
-cycle, and when Core answers again after a failure, the pending notices go out
-as one digest; the ledger is written only after Core accepted it, and a
-digest Core did not accept waits for the next cycle.
+between the desired states and the states it sent (KTD4). A plain tick reads
+the work mailbox sensor and sends again only what Core did not take; a 404
+there, or a 201 for a sensor it had sent, means Core lost its states, and every
+desired state is sent again. After a cycle, and when Core answers again after
+a failure, the pending notices go out as one digest; the ledger is written only
+after Core accepted it, and a digest Core did not accept waits for the next
+cycle.
 
 Only a Core that does not answer or refuses the token stops a pass. Any other
 failure belongs to one entity: the other sensors and the notices go on, and a
@@ -143,7 +144,8 @@ class Publisher:
         self._marks_read = 0
         self._cycles_notified = 0
         self._desired: dict[str, EntityState] = {}
-        self._sent: dict[str, EntityState] = {}
+        self._sent: dict[str, EntityState | None] = {}
+        """What Core may hold: the state it took, or None after a post it did not take."""
         self._pending: tuple[Notices, ...] = ()
         self._unrecorded: Digest | None = None
         """A digest Core accepted whose ledger write failed; recorded before the next read."""
@@ -226,12 +228,14 @@ class Publisher:
                 return failure
         if self._seen is not Seen.AVAILABLE:
             return self._push(full=True)
-        if dirty or self._owed():
-            return self._push(full=False)
-        read = self._core.get_state(WORK_MAILBOX_ENTITY)
-        if isinstance(read, NotFound):
-            return self._push(full=True)
-        return read if isinstance(read, _UNREACHABLE) else None
+        if not dirty:
+            read = self._core.get_state(WORK_MAILBOX_ENTITY)
+            if isinstance(read, _UNREACHABLE):
+                return read
+            # Core lost its states, unless that sensor's own post is the one that failed.
+            if isinstance(read, NotFound) and self._sent.get(WORK_MAILBOX_ENTITY) is not None:
+                return self._push(full=True)
+        return self._push(full=False)  # after a tick, only what a failed call still owes
 
     def _list_stale(self) -> Unreachable | None:
         """Note every person sensor Core holds that no person has; the push removes it."""
@@ -251,11 +255,6 @@ class Publisher:
         }
         return None
 
-    def _owed(self) -> bool:
-        """Whether a removal or a post that failed earlier waits to be sent again."""
-        changes = diff(self._desired, self._sent)
-        return bool(self._stale or changes.posts or changes.deletes)
-
     def _push(self, *, full: bool) -> Unreachable | None:
         """Remove what no person has, then send the difference or every desired state.
 
@@ -272,9 +271,9 @@ class Publisher:
                 return posted
             if not isinstance(posted, Posted):
                 trouble = posted
-                self._sent.pop(state.entity_id, None)  # so the next push sends it
+                self._sent[state.entity_id] = None  # sent again, and deleted when not desired
                 continue
-            lost = posted.created and state.entity_id in self._sent
+            lost = posted.created and self._sent.get(state.entity_id) is not None
             self._sent[state.entity_id] = state
             if lost and not full:
                 return self._push(full=True)

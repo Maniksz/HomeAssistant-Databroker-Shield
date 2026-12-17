@@ -205,10 +205,11 @@ def _work_mailbox_state(snapshot: Snapshot) -> EntityState:
     )
 
 
-def diff(desired: Mapping[str, EntityState], sent: Mapping[str, EntityState]) -> Changes:
+def diff(desired: Mapping[str, EntityState], sent: Mapping[str, EntityState | None]) -> Changes:
     """Posts for new or changed states, deletes for entities no longer desired.
 
-    A full re-push is the difference against nothing sent.
+    A full re-push is the difference against nothing sent. A None in ``sent`` is an
+    entity Core may hold with an older state; it is posted again, or deleted.
     """
     return Changes(
         posts=tuple(desired[key] for key in sorted(desired) if sent.get(key) != desired[key]),

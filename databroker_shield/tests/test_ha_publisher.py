@@ -897,6 +897,50 @@ class EntityFailureTest(PublisherTestCase):
             ],
         )
 
+    def test_person_deleted_after_a_failed_update_still_loses_the_sensor(self) -> None:
+        """Core still holds the older state with the name; the delete must reach it."""
+        self.publisher.run_pass()
+        erika = self.entity(self.erika)
+        self.press(self.erika)
+        self.core.failing[("post", erika)] = Rejected(status=400)
+        self.publisher.changed()
+        self.publisher.run_pass()
+        self.assertIn("Erika", str(self.core.bodies[erika]))
+
+        with self.database() as conn:
+            people.delete_owned_person(conn, self.owner, self.erika)
+        self.publisher.changed()
+        self.publisher.run_pass()
+
+        self.assertNotIn(erika, self.core.states)
+        self.assertEqual(self.core.shield_bodies(), self.expected())
+
+    def test_core_restart_while_one_post_fails_brings_the_others_back_at_the_next_tick(
+        self,
+    ) -> None:
+        max_id = self.add_person("Max Muster", "eu")
+        erika = self.entity(self.erika)
+        self.core.failing[("post", erika)] = Rejected(status=400)
+        self.publisher.run_pass()
+        self.publisher.run_pass()
+        self.core.restart()
+
+        self.publisher.run_pass()
+
+        expected = self.expected()
+        del expected[erika]
+        self.assertEqual(self.core.shield_bodies(), expected)
+        self.assertIn(self.entity(max_id), self.core.states)
+
+    def test_failing_work_mailbox_post_is_retried_alone_not_with_every_sensor(self) -> None:
+        """Its 404 at a tick is the failed post, not a Core that lost its states."""
+        self.core.failing[("post", WORK_MAILBOX_ENTITY)] = Rejected(status=400)
+        for _ in range(3):
+            self.publisher.run_pass()
+
+        self.assertEqual(self.core.calls.count(("post", self.entity(self.erika))), 1)
+        self.assertEqual(self.core.calls.count(("post", WORK_MAILBOX_ENTITY)), 3)
+
     def test_failed_post_after_core_lost_its_states_is_sent_at_the_next_tick(self) -> None:
         self.publisher.run_pass()
         erika = self.entity(self.erika)
