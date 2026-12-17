@@ -11,6 +11,7 @@ import sqlite3
 from datetime import datetime
 
 from databroker_shield import people
+from databroker_shield.applicability import Entry
 from databroker_shield.ha_state import (
     WORK_MAILBOX,
     CycleOutcome,
@@ -60,7 +61,7 @@ def read_snapshot(
     )
 
 
-def _count(brokers: tuple | NothingToDraft) -> int:
+def _count(brokers: tuple[Entry, ...] | NothingToDraft) -> int:
     return 0 if isinstance(brokers, NothingToDraft) else len(brokers)
 
 

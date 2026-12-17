@@ -33,6 +33,7 @@ import urllib.parse
 from html.parser import HTMLParser
 
 import smoke_core
+from smoke_core import Failure, check, ok
 from databroker_shield import ui_text
 from databroker_shield.imap_client import MailboxFailure
 from databroker_shield.ui_forms import Field, Form
@@ -61,19 +62,6 @@ B_PHONE = "+49 30 7654321"
 REGION = "eu"
 SENSOR_SECONDS = 5
 """R6: a panel change shows in HA within seconds; AE2's bound for a deleted person's sensor."""
-
-
-class Failure(Exception):
-    pass
-
-
-def check(condition: bool, message: str) -> None:
-    if not condition:
-        raise Failure(message)
-
-
-def ok(message: str) -> None:
-    print(f"ok   {message}", flush=True)
 
 
 class Page(HTMLParser):

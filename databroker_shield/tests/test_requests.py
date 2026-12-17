@@ -5,7 +5,6 @@ so its number of drafts is the sum over the applicable brokers of their laws. Fo
 person in ``eu`` only that equals the number of applicable brokers.
 """
 
-import sqlite3
 import tempfile
 import threading
 import unittest
@@ -29,9 +28,9 @@ from databroker_shield.requests import (
 )
 from databroker_shield.sync import PLATFORM_SOURCE, StoredRecord
 from databroker_shield.upstream import RecordKind
+from tests.upstream_fixture import sync_fixture
 
 NOW = datetime(2026, 12, 17, 9, 0, tzinfo=UTC)
-UPSTREAM = Path(__file__).parent / "fixtures" / "upstream" / "new"
 STATUTORY = DraftBasis.STATUTORY
 VOLUNTARY = DraftBasis.VOLUNTARY
 
@@ -193,7 +192,7 @@ class FixtureDraftsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             conn = store.connect(Path(folder) / "fixture.sqlite3")
             try:
-                _sync(conn)
+                sync_fixture(conn, now=NOW)
                 cls.records = store.load_current(conn)
             finally:
                 conn.close()
@@ -253,25 +252,6 @@ class FixtureDraftsTest(unittest.TestCase):
         self.assertEqual({draft.basis for group in drafts.values() for draft in group}, {VOLUNTARY})
 
 
-def _sync(conn: sqlite3.Connection, *, without: str | None = None) -> None:
-    laws = (UPSTREAM / "laws.py").read_bytes()
-    if without is not None:
-        laws = b"".join(
-            line
-            for line in laws.splitlines(keepends=True)
-            if not line.startswith(f"    '{without}': ".encode())
-        )
-    store.sync_upstream(
-        conn,
-        brokers_body=(UPSTREAM / "brokers.json").read_bytes(),
-        more_body=(UPSTREAM / "more_brokers.json").read_bytes(),
-        laws_body=laws,
-        source="dir:fixture",
-        commit_sha=None,
-        now=NOW,
-    )
-
-
 class DraftStoreTestCase(unittest.TestCase):
     """A synced database where owner A has Erika and owner B has Max."""
 
@@ -281,7 +261,7 @@ class DraftStoreTestCase(unittest.TestCase):
         self.path = Path(directory.name) / "test.sqlite3"
         self.conn = store.connect(self.path)
         self.addCleanup(self.conn.close)
-        _sync(self.conn)
+        sync_fixture(self.conn, now=NOW)
         self.records = store.load_current(self.conn)
         self.a = people.parse_ha_user(["user-a"])
         self.b = people.parse_ha_user(["user-b"])
@@ -396,7 +376,7 @@ class CreateDraftsTest(DraftStoreTestCase):
         """Covers R9."""
         self.add_region(self.a, self.erika, "eu")
         self.add_region(self.a, self.erika, "california")
-        _sync(self.conn, without="eu")
+        sync_fixture(self.conn, now=NOW, without="eu")
 
         self.press()
 

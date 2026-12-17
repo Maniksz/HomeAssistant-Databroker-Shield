@@ -7,7 +7,6 @@ address (R2). Nothing in this slice confirms an address, so tests set
 """
 
 import json
-import sqlite3
 import tempfile
 import unittest
 from datetime import UTC, datetime
@@ -31,25 +30,13 @@ from databroker_shield.ha_store import pending_notices, read_snapshot, record_se
 from databroker_shield.matching import FolderRole, MatchKind
 from databroker_shield.people import IdentityStatus
 from databroker_shield.requests import create_owned_drafts
+from tests.upstream_fixture import sync_fixture
 
 NOW = datetime(2026, 12, 17, 9, 0, tzinfo=UTC)
-UPSTREAM = Path(__file__).parent / "fixtures" / "upstream" / "new"
 WORK_ADDRESS = "work.sentinel@example.org"
 ERIKA_ADDRESS = "erika.sentinel@example.org"
 OWNER = "sentinel-user-a"
 DONE = CycleOutcome(started=NOW, sync=SyncWord.OK, scan=ScanWord.DONE, scan_finished=True)
-
-
-def _sync(conn: sqlite3.Connection) -> None:
-    store.sync_upstream(
-        conn,
-        brokers_body=(UPSTREAM / "brokers.json").read_bytes(),
-        more_body=(UPSTREAM / "more_brokers.json").read_bytes(),
-        laws_body=(UPSTREAM / "laws.py").read_bytes(),
-        source="dir:fixture",
-        commit_sha=None,
-        now=NOW,
-    )
 
 
 class HaStoreTestCase(unittest.TestCase):
@@ -60,7 +47,7 @@ class HaStoreTestCase(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.conn = store.connect(Path(directory.name) / "test.sqlite3")
         self.addCleanup(self.conn.close)
-        _sync(self.conn)
+        sync_fixture(self.conn, now=NOW)
         self.a = people.parse_ha_user([OWNER])
         self.erika = self.add_person("Erika Muster", ERIKA_ADDRESS)
 

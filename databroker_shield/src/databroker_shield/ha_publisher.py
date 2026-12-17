@@ -21,7 +21,7 @@ thread, at each wake and at least every 30 seconds.
 import enum
 import sqlite3
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import closing
 from datetime import datetime
 from typing import Protocol, TextIO
@@ -62,7 +62,9 @@ _BUSY = (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
 class Core(Protocol):
     """What the publisher calls on Core; ``core_api.CoreApi`` in production."""
 
-    def post_state(self, entity_id: str, state: str, attributes: object) -> Posted | Failure: ...
+    def post_state(
+        self, entity_id: str, state: str, attributes: Mapping[str, object]
+    ) -> Posted | Failure: ...
     def get_state(self, entity_id: str) -> StateRead | Failure: ...
     def list_states(self) -> StatesListed | Failure: ...
     def delete_state(self, entity_id: str) -> Done | Failure: ...
@@ -77,6 +79,10 @@ class Seen(enum.Enum):
     AVAILABLE = enum.auto()
     UNAVAILABLE = enum.auto()
     REFUSED = enum.auto()
+
+
+_DOWN = (Seen.UNAVAILABLE, Seen.REFUSED)
+"""How HA is seen after a failed call; seeing it answer again sends the pending notices."""
 
 
 class Topic(enum.Enum):
@@ -162,7 +168,7 @@ class Publisher:
             self._saw(failure)
             return
         self._saw_available()
-        if cycles != self._cycles_notified or before in (Seen.UNAVAILABLE, Seen.REFUSED):
+        if cycles != self._cycles_notified or before in _DOWN:
             self._notify()
             self._cycles_notified = cycles
 
@@ -243,9 +249,11 @@ class Publisher:
         ):
             self._say(Topic.NOTIFY, _ENTITY_MISSING)
             return
-        sent = read
-        if isinstance(read, StateRead):
-            sent = self._core.send_message(self._notify_entity, sending.title, sending.message)
+        sent = (
+            self._core.send_message(self._notify_entity, sending.title, sending.message)
+            if isinstance(read, StateRead)
+            else read
+        )
         # Any failure here waits for the next cycle; the next tick finds an outage on its own.
         if not isinstance(sent, Done):
             self._say(
@@ -275,7 +283,7 @@ class Publisher:
         self._seen = seen
 
     def _saw_available(self) -> None:
-        if self._seen in (Seen.UNAVAILABLE, Seen.REFUSED):
+        if self._seen in _DOWN:
             self._write(_ANSWERS_AGAIN)
         self._seen = Seen.AVAILABLE
 

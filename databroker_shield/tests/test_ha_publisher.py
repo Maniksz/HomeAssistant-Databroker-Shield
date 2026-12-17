@@ -38,9 +38,9 @@ from databroker_shield.requests import create_owned_drafts
 from databroker_shield.scan import ScanResult
 from databroker_shield.service import CycleReport, ScanNotRun, StepFailed
 from databroker_shield.settings import NotifyEntity
+from tests.upstream_fixture import sync_fixture
 
 NOW = datetime(2026, 12, 17, 9, 0, tzinfo=UTC)
-UPSTREAM = Path(__file__).parent / "fixtures" / "upstream" / "new"
 # Invented values only: no real mailbox, user or token belongs in the repository.
 WORK_ADDRESS = "work.sentinel@example.org"
 OWNER = "sentinel-user-a"
@@ -127,15 +127,7 @@ class PublisherTestCase(unittest.TestCase):
         self.db = Path(directory.name) / "test.sqlite3"
         self.owner = people.parse_ha_user([OWNER])
         with self.database() as conn:
-            store.sync_upstream(
-                conn,
-                brokers_body=(UPSTREAM / "brokers.json").read_bytes(),
-                more_body=(UPSTREAM / "more_brokers.json").read_bytes(),
-                laws_body=(UPSTREAM / "laws.py").read_bytes(),
-                source="dir:fixture",
-                commit_sha=None,
-                now=NOW,
-            )
+            sync_fixture(conn, now=NOW)
         self.erika = self.add_person("Erika Muster", "eu")
         self.core = FakeCore()
         self.core.states[OTHER] = "on"
