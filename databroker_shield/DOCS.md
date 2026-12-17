@@ -45,6 +45,7 @@ Scan: done
 main: 2 read, 1 matched, 0 skipped
 junk: 1 read, 1 matched, 0 skipped
 new  ca-1461  "33 Mile Radius LLC"  strong  mail.33mileradius.com  main  2026-12-01T08:00:00+00:00 .. 2026-12-01T08:00:00+00:00
+new  ca-1461  "33 Mile Radius LLC"  weak  mail.33mileradius.com  junk  2026-12-02T08:00:00+00:00 .. 2026-12-02T08:00:00+00:00
 Next cycle: 2026-12-18T09:00:05+00:00
 ```
 
@@ -75,6 +76,8 @@ Diese Fehler stoppen die App mit genau einer Zeile und einem Exit-Code ungleich 
 | `error: options file /data/options.json: upstream_repo must have the form owner/name` | Repository nicht in der Form `besitzer/name`. |
 | `error: options file /data/options.json: upstream_ref may contain only letters, digits, '.', '_', '-' and '/'` | Branch, Tag oder Commit mit unzulässigen Zeichen. |
 | `error: options file /data/options.json: mailbox_user is required` (ebenso `mailbox_host`, `mailbox_password`) | Ein Postfach-Feld ist gesetzt, ein nötiges anderes fehlt. |
+| `error: options file /data/options.json: mailbox_host must be a host name without spaces` | Der Servername enthält ein Leerzeichen oder Steuerzeichen. |
+| `error: options file /data/options.json: mailbox_user may contain only printable ASCII characters without spaces` | Der Benutzername enthält Leerzeichen oder Umlaute. |
 | `error: options file /data/options.json: mailbox_password may contain only printable ASCII characters without spaces; enter a Gmail app password without the spaces Google displays` | Das Passwort enthält Leerzeichen oder Umlaute; meist das Gmail-App-Passwort mit Leerzeichen kopiert. |
 | `error: options file /data/options.json: mailbox_address is required when mailbox_user is no email address` | Benutzername ist keine Mailadresse; `mailbox_address` setzen. |
 | `error: options file /data/options.json: mailbox_address must be an email address` | `mailbox_address` ist keine Mailadresse. |
