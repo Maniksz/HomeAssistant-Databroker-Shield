@@ -59,6 +59,10 @@ class CycleReport:
     scan: ScanOutcome
 
 
+def _ignore(report: CycleReport) -> None:
+    """The default ``on_cycle``: nobody listens."""
+
+
 def serve(
     db_path: str,
     options: AppOptions,
@@ -68,12 +72,14 @@ def serve(
     imap_factory: Factory,
     clock: Callable[[], datetime],
     sleep: Callable[[float], None],
+    on_cycle: Callable[[CycleReport], None] = _ignore,
 ) -> NoReturn:
-    """Run a cycle, print its status block, sleep the interval, and repeat."""
+    """Run a cycle, print its status block, hand its report on, sleep the interval, repeat."""
     interval = timedelta(hours=options.interval_hours)
     while True:
         cycle = run_cycle(db_path, options, opener=opener, imap_factory=imap_factory, clock=clock)
         print(status_text(cycle, clock() + interval), end="", file=out)
+        on_cycle(cycle)
         sleep(interval.total_seconds())
 
 

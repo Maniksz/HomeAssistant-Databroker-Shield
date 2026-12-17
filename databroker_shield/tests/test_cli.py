@@ -1,20 +1,26 @@
 """End-to-end tests for the command line, on a temporary database."""
 
 import contextlib
+import dataclasses
 import http.client
+import http.server
 import io
 import json
+import re
 import shutil
 import socket
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
+import urllib.parse
 from datetime import UTC, datetime
 from pathlib import Path
 
 from databroker_shield import people, store, ui_text
 from databroker_shield.cli import main
+from databroker_shield.ha_publisher import NO_TOKEN_LINE
 from tests.imap_fake import (
     Behaviour,
     FakeFolder,
@@ -680,7 +686,9 @@ def _free_port() -> int:
         return probe.getsockname()[1]
 
 
-class ServeCommandTest(CliTestCase):
+class ServeTestCase(CliTestCase):
+    """Helpers for serve; no tests of its own."""
+
     def options(self, **changes) -> str:
         path = self.tmp / "options.json"
         options = {
@@ -704,7 +712,11 @@ class ServeCommandTest(CliTestCase):
         sleep=_stop_sleep,
         opener=None,
         panel_address=LOOPBACK,
+        imap_factory=_no_imap,
+        environ=None,
+        core_base=None,
     ) -> tuple[int, str, str]:
+        """Run serve; without ``environ`` there is no token, so nothing reaches a Core."""
         out, err = io.StringIO(), io.StringIO()
         code = main(
             ["--db", self.db, "serve", "--options", options],
@@ -712,10 +724,12 @@ class ServeCommandTest(CliTestCase):
             err=err,
             opener=opener or _serve_fixture("new"),
             clock=clock,
-            imap_factory=_no_imap,
+            imap_factory=imap_factory,
             sleep=sleep,
             panel_address=panel_address,
             panel_peer="127.0.0.1",
+            environ=environ or {},
+            core_base=core_base or "http://127.0.0.1:1/core/api",
         )
         return code, out.getvalue(), err.getvalue()
 
@@ -731,6 +745,8 @@ class ServeCommandTest(CliTestCase):
         for part in secret.split():
             self.assertNotIn(part, err)
 
+
+class ServeCommandTest(ServeTestCase):
     def test_interval_out_of_range_stops_before_the_database_exists(self) -> None:
         """Covers AE3."""
         options = self.options(interval_hours=0)
@@ -791,7 +807,7 @@ class ServeCommandTest(CliTestCase):
         code, out, err = self.serve(self.options(), clock=clock)
 
         self.assertEqual((code, out), (1, ""))
-        self.assertEqual(err, "error: unexpected RuntimeError; the app stops\n")
+        self.assertEqual(err, f"{NO_TOKEN_LINE}\nerror: unexpected RuntimeError; the app stops\n")
 
     def test_valid_options_run_a_cycle_and_print_its_status_block(self) -> None:
         slept = []
@@ -820,6 +836,7 @@ class ServeCommandTest(CliTestCase):
                 imap_factory=_no_imap_but_refused,
                 sleep=_stop_sleep,
                 panel_address=LOOPBACK,
+                environ={},
             )
 
         lines = out.getvalue().splitlines()
@@ -889,6 +906,293 @@ class ServeCommandTest(CliTestCase):
         self.assertEqual(ended, ["stopped"])
         with self.assertRaises(ConnectionRefusedError):
             socket.create_connection(("127.0.0.1", port), timeout=1).close()
+
+    def test_without_a_token_the_off_line_comes_once_cycles_run_and_the_panel_answers(
+        self,
+    ) -> None:
+        """Covers R17: without SUPERVISOR_TOKEN sensors and notifications are off, nothing else."""
+        port = _free_port()
+        answers = []
+
+        def sleep(seconds: float) -> None:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request("GET", "/", headers={"X-Remote-User-Id": "user-a"})
+                answers.append(conn.getresponse().status)
+            finally:
+                conn.close()
+            if len(answers) == 2:
+                raise Stop
+
+        with self.assertRaises(Stop):
+            self.serve(
+                self.options(),
+                sleep=sleep,
+                panel_address=("127.0.0.1", port),
+                environ={"SUPERVISOR_TOKEN": "  "},
+            )
+
+        self.assertEqual(answers, [200, 200])
+        with contextlib.closing(store.connect(self.db)) as conn:
+            (runs,) = conn.execute("SELECT count(*) FROM sync_run").fetchone()
+        self.assertEqual(runs, 1)
+        self.assertFalse([t for t in threading.enumerate() if t.name == "ha-publisher"])
+
+    def test_without_a_token_the_off_line_is_written_once_before_the_first_cycle(self) -> None:
+        out, err = io.StringIO(), io.StringIO()
+        cycles = []
+
+        def sleep(seconds: float) -> None:
+            cycles.append(err.getvalue())
+            if len(cycles) == 2:
+                raise Stop
+
+        with self.assertRaises(Stop):
+            main(
+                ["--db", self.db, "serve", "--options", self.options()],
+                out=out,
+                err=err,
+                opener=_serve_fixture("new"),
+                clock=lambda: NOW,
+                imap_factory=_no_imap_but_refused,
+                sleep=sleep,
+                panel_address=LOOPBACK,
+                environ={},
+            )
+
+        self.assertEqual(cycles, [f"{NO_TOKEN_LINE}\n"] * 2)
+
+
+TOKEN = "Sentinel-Token-4c1e"
+"""An invented SUPERVISOR_TOKEN: it may travel only in the Authorization header."""
+NOTIFY_ENTITY = "notify.mobile_app_example_phone"
+WORK_SENSOR = "sensor.databroker_shield_work_mailbox"
+PERSON_SENSOR = "sensor.databroker_shield_person_"
+
+
+@dataclasses.dataclass(frozen=True)
+class CoreRequest:
+    method: str
+    path: str
+    headers: list[tuple[str, str]]
+    body: bytes
+
+
+class LoopbackCore(http.server.ThreadingHTTPServer):
+    """Core's REST API under /core/api on loopback: states in memory, every request recorded.
+
+    A post answers 201 for a new entity and 200 for a held one; a wrong token answers 401.
+    """
+
+    daemon_threads = False
+
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), _CoreHandler)
+        self.states: dict[str, dict] = {NOTIFY_ENTITY: {"state": "unknown", "attributes": {}}}
+        self.requests: list[CoreRequest] = []
+        self.lock = threading.Lock()
+
+    def handle_error(self, request, client_address) -> None:
+        """Stay quiet."""
+
+    def recorded(self) -> list[CoreRequest]:
+        with self.lock:
+            return list(self.requests)
+
+    def base(self) -> str:
+        return f"http://127.0.0.1:{self.server_address[1]}/core/api"
+
+
+class _CoreHandler(http.server.BaseHTTPRequestHandler):
+    server: LoopbackCore
+
+    def log_message(self, format, *args) -> None:
+        """No request log on stderr."""
+
+    def _reply(self, status: int, value: object = None) -> None:
+        body = json.dumps(value).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _answer(self) -> None:
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        core = self.server
+        with core.lock:
+            core.requests.append(
+                CoreRequest(self.command, self.path, list(self.headers.items()), body)
+            )
+            if self.headers.get("Authorization") != f"Bearer {TOKEN}":
+                return self._reply(401, {"message": "Unauthorized"})
+            path = self.path.removeprefix("/core/api")
+            entity = urllib.parse.unquote(path.removeprefix("/states/"))
+            if self.command == "GET" and path == "/states":
+                return self._reply(200, [{"entity_id": key} | v for key, v in core.states.items()])
+            if path == "/services/notify/send_message":
+                return self._reply(200, [])
+            if self.command == "POST":
+                created = entity not in core.states
+                core.states[entity] = json.loads(body)
+                return self._reply(201 if created else 200, core.states[entity])
+            if entity not in core.states:
+                return self._reply(404, {"message": "Entity not found."})
+            if self.command == "DELETE":
+                del core.states[entity]
+                return self._reply(200, {"message": "Entity removed."})
+            return self._reply(200, {"entity_id": entity} | core.states[entity])
+
+    do_GET = do_POST = do_DELETE = _answer
+
+
+class ServeWithCoreTest(ServeTestCase):
+    """serve with a token against a loopback Core, a loopback mail server and a live panel."""
+
+    def run_scenario(self) -> dict:
+        """One cycle finds one broker; then A adds Erika in the panel; then serve stops.
+
+        The publisher ticks every 30 seconds, so a Core request that follows a
+        cycle or a panel write within the 10-second deadline came from that wake.
+        """
+        core = LoopbackCore()
+        threading.Thread(target=core.serve_forever, args=(0.01,), daemon=True).start()
+        self.addCleanup(core.server_close)
+        self.addCleanup(core.shutdown)
+        imap = FakeImapServer(_gmail([mail(5)], []), Behaviour()).start()
+        self.addCleanup(imap.stop)
+        options = self.options(mailbox_port=imap.port, notify_entity=NOTIFY_ENTITY)
+        port = _free_port()
+        slept, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        out, err = io.StringIO(), io.StringIO()
+        result: dict = {"responses": [], "out": out, "err": err}
+
+        def sleep(seconds: float) -> None:
+            slept.set()
+            release.wait(30)
+            raise Stop
+
+        def run() -> None:
+            with contextlib.suppress(Stop):
+                main(
+                    ["--db", self.db, "serve", "--options", options],
+                    out=out,
+                    err=err,
+                    opener=_serve_fixture("new"),
+                    clock=lambda: NOW,
+                    imap_factory=plain_imap,
+                    sleep=sleep,
+                    panel_address=("127.0.0.1", port),
+                    panel_peer="127.0.0.1",
+                    environ={"SUPERVISOR_TOKEN": TOKEN},
+                    core_base=core.base(),
+                )
+
+        loop = threading.Thread(target=run)
+        loop.start()
+        self.addCleanup(loop.join, 30)
+        self.assertTrue(slept.wait(30))
+        self.assertTrue(_eventually(lambda: _paths(core, "POST", "/services/")))
+        result["after_cycle"] = core.recorded()
+
+        page = self.panel(port, "GET", "/", result)
+        (token,) = re.findall(
+            r'action="add-person"[^>]*>.*?value="([0-9a-f]{64})"', page, flags=re.S
+        )
+        form = urllib.parse.urlencode(
+            {"csrf": token, "name": "Erika Muster", "email": "erika@example.org"}
+        )
+        self.panel(port, "POST", "/add-person", result, form.encode())
+        self.assertTrue(_eventually(lambda: _paths(core, "POST", f"/states/{PERSON_SENSOR}")))
+
+        release.set()
+        loop.join(30)
+        self.assertFalse(loop.is_alive())
+        result["requests"] = core.recorded()
+        result["states"] = dict(core.states)
+        result["threads"] = [t.name for t in threading.enumerate()]
+        return result
+
+    def panel(self, port: int, method: str, path: str, result: dict, body: bytes = b"") -> str:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            headers = {"X-Remote-User-Id": "user-a"}
+            if body:
+                headers["Content-Type"] = "application/x-www-form-urlencoded"
+            conn.request(method, path, body=body or None, headers=headers)
+            response = conn.getresponse()
+            text = response.read().decode()
+            result["responses"].append(f"{response.status} {response.getheaders()} {text}")
+            return text
+        finally:
+            conn.close()
+
+    def test_publishes_after_the_first_cycle_and_a_panel_write_wakes_the_publisher(self) -> None:
+        """Covers R6, R13 and AE4: the cycle's outcome and its digest reach Core."""
+        result = self.run_scenario()
+
+        self.assertEqual(result["err"].getvalue(), "")
+        after_cycle = [(r.method, r.path.split("/core/api")[1]) for r in result["after_cycle"]]
+        self.assertEqual(after_cycle[0], ("GET", "/states"))
+        self.assertIn(("POST", f"/states/{WORK_SENSOR}"), after_cycle)
+        notify = [r for r in result["requests"] if r.path.endswith("/notify/send_message")]
+        self.assertEqual(len(notify), 1)
+        self.assertEqual(
+            json.loads(notify[0].body),
+            {
+                "entity_id": NOTIFY_ENTITY,
+                "title": "Databroker Shield",
+                "message": "Arbeits-Postfach: 1 neuer Broker",
+            },
+        )
+        work = result["states"][WORK_SENSOR]
+        self.assertEqual(work["state"], "1")
+        self.assertEqual(work["attributes"]["last_cycle"], "2026-12-17T09:00:00+00:00")
+        (person,) = [key for key in result["states"] if key.startswith(PERSON_SENSOR)]
+        self.assertEqual(
+            result["states"][person]["attributes"]["friendly_name"],
+            "Erika Muster: zutreffende Broker",
+        )
+        self.assertNotIn("ha-publisher", result["threads"])
+
+    def test_token_and_password_appear_nowhere_but_the_authorization_header(self) -> None:
+        """Covers AE6, R4 and R17."""
+        result = self.run_scenario()
+
+        shown = [result["out"].getvalue(), result["err"].getvalue(), *result["responses"]]
+        for secret in (TOKEN, SENTINEL):
+            for text in shown:
+                self.assertNotIn(secret, text)
+            for path in self.tmp.glob("test.sqlite3*"):
+                with self.subTest(path=path.name):
+                    self.assertNotIn(secret.encode(), path.read_bytes())
+        self.assertGreater(len(result["requests"]), 3)
+        for request in result["requests"]:
+            with self.subTest(request=f"{request.method} {request.path}"):
+                headers = dict(request.headers)
+                self.assertEqual(headers["Authorization"], f"Bearer {TOKEN}")
+                others = [value for name, value in request.headers if name != "Authorization"]
+                for secret in (TOKEN, SENTINEL, MAILBOX, USER):
+                    self.assertNotIn(secret, request.path)
+                    self.assertNotIn(secret.encode(), request.body)
+                    for value in others:
+                        self.assertNotIn(secret, value)
+
+
+def _paths(core: LoopbackCore, method: str, prefix: str) -> bool:
+    return any(
+        r.method == method and r.path.startswith(f"/core/api{prefix}") for r in core.recorded()
+    )
+
+
+def _eventually(condition, timeout: float = 10.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.01)
+    return condition()
 
 
 def _no_imap_but_refused(host, port):

@@ -204,6 +204,40 @@ class CycleTest(ServiceTestCase):
             ],
         )
 
+    def test_each_cycle_report_goes_to_the_callback_after_its_status_block(self) -> None:
+        """The publisher learns of each cycle right after its status block, before the sleep."""
+        server = self.serve_imap(gmail([mail(5)], []))
+        out = io.StringIO()
+        clock = FakeClock(cycles=2)
+        seen = []
+
+        def on_cycle(report: service.CycleReport) -> None:
+            seen.append((report, out.getvalue().count("Next cycle: "), len(clock.slept)))
+
+        with self.assertRaises(Stop):
+            service.serve(
+                self.db,
+                self.options(server.port),
+                out=out,
+                opener=serve_folder(FIXTURES / "new"),
+                imap_factory=plain_imap,
+                clock=clock,
+                sleep=clock.sleep,
+                on_cycle=on_cycle,
+            )
+
+        (first, printed_first, slept_first), (second, printed_second, slept_second) = seen
+        self.assertEqual((printed_first, slept_first), (1, 0))
+        self.assertEqual((printed_second, slept_second), (2, 1))
+        started = [line for line in out.getvalue().splitlines() if line.startswith("Cycle ")]
+        self.assertEqual(
+            started,
+            [f"Cycle started {report.started.isoformat()}" for report in (first, second)],
+        )
+        self.assertTrue(first.sync.result.applied)
+        self.assertFalse(second.sync.result.applied)
+        self.assertEqual(second.scan.counts[FolderRole.MAIN].read, 1)
+
     def test_sync_reads_the_configured_repository_and_ref(self) -> None:
         options = AppOptions(
             interval_hours=24,

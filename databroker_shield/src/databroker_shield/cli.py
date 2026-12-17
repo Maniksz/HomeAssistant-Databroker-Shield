@@ -8,20 +8,23 @@ it is stopped and returns 1 only when it cannot go on.
 import argparse
 import dataclasses
 import functools
+import os
 import secrets
 import sqlite3
 import sys
 import time
 import urllib.request
-from collections.abc import Callable, Sequence
-from contextlib import closing
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack, closing
 from datetime import UTC, datetime
 from typing import TextIO
 
 from databroker_shield import (
     applicability,
+    core_api,
     evidence,
     fetch,
+    ha_publisher,
     imap_client,
     ingress,
     people,
@@ -32,9 +35,12 @@ from databroker_shield import (
 )
 from databroker_shield.settings import (
     DEFAULT_OPTIONS,
+    AppOptions,
+    Secret,
     SettingsError,
     load_app_options,
     load_options,
+    parse_supervisor_token,
 )
 from databroker_shield.sync import Change, ChangeType
 from databroker_shield.upstream import ParseError, RecordKind
@@ -76,6 +82,9 @@ class _Env:
     sleep: Callable[[float], None]
     panel_address: tuple[str, int]
     panel_peer: str
+    environ: Mapping[str, str]
+    core_base: str
+    """Where Core's REST API answers; the Supervisor's proxy in production."""
 
 
 def main(
@@ -89,6 +98,8 @@ def main(
     sleep: Callable[[float], None] = time.sleep,
     panel_address: tuple[str, int] = PANEL_ADDRESS,
     panel_peer: str = INGRESS_PEER,
+    environ: Mapping[str, str] = os.environ,
+    core_base: str = core_api.DEFAULT_BASE,
 ) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
@@ -103,6 +114,8 @@ def main(
         sleep,
         panel_address,
         panel_peer,
+        environ,
+        core_base,
     )
     if args.command == "serve":
         # Before the shared connection: a cycle opens its own, and serve owns its errors.
@@ -218,10 +231,16 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _serve(args: argparse.Namespace, env: _Env) -> int:
-    """Check options and database once, start the panel, then loop; only a start error ends it."""
+    """Check options and database once, start the panel and the publisher, then loop.
+
+    Only a start error ends it. The token is read once, here; without one the
+    publisher does not start. On the way out the publisher stops before the panel.
+    """
+    token = parse_supervisor_token(env.environ.get("SUPERVISOR_TOKEN"))
     try:
         options = load_app_options(args.options)
         store.connect(args.db).close()
+        publisher = None if token is None else _publisher(token, options, args.db, env)
         panel = ingress.Panel(
             trusted_peer=env.panel_peer,
             open_database=functools.partial(store.connect, args.db),
@@ -230,9 +249,15 @@ def _serve(args: argparse.Namespace, env: _Env) -> int:
             key=secrets.token_bytes(32),
             clock=env.clock,
             err=env.err,
+            on_change=_nothing if publisher is None else publisher.changed,
         )
-        server = ingress.start(env.panel_address, panel)
-        try:
+        with ExitStack() as running:
+            running.callback(ingress.stop, ingress.start(env.panel_address, panel))
+            if publisher is None:
+                print(ha_publisher.NO_TOKEN_LINE, file=env.err)
+            else:
+                publisher.start()
+                running.callback(publisher.stop)
             service.serve(
                 args.db,
                 options,
@@ -241,14 +266,33 @@ def _serve(args: argparse.Namespace, env: _Env) -> int:
                 imap_factory=env.imap_factory,
                 clock=env.clock,
                 sleep=env.sleep,
+                on_cycle=_nothing if publisher is None else publisher.cycle_done,
             )
-        finally:
-            ingress.stop(server)
     except _START_ERRORS as error:
         print(f"error: {error}", file=env.err)
     except Exception as error:  # its text could carry a secret (R10, R12)
         print(f"error: unexpected {type(error).__name__}; the app stops", file=env.err)
     return 1
+
+
+def _publisher(
+    token: Secret, options: AppOptions, db: str, env: _Env
+) -> ha_publisher.PublisherThread:
+    mailbox = options.mailbox
+    return ha_publisher.PublisherThread(
+        ha_publisher.Publisher(
+            core_api.CoreApi(token, base=env.core_base),
+            open_database=functools.partial(store.connect, db),
+            mailbox_address=None if mailbox is None else mailbox.address,
+            notify_entity=options.notify_entity,
+            clock=env.clock,
+            err=env.err,
+        )
+    )
+
+
+def _nothing(*_: object) -> None:
+    """No publisher: nobody listens to panel writes or cycles."""
 
 
 def _sync(args: argparse.Namespace, conn: sqlite3.Connection, env: _Env) -> int:
