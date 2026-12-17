@@ -1,0 +1,243 @@
+"""Every German text of the panel, and the fixed codes that select one.
+
+This module owns the panel's wording, as ``report`` owns the command line's.
+Its texts are plain and unescaped; ``ui_pages`` escapes every text it puts
+into a page. A function here may repeat a value, such as a server name, which
+the page escapes as well.
+"""
+
+from collections.abc import Iterable, Mapping
+from datetime import UTC, datetime
+from enum import Enum, StrEnum
+
+from databroker_shield.imap_client import MailboxFailure
+from databroker_shield.mailbox_check import CheckOutcome, Failed, Ok, Unexpected
+from databroker_shield.matching import FolderRole
+from databroker_shield.people import IdentityKind, IdentityStatus, PostalAddress
+from databroker_shield.ui_forms import Problem
+
+
+class Notice(StrEnum):
+    """What a redirected page reports; the value is the code in its ``done`` query."""
+
+    ADDED = "added"
+    SAVED = "saved"
+    DELETED = "deleted"
+    REMOVED = "removed"
+    UNCHANGED = "unchanged"
+    TEST_RUN = "test-run"
+    BUSY = "busy"
+    COOLING = "cooling"
+    BLOCKED = "blocked"
+
+
+class Banner(StrEnum):
+    """Why an action was not carried out; shown at the top of the page it came from."""
+
+    LAST_CURRENT_EMAIL = "last-current-email"
+    BUSY = "busy"
+
+
+class FixedPage(Enum):
+    """A page that shows no data: the same bytes for every user and request."""
+
+    NO_USER = "no-user"
+    FORBIDDEN = "forbidden"
+    NOT_FOUND = "not-found"
+    ERROR = "error"
+    RETRY = "retry"
+    BAD_REQUEST = "bad-request"
+
+
+APP_NAME = "Databroker Shield"
+NAV_PERSONS = "Personen"
+NAV_MAILBOX = "Postfach"
+BACK_TO_OVERVIEW = "Zur Übersicht"
+REQUIRED_MARK = "*"
+
+
+def title(heading: str) -> str:
+    return f"{heading} – {APP_NAME}"
+
+
+BUSY = "Gerade beschäftigt, bitte erneut senden."
+
+FIXED_PAGES: Mapping[FixedPage, tuple[str, str]] = {
+    FixedPage.NO_USER: (
+        "Kein Home-Assistant-Nutzer",
+        "Diese Seite ist nur über die Seitenleiste von Home Assistant erreichbar.",
+    ),
+    FixedPage.FORBIDDEN: (
+        "Formular abgelaufen",
+        "Das Formular ist ungültig oder veraltet, etwa nach einem Neustart der App."
+        " Bitte lade die Seite neu und sende das Formular erneut.",
+    ),
+    FixedPage.NOT_FOUND: ("Nicht gefunden", "Diese Seite oder dieser Eintrag existiert nicht."),
+    FixedPage.ERROR: (
+        "Unerwarteter Fehler",
+        "Die Anfrage konnte nicht bearbeitet werden. Bitte versuche es später erneut.",
+    ),
+    FixedPage.RETRY: (
+        "Gerade beschäftigt, bitte erneut senden",
+        "Die Datenbank ist gerade belegt. Bitte lade die Seite neu oder sende erneut.",
+    ),
+    FixedPage.BAD_REQUEST: ("Ungültige Anfrage", "Diese Anfrage kann die App nicht bearbeiten."),
+}
+"""Heading and text of each fixed page."""
+
+NOTICES: Mapping[Notice, str] = {
+    Notice.ADDED: "Hinzugefügt.",
+    Notice.SAVED: "Gespeichert.",
+    Notice.DELETED: "Gelöscht.",
+    Notice.REMOVED: "Entfernt.",
+    Notice.UNCHANGED: "War schon vorhanden; nichts geändert.",
+    Notice.TEST_RUN: "Test ausgeführt; das Ergebnis steht unten.",
+    Notice.BUSY: "Gerade läuft schon ein Test. Bitte lade die Seite gleich neu.",
+    Notice.COOLING: (
+        "Der letzte Test ist weniger als 60 Sekunden her. Bitte warte kurz und teste erneut."
+    ),
+    Notice.BLOCKED: "Kein weiterer Test bis zum Neustart der App.",
+}
+
+BANNERS: Mapping[Banner, str] = {
+    Banner.LAST_CURRENT_EMAIL: (
+        "Eine Person behält mindestens eine aktuelle Mail-Adresse."
+        " Füge erst eine weitere hinzu oder lösche die ganze Person."
+    ),
+    Banner.BUSY: BUSY,
+}
+
+# Overview
+PERSONS_HEADING = "Personen"
+NO_PERSONS = "Noch keine Person angelegt."
+ADD_PERSON_HEADING = "Person hinzufügen"
+NAME_LABEL = "Name"
+FIRST_EMAIL_HINT = "Wird unbestätigt gespeichert – noch nicht geschützt."
+ADD_BUTTON = "Hinzufügen"
+
+# Person page
+KIND_HEADINGS: Mapping[IdentityKind, str] = {
+    IdentityKind.EMAIL: "Mail-Adressen",
+    IdentityKind.PHONE: "Telefonnummern",
+    IdentityKind.POSTAL_ADDRESS: "Postanschriften",
+}
+KIND_ADD_HEADINGS: Mapping[IdentityKind, str] = {
+    IdentityKind.EMAIL: "Mail-Adresse hinzufügen",
+    IdentityKind.PHONE: "Telefonnummer hinzufügen",
+    IdentityKind.POSTAL_ADDRESS: "Postanschrift hinzufügen",
+}
+NONE_YET = "Noch keine."
+STATUS_LEGEND = "Status"
+STATUSES: Mapping[IdentityStatus, str] = {
+    IdentityStatus.CURRENT: "aktuell",
+    IdentityStatus.FORMER: "früher",
+}
+MARK_AS: Mapping[IdentityStatus, str] = {
+    IdentityStatus.CURRENT: "Als aktuell markieren",
+    IdentityStatus.FORMER: "Als früher markieren",
+}
+UNCONFIRMED = "unbestätigt – noch nicht geschützt"
+DELETE_BUTTON = "Löschen"
+EMAIL_LABEL = "Mail-Adresse"
+PHONE_LABEL = "Telefonnummer"
+PHONE_HINT = "International, beginnend mit +."
+STREET_LABEL = "Straße und Hausnummer"
+POSTAL_CODE_LABEL = "Postleitzahl"
+CITY_LABEL = "Ort"
+COUNTRY_LABEL = "Land"
+COUNTRY_HINT = "Zweistelliger Ländercode, etwa DE oder US."
+
+REGIONS_HEADING = "Regionen"
+NO_REGIONS = "Noch keine Region gewählt."
+REGION_LABEL = "Region"
+REGION_PLACEHOLDER = "Region wählen"
+NOT_BUILT_OUT = " – noch keine Anträge (Erstausbau EU/USA)"
+NOT_LISTED = "nicht mehr gelistet"
+REMOVE_BUTTON = "Entfernen"
+REGIONS_AFTER_SYNC = (
+    "Regionen stehen nach der ersten erfolgreichen Synchronisierung der Broker-Liste zur Wahl."
+)
+
+DELETE_PERSON_HEADING = "Person löschen"
+DELETE_PERSON_TEXT = (
+    "Löscht die Person mit allen Mail-Adressen, Telefonnummern, Postanschriften und Regionen."
+    " Frühere Backups enthalten die Daten weiterhin."
+)
+DELETE_PERSON_CONFIRM = "Ja, diese Person endgültig löschen"
+DELETE_PERSON_BUTTON = "Person löschen"
+
+PROBLEMS: Mapping[Problem, str] = {
+    Problem.REQUIRED: "Bitte ausfüllen.",
+    Problem.TOO_LONG: "Höchstens {limit} Zeichen.",
+    Problem.INVALID: "Ungültige Eingabe.",
+    Problem.NOT_LISTED: "Diese Region ist nicht gelistet.",
+}
+
+
+def problem_text(problem: Problem, limit: int | None) -> str:
+    return PROBLEMS[problem].format(limit=limit)
+
+
+def postal_line(address: PostalAddress) -> str:
+    return f"{address.street}, {address.postal_code} {address.city}, {address.country}"
+
+
+# Mailbox page
+MAILBOX_HEADING = "Postfach"
+SETTINGS_HEADING = "Einstellungen"
+SETTINGS_FROM_START = "Status und Test nutzen die Einstellungen vom letzten Start der App."
+NOT_CONFIGURED = "Postfach: nicht eingerichtet"
+CONFIGURE_HINT = (
+    "Trage das Postfach im Tab „Konfiguration“ der App ein und starte die App danach neu."
+)
+SERVER_LABEL = "Server"
+PORT_LABEL = "Port"
+TEST_HEADING = "Verbindungstest"
+TEST_EXPLAINED = (
+    "Der Test verbindet sich per TLS, meldet sich an, listet die Ordner und meldet sich ab."
+    " Er liest und sendet keine Mail."
+)
+TEST_BUTTON = "Verbindung testen"
+NO_TEST_YET = "Letzter Test: noch kein Test"
+BLOCKED_UNTIL_RESTART = (
+    "Bis zum nächsten Start der App läuft kein weiterer Test, damit der Mailserver"
+    " das Konto nicht sperrt. Prüfe das App-Passwort im Tab „Konfiguration“."
+)
+
+FAILURES: Mapping[MailboxFailure, str] = {
+    MailboxFailure.CONNECT: "Keine Verbindung zum Mailserver möglich",
+    MailboxFailure.TLS: "TLS-Prüfung des Mailservers fehlgeschlagen",
+    MailboxFailure.LOGIN: "Anmeldung vom Mailserver abgelehnt",
+    MailboxFailure.LOST: "Verbindung zum Mailserver abgebrochen",
+    MailboxFailure.PROTOCOL: "Unerwartete Antwort vom Mailserver",
+}
+FOLDER_ROLES: Mapping[FolderRole, str] = {
+    FolderRole.MAIN: "Hauptordner",
+    FolderRole.JUNK: "Spam-Ordner",
+}
+
+
+def moment(at: datetime) -> str:
+    return at.astimezone(UTC).strftime("%d.%m.%Y, %H:%M:%S UTC")
+
+
+def last_test(at: datetime) -> str:
+    return f"Letzter Test: {moment(at)}"
+
+
+def next_test(at: datetime) -> str:
+    return f"Nächster Test frühestens um {moment(at)}."
+
+
+def outcome_text(outcome: CheckOutcome) -> str:
+    match outcome:
+        case Ok(roles=roles):
+            return f"Verbindung erfolgreich. Gefundene Ordner: {_roles(roles)}."
+        case Failed(category=category):
+            return f"{FAILURES[category]}."
+        case Unexpected(name=name):
+            return f"Unerwarteter Fehler: {name}."
+
+
+def _roles(roles: Iterable[FolderRole]) -> str:
+    return ", ".join(FOLDER_ROLES[role] for role in roles) or "keine"

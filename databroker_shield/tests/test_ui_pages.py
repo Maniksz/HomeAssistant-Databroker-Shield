@@ -1,0 +1,1384 @@
+"""Tests for the panel's pages: rendering every view to escaped, script-free HTML."""
+
+import importlib.resources
+import re
+import unittest
+from datetime import UTC, datetime, timedelta, timezone
+from html.parser import HTMLParser
+
+from databroker_shield import ui_pages
+from databroker_shield.imap_client import MailboxFailure
+from databroker_shield.mailbox_check import Failed, LastCheck, Ok, Unexpected
+from databroker_shield.matching import FolderRole
+from databroker_shield.people import (
+    Email,
+    HaUser,
+    IdentityStatus,
+    ListedPlace,
+    Person,
+    PersonRegion,
+    Phone,
+    PostalAddress,
+    StoredIdentity,
+)
+from databroker_shield.settings import MailboxSettings, Secret
+from databroker_shield.ui_forms import Field, FieldError, Form, FormErrors, Problem, mint_token
+from databroker_shield.ui_text import Banner, FixedPage, Notice
+
+_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
+
+
+class _Element:
+    def __init__(self, tag: str, attrs: dict[str, str | None], raw_tag: str) -> None:
+        self.tag = tag
+        self.raw_tag = raw_tag
+        """The tag name as written in the page; ``tag`` is lowercased by the parser."""
+        self.attrs = attrs
+        self.text = ""
+
+
+class Parsed(HTMLParser):
+    """A page's elements in document order, its visible text, and its forms."""
+
+    def __init__(self, page: bytes) -> None:
+        super().__init__(convert_charrefs=True)
+        self.elements: list[_Element] = []
+        self.forms: list[ParsedForm] = []
+        self.text = ""
+        self._open: list[_Element] = []
+        self._form: ParsedForm | None = None
+        self.feed(page.decode("utf-8"))
+        self.close()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        raw = re.match(r"<([^\s/>]+)", self.get_starttag_text() or "")
+        element = _Element(tag, dict(attrs), raw[1] if raw else "")
+        self.elements.append(element)
+        if tag == "form":
+            self._form = ParsedForm(element)
+            self.forms.append(self._form)
+        elif self._form is not None:
+            self._form.elements.append(element)
+        if tag not in {"input", "meta", "link", "br"}:
+            self._open.append(element)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "form":
+            self._form = None
+        if self._open and self._open[-1].tag == tag:
+            self._open.pop()
+
+    def handle_data(self, data: str) -> None:
+        self.text += data
+        for element in self._open:
+            element.text += data
+        if self._form is not None:
+            self._form.text += data
+
+    def by_tag(self, tag: str) -> list[_Element]:
+        return [element for element in self.elements if element.tag == tag]
+
+    def by_class(self, name: str) -> list[_Element]:
+        return [
+            element
+            for element in self.elements
+            if name in (element.attrs.get("class") or "").split()
+        ]
+
+    def form(self, action: str, **hidden: str) -> ParsedForm:
+        """The one form posting to ``action`` whose hidden fields hold ``hidden``."""
+        found = [
+            form
+            for form in self.forms
+            if form.attrs.get("action") == action
+            and all(form.value(name) == value for name, value in hidden.items())
+        ]
+        if len(found) != 1:
+            raise AssertionError(f"{len(found)} forms post to {action} with {hidden}")
+        return found[0]
+
+
+class ParsedForm:
+    def __init__(self, element: _Element) -> None:
+        self.attrs = element.attrs
+        self.elements: list[_Element] = []
+        self.text = ""
+
+    def fields(self, name: str) -> list[_Element]:
+        return [
+            element
+            for element in self.elements
+            if element.tag in {"input", "select", "button"} and element.attrs.get("name") == name
+        ]
+
+    def field(self, name: str) -> _Element:
+        (element,) = self.fields(name)
+        return element
+
+    def value(self, name: str) -> str | None:
+        fields = self.fields(name)
+        return fields[0].attrs.get("value") if len(fields) == 1 else None
+
+    def by_tag(self, tag: str, **attrs: str) -> list[_Element]:
+        return [
+            element
+            for element in self.elements
+            if element.tag == tag
+            and all(element.attrs.get(name) == value for name, value in attrs.items())
+        ]
+
+    def after(self, element: _Element) -> _Element:
+        """The element that starts right after ``element`` in this form."""
+        return self.elements[self.elements.index(element) + 1]
+
+
+FIXED_PAGES = tuple(FixedPage)
+KEY = b"k" * 32
+USER = HaUser(id="user-a")
+TOKENS = {form: mint_token(KEY, USER, form) for form in Form}
+"""The tokens every rendered form must carry; pages get theirs from ``form_tokens``."""
+ERIKA_MAIL = StoredIdentity(
+    id=11,
+    value=Email(address="erika@example.org"),
+    status=IdentityStatus.CURRENT,
+    verified_at=None,
+)
+OLD_PHONE = StoredIdentity(
+    id=12, value=Phone(number="+15550100123"), status=IdentityStatus.FORMER, verified_at=None
+)
+HOME = StoredIdentity(
+    id=13,
+    value=PostalAddress(
+        street="Musterweg 1", postal_code="12345", city="Musterstadt", country="DE"
+    ),
+    status=IdentityStatus.CURRENT,
+    verified_at=None,
+)
+
+
+def person(**changes: object) -> Person:
+    fields: dict[str, object] = {
+        "id": 7,
+        "display_name": "Erika Muster",
+        "owner": USER,
+        "identities": (ERIKA_MAIL, OLD_PHONE, HOME),
+        "regions": (),
+    }
+    fields.update(changes)
+    return Person(**fields)  # type: ignore[arg-type]
+
+
+PLACES = (
+    ListedPlace(code="eu", label="European Union", first_buildout=True),
+    ListedPlace(code="california", label="California", first_buildout=True),
+    ListedPlace(code="brazil", label="Brazil", first_buildout=False),
+    ListedPlace(code="us_other", label="Other US states", first_buildout=True),
+)
+
+
+def person_page(**changes: object) -> bytes:
+    view = {"tokens": ui_pages.form_tokens(KEY, USER), "person": person(), "places": PLACES}
+    view.update(changes)
+    return ui_pages.person_page(ui_pages.PersonView(**view))  # type: ignore[arg-type]
+
+
+MAILBOX = MailboxSettings(
+    host="imap.example.org",
+    port=993,
+    user="sentinel-user@example.org",
+    password=Secret("sentinel-password-81f3"),
+    address="sentinel-address@example.org",
+)
+AT = datetime(2026, 12, 17, 10, 15, 3, tzinfo=UTC)
+
+
+def mailbox_page(**changes: object) -> bytes:
+    view: dict[str, object] = {
+        "tokens": ui_pages.form_tokens(KEY, USER),
+        "mailbox": MAILBOX,
+        "last": None,
+    }
+    view.update(changes)
+    return ui_pages.mailbox_page(ui_pages.MailboxView(**view))  # type: ignore[arg-type]
+
+
+def overview(**changes: object) -> bytes:
+    fields: dict[str, object] = {"tokens": ui_pages.form_tokens(KEY, USER), "persons": ()}
+    fields.update(changes)
+    return ui_pages.overview_page(ui_pages.OverviewView(**fields))  # type: ignore[arg-type]
+
+
+class FixedPageTest(unittest.TestCase):
+    def test_document_skeleton(self) -> None:
+        self.assertEqual(
+            ui_pages.fixed_page(FixedPage.NOT_FOUND),
+            (
+                "<!DOCTYPE html>\n"
+                '<html lang="de"><head><meta charset="utf-8">'
+                '<meta name="viewport" content="width=device-width, initial-scale=1">'
+                "<title>Nicht gefunden – Databroker Shield</title>"
+                '<link rel="stylesheet" href="style.css"></head>'
+                '<body><header class="top"><a class="brand" href="./">Databroker Shield</a>'
+                '<nav><a href="./">Personen</a><a href="mailbox">Postfach</a></nav></header>'
+                "<main><h1>Nicht gefunden</h1>"
+                '<p class="card">Diese Seite oder dieser Eintrag existiert nicht.</p>'
+                '<p><a href="./">Zur Übersicht</a></p></main></body></html>\n'
+            ).encode(),
+        )
+
+    def test_every_fixed_page_links_back_to_the_overview(self) -> None:
+        for page in FIXED_PAGES:
+            with self.subTest(page=page):
+                parsed = Parsed(ui_pages.fixed_page(page))
+                main_links = [a.attrs.get("href") for a in parsed.by_tag("a")]
+                self.assertEqual(main_links[-1], "./")
+                self.assertEqual(parsed.by_tag("a")[-1].text, "Zur Übersicht")
+
+    def test_fixed_pages_say_what_happened(self) -> None:
+        cases = {
+            FixedPage.NO_USER: "Kein Home-Assistant-Nutzer",
+            FixedPage.FORBIDDEN: "Formular abgelaufen",
+            FixedPage.NOT_FOUND: "Nicht gefunden",
+            FixedPage.ERROR: "Unerwarteter Fehler",
+            FixedPage.RETRY: "Gerade beschäftigt, bitte erneut senden",
+            FixedPage.BAD_REQUEST: "Ungültige Anfrage",
+        }
+        self.assertEqual(set(cases), set(FixedPage))
+        for page, heading in cases.items():
+            with self.subTest(page=page):
+                (h1,) = Parsed(ui_pages.fixed_page(page)).by_tag("h1")
+                self.assertEqual(h1.text, heading)
+
+    def test_forbidden_page_asks_to_reload_and_send_again_without_a_form(self) -> None:
+        parsed = Parsed(ui_pages.fixed_page(FixedPage.FORBIDDEN))
+
+        self.assertIn("Bitte lade die Seite neu und sende das Formular erneut.", parsed.text)
+        self.assertEqual(parsed.forms, [])
+        self.assertEqual(parsed.by_tag("input"), [])
+
+    def test_no_user_page_holds_no_form(self) -> None:
+        parsed = Parsed(ui_pages.fixed_page(FixedPage.NO_USER))
+
+        self.assertIn("Seitenleiste von Home Assistant", parsed.text)
+        self.assertEqual(parsed.forms, [])
+
+
+class ParseNoticeTest(unittest.TestCase):
+    def test_every_notice_code_parses_to_its_notice(self) -> None:
+        for notice in Notice:
+            with self.subTest(notice=notice):
+                self.assertIs(ui_pages.parse_notice(notice.value), notice)
+
+    def test_unknown_or_missing_code_is_no_notice(self) -> None:
+        for code in (None, "", "ADDED", "added ", "<b>", "erika@example.org"):
+            with self.subTest(code=code):
+                self.assertIsNone(ui_pages.parse_notice(code))
+
+    def test_notice_codes_are_fixed(self) -> None:
+        self.assertEqual(
+            [notice.value for notice in Notice],
+            [
+                "added",
+                "saved",
+                "deleted",
+                "removed",
+                "unchanged",
+                "test-run",
+                "busy",
+                "cooling",
+                "blocked",
+            ],
+        )
+
+
+class FormTokensTest(unittest.TestCase):
+    def test_every_form_has_the_token_minted_for_the_user(self) -> None:
+        self.assertEqual(ui_pages.form_tokens(KEY, USER), TOKENS)
+
+    def test_tokens_differ_per_form_user_and_key(self) -> None:
+        tokens = ui_pages.form_tokens(KEY, USER)
+        self.assertEqual(len(set(tokens.values())), len(Form))
+        self.assertNotEqual(ui_pages.form_tokens(KEY, HaUser(id="user-b")), tokens)
+        self.assertNotEqual(ui_pages.form_tokens(b"j" * 32, USER), tokens)
+
+
+class OverviewPageTest(unittest.TestCase):
+    def test_no_person_shows_the_add_form_and_no_list(self) -> None:
+        parsed = Parsed(overview())
+
+        self.assertEqual(parsed.by_tag("ul"), [])
+        self.assertIn("Noch keine Person angelegt.", parsed.text)
+        form = parsed.form("add-person")
+        self.assertEqual(form.attrs["method"], "post")
+        self.assertEqual(
+            form.field("csrf").attrs,
+            {"type": "hidden", "name": "csrf", "value": TOKENS[Form.ADD_PERSON]},
+        )
+        self.assertEqual(
+            form.field("name").attrs,
+            {
+                "id": "add-person-name",
+                "type": "text",
+                "name": "name",
+                "maxlength": "120",
+                "required": None,
+            },
+        )
+        self.assertEqual(
+            form.field("email").attrs,
+            {
+                "id": "add-person-email",
+                "type": "text",
+                "name": "email",
+                "inputmode": "email",
+                "required": None,
+            },
+        )
+        labels = {label.attrs["for"]: label.text for label in parsed.by_tag("label")}
+        self.assertEqual(
+            labels, {"add-person-name": "Name *", "add-person-email": "Mail-Adresse *"}
+        )
+        (button,) = form.by_tag("button")
+        self.assertEqual((button.attrs, button.text), ({"class": "button"}, "Hinzufügen"))
+        self.assertIn("Wird unbestätigt gespeichert – noch nicht geschützt.", form.text)
+
+    def test_persons_are_listed_with_a_link_each(self) -> None:
+        second = person(id=9, display_name="Max Muster")
+        parsed = Parsed(overview(persons=(person(), second)))
+
+        (listing,) = parsed.by_tag("ul")
+        self.assertEqual(listing.attrs, {"class": "card list"})
+        self.assertEqual([li.attrs for li in parsed.by_tag("li")], [{"class": "item"}] * 2)
+        links = [(a.attrs["href"], a.text) for a in parsed.by_tag("a")[3:]]
+        self.assertEqual(links, [("person?id=7", "Erika Muster"), ("person?id=9", "Max Muster")])
+        self.assertNotIn("Noch keine Person angelegt.", parsed.text)
+
+    def test_person_name_is_escaped(self) -> None:
+        page = overview(persons=(person(display_name="<script>alert(1)</script>"),))
+
+        self.assertNotIn(b"<script>alert(1)", page)
+        self.assertIn(b"&lt;script&gt;alert(1)&lt;/script&gt;", page)
+
+    def test_refused_form_shows_the_posted_values_and_errors_next_to_their_fields(self) -> None:
+        refill = FormErrors(
+            form=Form.ADD_PERSON,
+            person_id=None,
+            values={"name": 'Erika "<b>"', "email": "erika<at>example.org"},
+            errors={
+                Field.NAME: FieldError(problem=Problem.TOO_LONG),
+                Field.EMAIL: FieldError(
+                    problem=Problem.INVALID,
+                    detail="email address 'erika<at>example.org' needs exactly one @",
+                ),
+            },
+        )
+        page = overview(refill=refill)
+        parsed = Parsed(page)
+
+        form = parsed.form("add-person")
+        self.assertEqual(form.field("name").attrs["value"], 'Erika "<b>"')
+        self.assertEqual(form.field("name").attrs["aria-invalid"], "true")
+        self.assertEqual(form.field("name").attrs["aria-describedby"], "add-person-name-error")
+        self.assertEqual(form.field("email").attrs["value"], "erika<at>example.org")
+        errors = {e.attrs["id"]: e.text for e in parsed.by_class("field-error")}
+        self.assertEqual(
+            errors,
+            {
+                "add-person-name-error": "Höchstens 120 Zeichen.",
+                "add-person-email-error": (
+                    "Ungültige Eingabe. email address 'erika<at>example.org' needs exactly one @"
+                ),
+            },
+        )
+        (detail,) = form.by_tag("span", lang="en")
+        self.assertEqual(detail.text, "email address 'erika<at>example.org' needs exactly one @")
+        self.assertNotIn(b"<at>", page)
+        self.assertNotIn(b'"<b>"', page)
+        self.assertIn(b"&#x27;erika&lt;at&gt;example.org&#x27;", page)
+        self.assertEqual(form.after(form.field("name")).attrs.get("class"), "field-error")
+        self.assertEqual(form.after(form.field("email")).attrs.get("class"), "field-error")
+
+    def test_busy_banner_keeps_the_posted_values(self) -> None:
+        refill = FormErrors(
+            form=Form.ADD_PERSON,
+            person_id=None,
+            values={"name": "Erika Muster", "email": "erika@example.org"},
+            errors={},
+        )
+        parsed = Parsed(overview(refill=refill, banner=Banner.BUSY))
+
+        (banner,) = parsed.by_class("banner")
+        self.assertEqual(
+            (banner.attrs["role"], banner.text),
+            ("alert", "Gerade beschäftigt, bitte erneut senden."),
+        )
+        form = parsed.form("add-person")
+        self.assertEqual(form.field("name").attrs["value"], "Erika Muster")
+        self.assertEqual(form.field("email").attrs["value"], "erika@example.org")
+        self.assertNotIn("aria-invalid", form.field("name").attrs)
+        self.assertEqual(parsed.by_class("field-error"), [])
+
+    def test_notice_is_shown_as_status(self) -> None:
+        parsed = Parsed(overview(notice=Notice.DELETED))
+
+        (notice,) = parsed.by_class("notice")
+        self.assertEqual((notice.attrs["role"], notice.text), ("status", "Gelöscht."))
+        self.assertEqual(parsed.by_class("banner"), [])
+
+
+class PersonPageTest(unittest.TestCase):
+    def test_identities_show_their_kind_status_and_confirmation(self) -> None:
+        parsed = Parsed(person_page())
+
+        self.assertEqual(parsed.by_tag("h1")[0].text, "Erika Muster")
+        items = [item.text for item in parsed.by_class("identity")]
+        self.assertEqual(
+            items,
+            [
+                "erika@example.orgaktuellunbestätigt – noch nicht geschützt"
+                "Als früher markierenLöschen",
+                "+15550100123früherAls aktuell markierenLöschen",
+                "Musterweg 1, 12345 Musterstadt, DEaktuellAls früher markierenLöschen",
+            ],
+        )
+        headings = [h2.text for h2 in parsed.by_tag("h2")]
+        self.assertEqual(
+            headings,
+            ["Mail-Adressen", "Telefonnummern", "Postanschriften", "Regionen", "Person löschen"],
+        )
+
+    def test_confirmed_mail_shows_no_unconfirmed_hint(self) -> None:
+        confirmed = StoredIdentity(
+            id=11,
+            value=Email(address="erika@example.org"),
+            status=IdentityStatus.CURRENT,
+            verified_at="2026-12-01T10:00:00+00:00",
+        )
+        parsed = Parsed(person_page(person=person(identities=(confirmed,))))
+
+        (item,) = parsed.by_class("identity")
+        self.assertEqual(item.text, "erika@example.orgaktuellAls früher markierenLöschen")
+
+    def test_kind_without_identity_says_none_yet(self) -> None:
+        parsed = Parsed(person_page(person=person(identities=(ERIKA_MAIL,))))
+
+        self.assertEqual([p.text for p in parsed.by_class("empty")][:2], ["Noch keine."] * 2)
+
+    def test_each_identity_has_a_status_and_a_delete_form(self) -> None:
+        parsed = Parsed(person_page())
+
+        for identity, other in ((11, "former"), (12, "current"), (13, "former")):
+            with self.subTest(identity=identity):
+                status = parsed.form("set-identity-status", identity=str(identity))
+                self.assertEqual(status.attrs["method"], "post")
+                self.assertEqual(status.value("person"), "7")
+                self.assertEqual(status.value("status"), other)
+                self.assertEqual(status.value("csrf"), TOKENS[Form.SET_IDENTITY_STATUS])
+                (button,) = status.by_tag("button")
+                self.assertEqual(button.attrs, {"class": "button secondary"})
+                delete = parsed.form("delete-identity", identity=str(identity))
+                self.assertEqual(delete.value("person"), "7")
+                self.assertEqual(delete.value("csrf"), TOKENS[Form.DELETE_IDENTITY])
+                (button,) = delete.by_tag("button")
+                self.assertEqual(
+                    (button.attrs, button.text), ({"class": "button danger"}, "Löschen")
+                )
+
+    def test_one_add_form_per_kind_with_its_fields(self) -> None:
+        parsed = Parsed(person_page())
+        cases = {
+            "email": {"email": ("Mail-Adresse *", None)},
+            "phone": {"phone": ("Telefonnummer *", None)},
+            "postal_address": {
+                "street": ("Straße und Hausnummer *", "200"),
+                "postal_code": ("Postleitzahl *", "20"),
+                "city": ("Ort *", "200"),
+                "country": ("Land *", None),
+            },
+        }
+        labels = {label.attrs["for"]: label.text for label in parsed.by_tag("label")}
+        for kind, fields in cases.items():
+            with self.subTest(kind=kind):
+                form = parsed.form("add-identity", kind=kind)
+                self.assertEqual(form.attrs["method"], "post")
+                self.assertEqual(form.value("person"), "7")
+                self.assertEqual(form.value("csrf"), TOKENS[Form.ADD_IDENTITY])
+                texts = [e for e in form.elements if e.tag == "input" and e.attrs["type"] == "text"]
+                self.assertEqual([e.attrs["name"] for e in texts], list(fields))
+                for element in texts:
+                    label, maxlength = fields[element.attrs["name"]]
+                    self.assertEqual(labels[element.attrs["id"]], label)
+                    self.assertEqual(element.attrs.get("maxlength"), maxlength)
+                    self.assertIn("required", element.attrs)
+                    self.assertNotIn("value", element.attrs)
+                radios = form.fields("status")
+                self.assertEqual(
+                    [(r.attrs["type"], r.attrs["value"], "checked" in r.attrs) for r in radios],
+                    [("radio", "current", True), ("radio", "former", False)],
+                )
+                self.assertEqual([labels[r.attrs["id"]] for r in radios], [" aktuell", " früher"])
+                (legend,) = form.by_tag("legend")
+                self.assertEqual(legend.text, "Status")
+        hints = {
+            kind: [p.text for p in parsed.form("add-identity", kind=kind).by_tag("p")]
+            for kind in cases
+        }
+        self.assertEqual(
+            hints,
+            {
+                "email": ["Wird unbestätigt gespeichert – noch nicht geschützt."],
+                "phone": ["International, beginnend mit +."],
+                "postal_address": ["Zweistelliger Ländercode, etwa DE oder US."],
+            },
+        )
+        modes = {
+            name: parsed.form("add-identity", kind=name).field(name).attrs["inputmode"]
+            for name in ("email", "phone")
+        }
+        self.assertEqual(modes, {"email": "email", "phone": "tel"})
+        self.assertEqual(
+            [h3.text for h3 in parsed.by_tag("h3")],
+            ["Mail-Adresse hinzufügen", "Telefonnummer hinzufügen", "Postanschrift hinzufügen"],
+        )
+
+    def test_refused_identity_refills_only_its_own_kind_and_escapes_the_message(self) -> None:
+        detail = "email address 'x\"<i>' needs exactly one @ and no spaces"
+        refill = FormErrors(
+            form=Form.ADD_IDENTITY,
+            person_id=7,
+            values={"person": "7", "kind": "email", "status": "former", "email": 'x"<i>'},
+            errors={Field.EMAIL: FieldError(problem=Problem.INVALID, detail=detail)},
+        )
+        page = person_page(refill=refill)
+        parsed = Parsed(page)
+
+        email = parsed.form("add-identity", kind="email")
+        self.assertEqual(email.field("email").attrs["value"], 'x"<i>')
+        self.assertEqual(email.after(email.field("email")).text, f"Ungültige Eingabe. {detail}")
+        self.assertEqual(
+            [r.attrs["value"] for r in email.fields("status") if "checked" in r.attrs], ["former"]
+        )
+        phone = parsed.form("add-identity", kind="phone")
+        self.assertNotIn("value", phone.field("phone").attrs)
+        self.assertEqual(
+            [r.attrs["value"] for r in phone.fields("status") if "checked" in r.attrs], ["current"]
+        )
+        self.assertEqual(len(parsed.by_class("field-error")), 1)
+        self.assertNotIn(b"<i>", page)
+        self.assertIn(b"&#x27;x&quot;&lt;i&gt;&#x27;", page)
+
+    def test_postal_parts_too_long_name_their_limit(self) -> None:
+        refill = FormErrors(
+            form=Form.ADD_IDENTITY,
+            person_id=7,
+            values={"person": "7", "kind": "postal_address", "status": "bogus", "street": "x"},
+            errors={
+                Field.STREET: FieldError(problem=Problem.TOO_LONG),
+                Field.POSTAL_CODE: FieldError(problem=Problem.TOO_LONG),
+                Field.COUNTRY: FieldError(problem=Problem.REQUIRED),
+            },
+        )
+        parsed = Parsed(person_page(refill=refill))
+
+        form = parsed.form("add-identity", kind="postal_address")
+        errors = {e.attrs["id"]: e.text for e in parsed.by_class("field-error")}
+        self.assertEqual(
+            errors,
+            {
+                "add-postal_address-street-error": "Höchstens 200 Zeichen.",
+                "add-postal_address-postal_code-error": "Höchstens 20 Zeichen.",
+                "add-postal_address-country-error": "Bitte ausfüllen.",
+            },
+        )
+        self.assertEqual(
+            [r.attrs["value"] for r in form.fields("status") if "checked" in r.attrs], ["current"]
+        )
+
+    def test_person_name_and_postal_parts_are_escaped(self) -> None:
+        street = StoredIdentity(
+            id=14,
+            value=PostalAddress(street='"&<>', postal_code="1", city="<b>", country="DE"),
+            status=IdentityStatus.CURRENT,
+            verified_at=None,
+        )
+        page = person_page(
+            person=person(display_name="<script>alert(1)</script>", identities=(street,))
+        )
+
+        self.assertNotIn(b"<script>alert", page)
+        self.assertNotIn(b"<b>", page)
+        self.assertIn(b"<h1>&lt;script&gt;alert(1)&lt;/script&gt;</h1>", page)
+        self.assertIn(b"&quot;&amp;&lt;&gt;, 1 &lt;b&gt;, DE", page)
+
+    def test_region_picker_lists_every_place_by_label_after_a_placeholder(self) -> None:
+        parsed = Parsed(
+            person_page(
+                person=person(regions=(PersonRegion(code="eu", listed=True, first_buildout=True),))
+            )
+        )
+
+        form = parsed.form("add-region")
+        self.assertEqual(form.attrs["method"], "post")
+        self.assertEqual(form.value("person"), "7")
+        self.assertEqual(form.value("csrf"), TOKENS[Form.ADD_REGION])
+        select = form.field("region")
+        self.assertEqual(
+            select.attrs, {"id": "add-region-region", "name": "region", "required": None}
+        )
+        options = form.by_tag("option")
+        self.assertEqual(
+            [(o.attrs, o.text) for o in options],
+            [
+                ({"value": "", "disabled": None, "selected": None}, "Region wählen"),
+                ({"value": "brazil"}, "Brazil – noch keine Anträge (Erstausbau EU/USA)"),
+                ({"value": "california"}, "California"),
+                ({"value": "eu"}, "European Union"),
+                ({"value": "us_other"}, "Other US states"),
+            ],
+        )
+        labels = {label.attrs["for"]: label.text for label in parsed.by_tag("label")}
+        self.assertEqual(labels["add-region-region"], "Region *")
+
+    def test_refused_region_keeps_the_placeholder_selected_and_shows_the_error(self) -> None:
+        refill = FormErrors(
+            form=Form.ADD_REGION,
+            person_id=7,
+            values={"person": "7", "region": "eu"},
+            errors={Field.REGION: FieldError(problem=Problem.NOT_LISTED)},
+        )
+        parsed = Parsed(person_page(refill=refill))
+
+        form = parsed.form("add-region")
+        selected = [o.text for o in form.by_tag("option") if "selected" in o.attrs]
+        self.assertEqual(selected, ["Region wählen"])
+        self.assertEqual(form.field("region").attrs["aria-invalid"], "true")
+        error = form.by_tag("p", id="add-region-region-error")[0]
+        self.assertEqual(error.text, "Diese Region ist nicht gelistet.")
+
+    def test_place_label_is_escaped_in_the_picker(self) -> None:
+        places = (ListedPlace(code="eu", label="<b>Europe</b> & co", first_buildout=True),)
+        page = person_page(places=places)
+
+        self.assertNotIn(b"<b>Europe", page)
+        self.assertIn(b'<option value="eu">&lt;b&gt;Europe&lt;/b&gt; &amp; co</option>', page)
+
+    def test_without_places_the_picker_says_regions_come_after_the_first_sync(self) -> None:
+        parsed = Parsed(person_page(places=()))
+
+        self.assertEqual(parsed.by_tag("select"), [])
+        self.assertEqual([f for f in parsed.forms if f.attrs["action"] == "add-region"], [])
+        self.assertIn(
+            "Regionen stehen nach der ersten erfolgreichen Synchronisierung der Broker-Liste"
+            " zur Wahl.",
+            parsed.text,
+        )
+
+    def test_held_regions_show_their_label_hint_and_a_remove_button(self) -> None:
+        regions = (
+            PersonRegion(code="atlantis", listed=False, first_buildout=False),
+            PersonRegion(code="brazil", listed=True, first_buildout=False),
+            PersonRegion(code="california", listed=True, first_buildout=True),
+            PersonRegion(code="eu", listed=True, first_buildout=True),
+        )
+        parsed = Parsed(person_page(person=person(regions=regions)))
+
+        items = [item.text for item in parsed.by_class("region")]
+        self.assertEqual(
+            items,
+            [
+                "atlantisnicht mehr gelistetEntfernen",
+                "Brazil – noch keine Anträge (Erstausbau EU/USA)Entfernen",
+                "CaliforniaEntfernen",
+                "European UnionEntfernen",
+            ],
+        )
+        for region in regions:
+            with self.subTest(region=region.code):
+                form = parsed.form("remove-region", region=region.code)
+                self.assertEqual(form.attrs["method"], "post")
+                self.assertEqual(form.value("person"), "7")
+                self.assertEqual(form.value("csrf"), TOKENS[Form.REMOVE_REGION])
+                (button,) = form.by_tag("button")
+                self.assertEqual(button.attrs, {"class": "button secondary"})
+
+    def test_person_without_regions_says_so(self) -> None:
+        parsed = Parsed(person_page())
+
+        self.assertEqual(parsed.by_class("region"), [])
+        self.assertIn("Noch keine Region gewählt.", parsed.text)
+
+    def test_delete_needs_a_confirmation_that_mentions_backups(self) -> None:
+        parsed = Parsed(person_page())
+
+        form = parsed.form("delete-person")
+        self.assertEqual(form.attrs["method"], "post")
+        self.assertEqual(form.value("person"), "7")
+        self.assertEqual(form.value("csrf"), TOKENS[Form.DELETE_PERSON])
+        self.assertEqual(
+            form.field("confirm").attrs,
+            {
+                "id": "delete-person-confirm",
+                "type": "checkbox",
+                "name": "confirm",
+                "value": "yes",
+                "required": None,
+            },
+        )
+        self.assertIn("Frühere Backups enthalten die Daten weiterhin.", parsed.text)
+        (label,) = form.by_tag("label")
+        self.assertEqual(label.text, " Ja, diese Person endgültig löschen *")
+        (button,) = form.by_tag("button")
+        self.assertEqual(
+            (button.attrs, button.text), ({"class": "button danger"}, "Person löschen")
+        )
+
+    def test_unconfirmed_delete_shows_its_error_and_a_busy_retry_keeps_the_tick(self) -> None:
+        refused = FormErrors(
+            form=Form.DELETE_PERSON,
+            person_id=7,
+            values={"person": "7", "confirm": " "},
+            errors={Field.CONFIRM: FieldError(problem=Problem.REQUIRED)},
+        )
+        busy = FormErrors(
+            form=Form.DELETE_PERSON,
+            person_id=7,
+            values={"person": "7", "confirm": "yes"},
+            errors={},
+        )
+
+        refused_form = Parsed(person_page(refill=refused)).form("delete-person")
+        self.assertNotIn("checked", refused_form.field("confirm").attrs)
+        self.assertEqual(refused_form.field("confirm").attrs["aria-invalid"], "true")
+        (error,) = refused_form.by_tag("p", id="delete-person-confirm-error")
+        self.assertEqual(error.text, "Bitte ausfüllen.")
+        busy_form = Parsed(person_page(refill=busy, banner=Banner.BUSY)).form("delete-person")
+        self.assertIn("checked", busy_form.field("confirm").attrs)
+
+    def test_refusal_banner_shows_above_the_identity_list(self) -> None:
+        page = person_page(banner=Banner.LAST_CURRENT_EMAIL)
+        parsed = Parsed(page)
+
+        (banner,) = parsed.by_class("banner")
+        self.assertEqual(banner.attrs["role"], "alert")
+        self.assertEqual(
+            banner.text,
+            "Eine Person behält mindestens eine aktuelle Mail-Adresse."
+            " Füge erst eine weitere hinzu oder lösche die ganze Person.",
+        )
+        self.assertLess(page.index(b'class="banner"'), page.index(b'class="item identity"'))
+        self.assertLess(page.index(b"<h1>"), page.index(b'class="banner"'))
+
+    def test_notice_shows_on_the_person_page(self) -> None:
+        parsed = Parsed(person_page(notice=Notice.UNCHANGED))
+
+        (notice,) = parsed.by_class("notice")
+        self.assertEqual(notice.text, "War schon vorhanden; nichts geändert.")
+
+
+class MailboxPageTest(unittest.TestCase):
+    def test_page_says_status_and_test_use_the_settings_from_the_last_start(self) -> None:
+        for mailbox in (MAILBOX, None):
+            with self.subTest(configured=mailbox is not None):
+                parsed = Parsed(mailbox_page(mailbox=mailbox))
+                self.assertIn(
+                    "Status und Test nutzen die Einstellungen vom letzten Start der App.",
+                    parsed.text,
+                )
+
+    def test_configured_mailbox_shows_server_and_port_only(self) -> None:
+        page = mailbox_page()
+        parsed = Parsed(page)
+
+        terms = [
+            (dt.text, dd.text)
+            for dt, dd in zip(parsed.by_tag("dt"), parsed.by_tag("dd"), strict=True)
+        ]
+        self.assertEqual(terms, [("Server", "imap.example.org"), ("Port", "993")])
+        for secret in (b"sentinel-user", b"sentinel-address", b"sentinel-password", b"Secret"):
+            with self.subTest(secret=secret):
+                self.assertNotIn(secret, page)
+        self.assertNotIn("nicht eingerichtet", parsed.text)
+
+    def test_configured_mailbox_offers_the_test(self) -> None:
+        form = Parsed(mailbox_page()).form("mailbox-test")
+
+        self.assertEqual(form.attrs["method"], "post")
+        inputs = [e.attrs for e in form.by_tag("input")]
+        self.assertEqual(
+            inputs, [{"type": "hidden", "name": "csrf", "value": TOKENS[Form.MAILBOX_TEST]}]
+        )
+        (button,) = form.by_tag("button")
+        self.assertEqual((button.attrs, button.text), ({"class": "button"}, "Verbindung testen"))
+
+    def test_server_name_is_escaped(self) -> None:
+        mailbox = MailboxSettings(
+            host="<b>imap</b>.example.org",
+            port=993,
+            user="u",
+            password=Secret("p"),
+            address="a@example.org",
+        )
+        page = mailbox_page(mailbox=mailbox)
+
+        self.assertIn(b"<dd>&lt;b&gt;imap&lt;/b&gt;.example.org</dd>", page)
+
+    def test_without_mailbox_it_points_to_the_configuration_tab_and_offers_no_test(self) -> None:
+        parsed = Parsed(mailbox_page(mailbox=None))
+
+        self.assertIn("Postfach: nicht eingerichtet", parsed.text)
+        self.assertIn("im Tab „Konfiguration“ der App", parsed.text)
+        self.assertEqual(parsed.by_tag("dl"), [])
+        self.assertEqual(parsed.forms, [])
+
+    def test_before_the_first_test_it_says_no_test_yet(self) -> None:
+        parsed = Parsed(mailbox_page())
+
+        self.assertIn("Letzter Test: noch kein Test", parsed.text)
+        self.assertEqual(parsed.by_class("result"), [])
+
+    def test_last_outcome_is_worded_with_its_time(self) -> None:
+        cases = {
+            Ok(roles=(FolderRole.MAIN, FolderRole.JUNK)): (
+                "Verbindung erfolgreich. Gefundene Ordner: Hauptordner, Spam-Ordner."
+            ),
+            Ok(roles=(FolderRole.MAIN,)): "Verbindung erfolgreich. Gefundene Ordner: Hauptordner.",
+            Ok(roles=()): "Verbindung erfolgreich. Gefundene Ordner: keine.",
+            Failed(category=MailboxFailure.CONNECT): "Keine Verbindung zum Mailserver möglich.",
+            Failed(category=MailboxFailure.TLS): "TLS-Prüfung des Mailservers fehlgeschlagen.",
+            Failed(category=MailboxFailure.LOST): "Verbindung zum Mailserver abgebrochen.",
+            Failed(category=MailboxFailure.PROTOCOL): "Unerwartete Antwort vom Mailserver.",
+            Failed(category=MailboxFailure.LOGIN): "Anmeldung vom Mailserver abgelehnt.",
+            Unexpected(name="<OSError>"): "Unerwarteter Fehler: <OSError>.",
+        }
+        for outcome, text in cases.items():
+            with self.subTest(outcome=outcome):
+                page = mailbox_page(last=LastCheck(outcome=outcome, at=AT))
+                parsed = Parsed(page)
+                (result,) = parsed.by_class("result")
+                self.assertEqual(result.text, text)
+                self.assertIn("Letzter Test: 17.12.2026, 10:15:03 UTC", parsed.text)
+                self.assertNotIn(b"<OSError>", page)
+
+    def test_time_is_shown_in_utc(self) -> None:
+        at = datetime(2026, 12, 17, 11, 15, 3, tzinfo=timezone(timedelta(hours=1)))
+        parsed = Parsed(mailbox_page(last=LastCheck(outcome=Ok(roles=()), at=at)))
+
+        self.assertIn("Letzter Test: 17.12.2026, 10:15:03 UTC", parsed.text)
+
+    def test_refused_login_blocks_further_tests_until_restart(self) -> None:
+        last = LastCheck(outcome=Failed(category=MailboxFailure.LOGIN), at=AT)
+        for notice in (None, Notice.TEST_RUN, Notice.BLOCKED):
+            with self.subTest(notice=notice):
+                parsed = Parsed(mailbox_page(last=last, notice=notice))
+                (blocked,) = parsed.by_class("blocked")
+                self.assertTrue(
+                    blocked.text.startswith("Bis zum nächsten Start der App läuft kein weiterer")
+                )
+                self.assertEqual(parsed.forms, [])
+
+    def test_other_outcomes_keep_the_test_available(self) -> None:
+        for outcome in (Ok(roles=()), Failed(category=MailboxFailure.CONNECT)):
+            with self.subTest(outcome=outcome):
+                parsed = Parsed(mailbox_page(last=LastCheck(outcome=outcome, at=AT)))
+                self.assertEqual(parsed.by_class("blocked"), [])
+                parsed.form("mailbox-test")
+
+    def test_cooling_notice_says_when_the_next_test_may_run(self) -> None:
+        last = LastCheck(outcome=Ok(roles=()), at=AT)
+        cooling = Parsed(mailbox_page(last=last, notice=Notice.COOLING))
+        other = Parsed(mailbox_page(last=last, notice=Notice.TEST_RUN))
+
+        (notice,) = cooling.by_class("notice")
+        self.assertEqual(
+            notice.text,
+            "Der letzte Test ist weniger als 60 Sekunden her. Bitte warte kurz und teste erneut.",
+        )
+        self.assertIn("Nächster Test frühestens um 17.12.2026, 10:16:03 UTC.", cooling.text)
+        self.assertNotIn("Nächster Test", other.text)
+        self.assertNotIn("Nächster Test", Parsed(mailbox_page(notice=Notice.COOLING)).text)
+
+    def test_test_notices_are_worded(self) -> None:
+        cases = {
+            Notice.TEST_RUN: "Test ausgeführt; das Ergebnis steht unten.",
+            Notice.BUSY: "Gerade läuft schon ein Test. Bitte lade die Seite gleich neu.",
+            Notice.BLOCKED: "Kein weiterer Test bis zum Neustart der App.",
+        }
+        for notice, text in cases.items():
+            with self.subTest(notice=notice):
+                (shown,) = Parsed(mailbox_page(notice=notice)).by_class("notice")
+                self.assertEqual(shown.text, text)
+
+
+def every_page() -> dict[str, bytes]:
+    """Every view in every state the tests know, rendered."""
+    regions = (
+        PersonRegion(code="atlantis", listed=False, first_buildout=False),
+        PersonRegion(code="brazil", listed=True, first_buildout=False),
+        PersonRegion(code="eu", listed=True, first_buildout=True),
+    )
+    refused = FormErrors(
+        form=Form.ADD_IDENTITY,
+        person_id=7,
+        values={"person": "7", "kind": "phone", "status": "former", "phone": "/x"},
+        errors={Field.PHONE: FieldError(problem=Problem.INVALID, detail="phone '/x' is bad")},
+    )
+    blocked = LastCheck(outcome=Failed(category=MailboxFailure.LOGIN), at=AT)
+    pages = {f"fixed {page.value}": ui_pages.fixed_page(page) for page in FixedPage}
+    pages |= {
+        "overview empty": overview(),
+        "overview": overview(persons=(person(),), banner=Banner.BUSY, notice=Notice.ADDED),
+        "person": person_page(
+            person=person(regions=regions),
+            refill=refused,
+            banner=Banner.LAST_CURRENT_EMAIL,
+            notice=Notice.SAVED,
+        ),
+        "person without places": person_page(places=()),
+        "mailbox": mailbox_page(last=LastCheck(outcome=Ok(roles=()), at=AT)),
+        "mailbox cooling": mailbox_page(
+            last=LastCheck(outcome=Ok(roles=()), at=AT), notice=Notice.COOLING
+        ),
+        "mailbox blocked": mailbox_page(last=blocked, notice=Notice.BLOCKED),
+        "mailbox not configured": mailbox_page(mailbox=None),
+        "mailbox untested": mailbox_page(),
+    }
+    return pages
+
+
+HTML_TAGS = frozenset(
+    "html head meta title link body header nav main a h1 h2 h3 p section ul li form input"
+    " button div label span fieldset legend select option dl dt dd".split()
+)
+"""Every tag the panel writes, lowercase as the pages write them."""
+
+_ROUTE = re.compile(r"\./|mailbox|style\.css|person\?id=[1-9][0-9]*")
+
+
+class PageSafetyTest(unittest.TestCase):
+    def test_links_and_targets_are_relative_routes(self) -> None:
+        for name, page in every_page().items():
+            for element in Parsed(page).elements:
+                for attr in ("href", "action", "src"):
+                    value = element.attrs.get(attr)
+                    if value is None:
+                        continue
+                    with self.subTest(page=name, attr=attr, value=value):
+                        self.assertFalse(value.startswith("/"))
+                        self.assertIsNone(_SCHEME.match(value))
+                        if attr == "action":
+                            self.assertIn(value, set(Form))
+                        else:
+                            self.assertRegex(value, rf"\A(?:{_ROUTE.pattern})\Z")
+
+    def test_no_script_event_handler_or_inline_style(self) -> None:
+        for name, page in every_page().items():
+            with self.subTest(page=name):
+                self.assertNotIn(b"<script", page.lower())
+                for element in Parsed(page).elements:
+                    self.assertNotEqual(element.tag, "script")
+                    for attr in element.attrs:
+                        self.assertFalse(attr.startswith("on"), attr)
+                        self.assertNotEqual(attr, "style")
+
+    def test_every_element_is_a_known_lowercase_html_tag(self) -> None:
+        for name, page in every_page().items():
+            for element in Parsed(page).elements:
+                with self.subTest(page=name, tag=element.raw_tag):
+                    self.assertIn(element.raw_tag, HTML_TAGS)
+
+    def test_every_form_posts_with_its_own_token(self) -> None:
+        for name, page in every_page().items():
+            for form in Parsed(page).forms:
+                with self.subTest(page=name, action=form.attrs["action"]):
+                    self.assertEqual(form.attrs["method"], "post")
+                    self.assertEqual(form.value("csrf"), TOKENS[Form(form.attrs["action"])])
+                    self.assertEqual(form.field("csrf").attrs["type"], "hidden")
+
+    def test_every_page_is_a_german_document_with_the_stylesheet(self) -> None:
+        for name, page in every_page().items():
+            with self.subTest(page=name):
+                parsed = Parsed(page)
+                self.assertTrue(page.startswith(b'<!DOCTYPE html>\n<html lang="de">'))
+                (link,) = parsed.by_tag("link")
+                self.assertEqual(link.attrs, {"rel": "stylesheet", "href": "style.css"})
+
+    def test_every_class_a_page_uses_has_a_rule_in_the_stylesheet(self) -> None:
+        classes = {
+            name
+            for page in every_page().values()
+            for element in Parsed(page).elements
+            for name in (element.attrs.get("class") or "").split()
+        }
+        self.assertGreater(len(classes), 10)
+        for name in sorted(classes):
+            with self.subTest(cls=name):
+                self.assertRegex(STYLE, rf"\.{re.escape(name)}(?![\w-])")
+
+
+STYLE = (importlib.resources.files("databroker_shield") / "style.css").read_text("utf-8")
+_DARK_BLOCK = re.compile(
+    r"@media \(prefers-color-scheme: dark\)\s*\{\s*:root\s*\{(?P<body>[^{}]*)\}\s*\}"
+)
+_ROOT_BLOCK = re.compile(r":root\s*\{(?P<body>[^{}]*)\}")
+_RULE = re.compile(r"(?P<selector>[^{}]+)\{(?P<body>[^{}]*)\}")
+_HEX = re.compile(r"#[0-9a-fA-F]{3,8}\b")
+_VAR = re.compile(r"var\((--[a-z0-9-]+)\)")
+SURFACES = ("--bg", "--card")
+"""The backgrounds text without its own background sits on: the page and a card."""
+
+
+def declarations(body: str) -> dict[str, str]:
+    pairs = (part.split(":", 1) for part in body.split(";") if ":" in part)
+    return {name.strip(): value.strip() for name, value in pairs}
+
+
+def colours(body: str) -> dict[str, str]:
+    found = declarations(body)
+    for value in found.values():
+        if not re.fullmatch(r"#[0-9a-f]{6}", value):
+            raise AssertionError(f"colour token {value!r} is not a six-digit lowercase hex")
+    return found
+
+
+def schemes() -> tuple[dict[str, str], dict[str, str], str]:
+    """Light tokens, dark tokens, and the rules outside both token blocks."""
+    dark = _DARK_BLOCK.search(STYLE)
+    assert dark is not None
+    rest = STYLE[: dark.start()] + STYLE[dark.end() :]
+    light = _ROOT_BLOCK.search(rest)
+    assert light is not None
+    rules = rest[: light.start()] + rest[light.end() :]
+    return colours(light["body"]), colours(dark["body"]), rules
+
+
+def colour_pairs(rules: str) -> set[tuple[str, str]]:
+    """Each text colour with the background it is drawn on, from the rules."""
+    pairs = set()
+    for rule in _RULE.finditer(rules):
+        found = declarations(rule["body"])
+        if "color" not in found:
+            continue
+        (foreground,) = _VAR.fullmatch(found["color"]).groups()  # type: ignore[union-attr]
+        background = found.get("background-color")
+        if background is None:
+            pairs |= {(foreground, surface) for surface in SURFACES}
+        else:
+            pairs.add((foreground, _VAR.fullmatch(background)[1]))  # type: ignore[index]
+    return pairs
+
+
+def luminance(colour: str) -> float:
+    channels = (int(colour[i : i + 2], 16) / 255 for i in (1, 3, 5))
+    r, g, b = (c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in channels)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def contrast(first: str, second: str) -> float:
+    lighter, darker = sorted((luminance(first), luminance(second)), reverse=True)
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+class StyleSheetTest(unittest.TestCase):
+    def test_contrast_formula(self) -> None:
+        self.assertAlmostEqual(contrast("#000000", "#ffffff"), 21.0)
+        self.assertAlmostEqual(contrast("#ffffff", "#ffffff"), 1.0)
+        self.assertAlmostEqual(contrast("#777777", "#ffffff"), 4.48, places=2)
+
+    def test_every_text_pair_reaches_4_5_to_1_in_light_and_dark(self) -> None:
+        light, dark, rules = schemes()
+        pairs = colour_pairs(rules)
+        expected = {
+            ("--text", "--bg"),
+            ("--text", "--card"),
+            ("--link", "--bg"),
+            ("--link", "--card"),
+            ("--muted", "--card"),
+            ("--error", "--card"),
+            ("--on-button", "--button"),
+            ("--on-danger", "--danger"),
+            ("--notice-text", "--notice-bg"),
+            ("--banner-text", "--banner-bg"),
+        }
+        self.assertLessEqual(expected, pairs)
+        for scheme, tokens in (("light", light), ("dark", dark)):
+            for foreground, background in sorted(pairs):
+                with self.subTest(scheme=scheme, fg=foreground, bg=background):
+                    ratio = contrast(tokens[foreground], tokens[background])
+                    self.assertGreaterEqual(ratio, 4.5)
+
+    def test_both_schemes_define_the_same_tokens_with_ha_colours(self) -> None:
+        light, dark, _ = schemes()
+
+        self.assertEqual(set(light), set(dark))
+        self.assertEqual((light["--primary"], dark["--primary"]), ("#009ac7", "#18bcf2"))
+        self.assertEqual((light["--danger"], dark["--danger"]), ("#dc3146", "#dc3146"))
+        self.assertEqual(dark["--button"], "#18bcf2")
+        self.assertLess(luminance(light["--button"]), luminance(light["--primary"]))
+        self.assertLess(luminance(light["--link"]), luminance(light["--primary"]))
+        self.assertLess(luminance(dark["--on-button"]), 0.05)
+
+    def test_colours_come_only_from_the_token_blocks(self) -> None:
+        _, _, rules = schemes()
+
+        self.assertEqual(_HEX.findall(rules), [])
+        self.assertEqual(STYLE.count("@media"), 1)
+        for rule in _RULE.finditer(rules):
+            for name, value in declarations(rule["body"]).items():
+                if name in {"color", "background-color"}:
+                    with self.subTest(selector=rule["selector"].strip(), name=name):
+                        self.assertRegex(value, rf"\A{_VAR.pattern}\Z")
+
+    def test_no_font_or_asset_is_loaded(self) -> None:
+        for forbidden in ("url(", "@import", "@font-face"):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, STYLE)
+        self.assertRegex(STYLE, r"font-family: Roboto, ")
+
+    def test_ha_shapes(self) -> None:
+        self.assertIn("border-radius: 12px", STYLE)
+        self.assertIn("height: 40px", STYLE)
+        self.assertIn("border-radius: 20px", STYLE)
+
+
+def outline(page: bytes) -> list[str]:
+    """Every element inside ``main`` as ``tag.class``, in document order."""
+    elements = Parsed(page).elements
+    start = next(i for i, element in enumerate(elements) if element.tag == "main")
+    return [
+        ".".join([element.tag, *(element.attrs.get("class") or "").split()])
+        for element in elements[start + 1 :]
+    ]
+
+
+FIELD = ["div.field", "label", "span.required", "input"]
+STATUS = ["fieldset.field", "legend", "label", "input", "label", "input"]
+ADD_IDENTITY = ["form", "input", "input", "input"]
+
+
+class OutlineTest(unittest.TestCase):
+    """The element structure the stylesheet relies on, per view."""
+
+    def test_overview(self) -> None:
+        self.assertEqual(
+            outline(overview(persons=(person(),), notice=Notice.ADDED)),
+            [
+                "h1",
+                "p.notice",
+                "ul.card.list",
+                "li.item",
+                "a",
+                "section.card",
+                "h2",
+                "form",
+                "input",
+                *FIELD,
+                *FIELD,
+                "p.hint",
+                "button.button",
+            ],
+        )
+
+    def test_person(self) -> None:
+        page = person_page(
+            person=person(
+                identities=(ERIKA_MAIL,),
+                regions=(PersonRegion(code="brazil", listed=True, first_buildout=False),),
+            ),
+            places=PLACES[2:3],
+            banner=Banner.BUSY,
+        )
+        self.assertEqual(
+            outline(page),
+            [
+                "h1",
+                "p.banner",
+                "section.card",
+                "h2",
+                "ul.list",
+                "li.item.identity",
+                "span.value",
+                "span.badge",
+                "span.badge.warn",
+                "div.actions",
+                "form",
+                *["input"] * 4,
+                "button.button.secondary",
+                "form",
+                *["input"] * 3,
+                "button.button.danger",
+                "h3",
+                *ADD_IDENTITY,
+                *FIELD,
+                "p.hint",
+                *STATUS,
+                "button.button",
+                "section.card",
+                "h2",
+                "p.empty",
+                "h3",
+                *ADD_IDENTITY,
+                *FIELD,
+                "p.hint",
+                *STATUS,
+                "button.button",
+                "section.card",
+                "h2",
+                "p.empty",
+                "h3",
+                *ADD_IDENTITY,
+                *FIELD * 4,
+                "p.hint",
+                *STATUS,
+                "button.button",
+                "section.card",
+                "h2",
+                "ul.list",
+                "li.item.region",
+                "span.value",
+                "span.hint",
+                "form",
+                *["input"] * 3,
+                "button.button.secondary",
+                "form",
+                "input",
+                "input",
+                "div.field",
+                "label",
+                "span.required",
+                "select",
+                "option",
+                "option",
+                "button.button",
+                "section.card",
+                "h2",
+                "p",
+                "form",
+                "input",
+                "input",
+                "div.field",
+                "label",
+                "input",
+                "span.required",
+                "button.button.danger",
+            ],
+        )
+
+    def test_mailbox(self) -> None:
+        last = LastCheck(outcome=Failed(category=MailboxFailure.LOGIN), at=AT)
+        settings = ["section.card", "h2", "p.hint"]
+        test = ["section.card", "h2", "p.hint"]
+        self.assertEqual(
+            outline(mailbox_page(last=last, notice=Notice.COOLING)),
+            [
+                "h1",
+                "p.notice",
+                *settings,
+                *["dl", "dt", "dd", "dt", "dd"],
+                *test,
+                *["p", "p.result", "p.blocked", "p.hint"],
+            ],
+        )
+        self.assertEqual(
+            outline(mailbox_page(mailbox=None)),
+            ["h1", *settings, "p", "p.hint", *test, "p"],
+        )
+        self.assertEqual(outline(mailbox_page())[-4:], ["p", "form", "input", "button.button"])
+
+    def test_fixed_page(self) -> None:
+        self.assertEqual(outline(ui_pages.fixed_page(FixedPage.ERROR)), ["h1", "p.card", "p", "a"])
+
+
+def texts(page: bytes, tag: str) -> list[str]:
+    return [element.text for element in Parsed(page).by_tag(tag)]
+
+
+class HeadingsAndLinkageTest(unittest.TestCase):
+    """Headings, fixed texts, button labels and the ids that tie errors to fields."""
+
+    def test_overview_headings(self) -> None:
+        page = overview()
+
+        self.assertEqual(texts(page, "title"), ["Personen – Databroker Shield"])
+        self.assertEqual(texts(page, "h1"), ["Personen"])
+        self.assertEqual(texts(page, "h2"), ["Person hinzufügen"])
+        (empty,) = Parsed(page).by_class("card")[:1]
+        self.assertEqual((empty.tag, empty.text), ("p", "Noch keine Person angelegt."))
+
+    def test_person_headings_and_buttons(self) -> None:
+        page = person_page(person=person(identities=(ERIKA_MAIL,)))
+        parsed = Parsed(page)
+
+        self.assertEqual(texts(page, "title"), ["Erika Muster – Databroker Shield"])
+        for kind in ("email", "phone", "postal_address"):
+            with self.subTest(kind=kind):
+                form = parsed.form("add-identity", kind=kind)
+                self.assertEqual([b.text for b in form.by_tag("button")], ["Hinzufügen"])
+                ids = [radio.attrs["id"] for radio in form.fields("status")]
+                self.assertEqual(ids, [f"add-{kind}-status-current", f"add-{kind}-status-former"])
+        picker = parsed.form("add-region")
+        self.assertEqual([b.text for b in picker.by_tag("button")], ["Hinzufügen"])
+
+    def test_unlisted_region_is_marked_with_a_warning_badge(self) -> None:
+        regions = (PersonRegion(code="atlantis", listed=False, first_buildout=False),)
+        parsed = Parsed(person_page(person=person(regions=regions)))
+
+        (item,) = parsed.by_class("region")
+        badges = [(e.tag, e.attrs.get("class"), e.text) for e in parsed.by_class("warn")]
+        self.assertEqual(
+            badges,
+            [
+                ("span", "badge warn", "unbestätigt – noch nicht geschützt"),
+                ("span", "badge warn", "nicht mehr gelistet"),
+            ],
+        )
+
+    def test_region_and_confirm_errors_are_tied_to_their_fields(self) -> None:
+        cases = {
+            Form.ADD_REGION: ("region", "add-region-region", Problem.NOT_LISTED),
+            Form.DELETE_PERSON: ("confirm", "delete-person-confirm", Problem.REQUIRED),
+        }
+        for form, (name, field_id, problem) in cases.items():
+            with self.subTest(form=form):
+                refill = FormErrors(
+                    form=form,
+                    person_id=7,
+                    values={"person": "7"},
+                    errors={Field(name): FieldError(problem=problem)},
+                )
+                parsed = Parsed(person_page(refill=refill)).form(form.value)
+                field = parsed.field(name)
+                self.assertEqual(field.attrs["aria-describedby"], f"{field_id}-error")
+                (error,) = parsed.by_tag("p", id=f"{field_id}-error")
+                self.assertEqual(error.attrs["class"], "field-error")
+
+    def test_fresh_fields_carry_no_error_linkage(self) -> None:
+        parsed = Parsed(person_page())
+
+        for form, name in (("add-region", "region"), ("delete-person", "confirm")):
+            with self.subTest(form=form):
+                attrs = parsed.form(form).field(name).attrs
+                self.assertNotIn("aria-describedby", attrs)
+                self.assertNotIn("aria-invalid", attrs)
+
+    def test_mailbox_headings_and_explanations(self) -> None:
+        page = mailbox_page()
+
+        self.assertEqual(texts(page, "title"), ["Postfach – Databroker Shield"])
+        self.assertEqual(texts(page, "h1"), ["Postfach"])
+        self.assertEqual(texts(page, "h2"), ["Einstellungen", "Verbindungstest"])
+        self.assertEqual(
+            [e.text for e in Parsed(page).by_class("hint")],
+            [
+                "Status und Test nutzen die Einstellungen vom letzten Start der App.",
+                "Der Test verbindet sich per TLS, meldet sich an, listet die Ordner und meldet"
+                " sich ab. Er liest und sendet keine Mail.",
+            ],
+        )
+
+    def test_attribute_names_lose_only_one_trailing_underscore(self) -> None:
+        parsed = Parsed(person_page())
+
+        self.assertTrue(all("class_" not in e.attrs for e in parsed.elements))
+        labels = parsed.by_tag("label")
+        self.assertTrue(labels)
+        self.assertTrue(all("for" in label.attrs for label in labels))
