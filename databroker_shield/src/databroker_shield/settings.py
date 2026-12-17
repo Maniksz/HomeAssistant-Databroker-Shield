@@ -1,4 +1,4 @@
-"""Mailbox settings, read from the Home Assistant app options file.
+"""App options and mailbox settings, read from the Home Assistant app options file.
 
 The options file is parsed here, where it enters. The password becomes a
 ``Secret``, which never shows its value; only the login call reads it. No
@@ -11,10 +11,12 @@ import json
 import os
 from collections.abc import Mapping
 
-from databroker_shield import people
+from databroker_shield import fetch, people
 
 DEFAULT_OPTIONS = "/data/options.json"
 DEFAULT_PORT = 993
+MAILBOX_KEYS = ("mailbox_host", "mailbox_user", "mailbox_password", "mailbox_address")
+"""Setting any one of these configures the mailbox; ``mailbox_port`` alone does not."""
 
 _NOT_JSON = object()
 _PASSWORD_RULE = (
@@ -54,24 +56,66 @@ class MailboxSettings:
     """The mailbox address that evidence is stored under."""
 
 
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class Upstream:
+    """Where the broker list comes from: a GitHub ``owner/name`` and a branch, tag or SHA."""
+
+    repo: str
+    ref: str
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class AppOptions:
+    """Everything the unattended app reads from its options, once at start."""
+
+    interval_hours: int
+    upstream: Upstream
+    mailbox: MailboxSettings | None
+    """None when no mailbox key is set: the scan is then skipped."""
+
+
 def load_options(path: str | os.PathLike) -> MailboxSettings:
-    try:
-        with open(path, "rb") as file:
-            body = file.read()
-    except OSError as error:
-        raise SettingsError(f"cannot read options file {path}: {error.strerror}") from None
-    return parse_options(body, label=str(path))
+    return parse_options(_read(path), label=str(path))
+
+
+def load_app_options(path: str | os.PathLike) -> AppOptions:
+    return parse_app_options(_read(path), label=str(path))
 
 
 def parse_options(body: bytes, *, label: str) -> MailboxSettings:
-    """Parse the options file body; unknown keys are ignored."""
+    """Parse the mailbox settings of the options file body; unknown keys are ignored."""
+    return _mailbox(_reader(body, label))
+
+
+def parse_app_options(body: bytes, *, label: str) -> AppOptions:
+    """Parse the whole options file body for the unattended app; unknown keys are ignored."""
+    reader = _reader(body, label)
+    return AppOptions(
+        interval_hours=reader.interval("interval_hours"),
+        upstream=Upstream(repo=reader.repo("upstream_repo"), ref=reader.ref("upstream_ref")),
+        mailbox=_mailbox(reader) if any(map(reader.is_set, MAILBOX_KEYS)) else None,
+    )
+
+
+def _read(path: str | os.PathLike) -> bytes:
+    try:
+        with open(path, "rb") as file:
+            return file.read()
+    except OSError as error:
+        raise SettingsError(f"cannot read options file {path}: {error.strerror}") from None
+
+
+def _reader(body: bytes, label: str) -> _Reader:
     options = _json_or_marker(body)
     # Raised outside the except clause: a decode error holds the whole file, password included.
     if options is _NOT_JSON:
         raise SettingsError(f"options file {label} is not valid JSON")
     if not isinstance(options, dict):
         raise SettingsError(f"options file {label} must hold a JSON object")
-    reader = _Reader(options, label)
+    return _Reader(options, label)
+
+
+def _mailbox(reader: _Reader) -> MailboxSettings:
     user = reader.user("mailbox_user")
     return MailboxSettings(
         host=reader.host("mailbox_host"),
@@ -96,6 +140,9 @@ class _Reader:
 
     def error(self, key: str, rule: str) -> SettingsError:
         return SettingsError(f"options file {self.label}: {key} {rule}")
+
+    def is_set(self, key: str) -> bool:
+        return self.options.get(key) not in (None, "")
 
     def optional_text(self, key: str) -> str | None:
         value = self.options.get(key)
@@ -125,12 +172,35 @@ class _Reader:
         return host
 
     def port(self, key: str) -> int:
+        port = self.whole_number(key, 1, 65535)
+        return DEFAULT_PORT if port is None else port
+
+    def interval(self, key: str) -> int:
+        hours = self.whole_number(key, 1, 168)
+        if hours is None:
+            raise self.error(key, "is required")
+        return hours
+
+    def whole_number(self, key: str, low: int, high: int) -> int | None:
         value = self.options.get(key)
         if value is None:
-            return DEFAULT_PORT
-        if type(value) is not int or not 1 <= value <= 65535:
-            raise self.error(key, "must be a whole number from 1 to 65535")
+            return None
+        if type(value) is not int or not low <= value <= high:
+            raise self.error(key, f"must be a whole number from {low} to {high}")
         return value
+
+    def repo(self, key: str) -> str:
+        repo = self.text(key)
+        # fetch's own error shows the value; this one names only the key.
+        if not fetch.is_valid_repo(repo):
+            raise self.error(key, "must have the form owner/name")
+        return repo
+
+    def ref(self, key: str) -> str:
+        ref = self.text(key)
+        if not fetch.is_valid_ref(ref):
+            raise self.error(key, "may contain only letters, digits, '.', '_', '-' and '/'")
+        return ref
 
     def password(self, key: str) -> Secret:
         value = self.options.get(key)

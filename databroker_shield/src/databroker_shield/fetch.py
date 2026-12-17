@@ -83,16 +83,24 @@ def _read_file(directory: Path, filename: str) -> bytes:
         raise FetchError(f"cannot read {filename} in {directory}: {_one_line(error)}") from error
 
 
-def _validate_repo(repo: str) -> None:
-    """Accept only ``owner/name``, so the repository can never change the URL's scheme or host."""
+def is_valid_repo(repo: str) -> bool:
+    """Only ``owner/name``, so the repository can never change the URL's scheme or host."""
     segments = repo.split("/")
-    if len(segments) != 2 or not _are_safe_segments(segments):
+    return len(segments) == 2 and _are_safe_segments(segments)
+
+
+def is_valid_ref(ref: str) -> bool:
+    """A branch, tag or SHA made of safe path segments."""
+    return _are_safe_segments(ref.split("/"))
+
+
+def _validate_repo(repo: str) -> None:
+    if not is_valid_repo(repo):
         raise FetchError(f"invalid repository {repo!r}: expected owner/name")
 
 
 def _validate_ref(ref: str) -> None:
-    """Accept a branch, tag or SHA made of safe path segments."""
-    if not _are_safe_segments(ref.split("/")):
+    if not is_valid_ref(ref):
         raise FetchError(f"invalid ref {ref!r}: use letters, digits, '.', '_', '-' and '/'")
 
 

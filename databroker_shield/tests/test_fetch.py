@@ -233,6 +233,16 @@ class InputValidationTest(unittest.TestCase):
                 self.assertIn("ref", str(caught.exception))
                 self.assertEqual(opener.requests, [])
 
+    def test_repository_and_ref_rules_are_plain_checks(self) -> None:
+        self.assertTrue(fetch.is_valid_repo("owner/re.po_-1"))
+        for repo in ("owner", "owner/repo/extra", "../repo", "owner/..", "", "owner/re po"):
+            with self.subTest(repo=repo):
+                self.assertFalse(fetch.is_valid_repo(repo))
+        self.assertTrue(fetch.is_valid_ref("release/v1.2"))
+        for ref in ("", "..", "feature//x", "a b", "main?x=1"):
+            with self.subTest(ref=ref):
+                self.assertFalse(fetch.is_valid_ref(ref))
+
     def test_ref_with_slashes_is_accepted(self) -> None:
         opener = FakeOpener(SHA.encode(), BROKERS_BODY, MORE_BODY, LAWS_BODY)
 

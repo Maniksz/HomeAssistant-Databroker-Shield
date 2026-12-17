@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from databroker_shield import settings as app_settings
 from databroker_shield.settings import (
     MailboxSettings,
     Secret,
@@ -212,11 +213,173 @@ class ParseOptionsTest(unittest.TestCase):
     def test_unknown_keys_are_ignored(self) -> None:
         self.assertEqual(_parse(log_level="debug", other_app_option=[1, 2]).port, 993)
 
+    def test_options_without_mailbox_keys_name_the_first_required_key(self) -> None:
+        """Characterizes Slice 2: scan --options on a body without mailbox keys."""
+        for body in ({}, {"mailbox_port": 993, "interval_hours": 24}):
+            with self.subTest(body=body), self.assertRaises(SettingsError) as caught:
+                parse_options(json.dumps(body).encode(), label="test.json")
+            self.assertEqual(
+                str(caught.exception), "options file test.json: mailbox_user is required"
+            )
+
     def test_top_level_must_be_an_object(self) -> None:
         with self.assertRaises(SettingsError) as caught:
             parse_options(b"[1, 2]", label="test.json")
 
         self.assertEqual(str(caught.exception), "options file test.json must hold a JSON object")
+
+
+APP_OPTIONS = {
+    "interval_hours": 24,
+    "upstream_repo": "gary23w/f-ck_data_brokers",
+    "upstream_ref": "main",
+    "mailbox_port": 993,
+}
+
+
+def _app(**changes) -> app_settings.AppOptions:
+    options = {**APP_OPTIONS, **changes}
+    return app_settings.parse_app_options(json.dumps(options).encode(), label="test.json")
+
+
+def _app_without(key: str) -> app_settings.AppOptions:
+    options = {name: value for name, value in APP_OPTIONS.items() if name != key}
+    return app_settings.parse_app_options(json.dumps(options).encode(), label="test.json")
+
+
+class AppOptionsLeakTest(SecretLeakTest):
+    def test_only_a_password_names_the_missing_user_and_hides_the_password(self) -> None:
+        with self.assertRaises(SettingsError) as caught:
+            _app(mailbox_password=SENTINEL)
+
+        self.assertEqual(str(caught.exception), "options file test.json: mailbox_user is required")
+        self.assert_error_hides(caught.exception)
+
+    def test_interval_and_upstream_errors_hide_the_password(self) -> None:
+        for changes in (
+            {"interval_hours": 0},
+            {"upstream_repo": "x"},
+            {"upstream_ref": ".."},
+            {"mailbox_password": "qwtz plmk"},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(SettingsError) as caught:
+                _app(**(OPTIONS | changes))
+            self.assert_error_hides(caught.exception)
+            self.assert_error_hides(caught.exception, "qwtz plmk")
+
+    def test_parsed_app_options_never_show_the_password(self) -> None:
+        options = _app(**OPTIONS)
+
+        self.assert_hides(f"{options} {options!r}")
+
+
+class ParseAppOptionsTest(unittest.TestCase):
+    def test_options_without_mailbox_keys_mean_no_mailbox(self) -> None:
+        options = _app()
+
+        self.assertEqual(
+            options,
+            app_settings.AppOptions(
+                interval_hours=24,
+                upstream=app_settings.Upstream(repo="gary23w/f-ck_data_brokers", ref="main"),
+                mailbox=None,
+            ),
+        )
+
+    def test_empty_or_null_mailbox_keys_mean_no_mailbox(self) -> None:
+        options = _app(mailbox_host="", mailbox_user=None, mailbox_password="", mailbox_address="")
+
+        self.assertIsNone(options.mailbox)
+
+    def test_all_mailbox_keys_give_the_same_settings_as_the_scan(self) -> None:
+        options = _app(**OPTIONS, mailbox_address="shield@mail.example.org")
+
+        expected = _parse(mailbox_address="shield@mail.example.org")
+        mailbox = options.mailbox
+        self.assertEqual(
+            (mailbox.host, mailbox.port, mailbox.user, mailbox.address),
+            (expected.host, expected.port, expected.user, expected.address),
+        )
+        self.assertEqual(mailbox.password.reveal(), SENTINEL)
+
+    def test_any_one_mailbox_key_makes_the_mailbox_configured(self) -> None:
+        for key in ("mailbox_host", "mailbox_user", "mailbox_password", "mailbox_address"):
+            with self.subTest(key=key), self.assertRaises(SettingsError):
+                _app(**{key: OPTIONS.get(key, "shield@mail.example.org")})
+
+    def test_interval_must_be_a_whole_number_of_hours_up_to_a_week(self) -> None:
+        for interval in (0, 169, -1, "24", True, 24.0):
+            with self.subTest(interval=interval), self.assertRaises(SettingsError) as caught:
+                _app(interval_hours=interval)
+            self.assertEqual(
+                str(caught.exception),
+                "options file test.json: interval_hours must be a whole number from 1 to 168",
+            )
+        self.assertEqual(
+            (_app(interval_hours=1).interval_hours, _app(interval_hours=168).interval_hours),
+            (1, 168),
+        )
+
+    def test_upstream_repo_must_be_owner_and_name(self) -> None:
+        for repo in ("x", "x/y/z", "https://github.com/x/y", "../x"):
+            with self.subTest(repo=repo), self.assertRaises(SettingsError) as caught:
+                _app(upstream_repo=repo)
+            self.assertEqual(
+                str(caught.exception),
+                "options file test.json: upstream_repo must have the form owner/name",
+            )
+
+    def test_upstream_ref_must_be_safe_path_segments(self) -> None:
+        for ref in ("..", "a b", "feature//x"):
+            with self.subTest(ref=ref), self.assertRaises(SettingsError) as caught:
+                _app(upstream_ref=ref)
+            self.assertEqual(
+                str(caught.exception),
+                "options file test.json: upstream_ref may contain only letters, digits,"
+                " '.', '_', '-' and '/'",
+            )
+
+    def test_given_upstream_is_kept(self) -> None:
+        options = _app(upstream_repo="someone/fork", upstream_ref="release/v1.2")
+
+        self.assertEqual(
+            options.upstream, app_settings.Upstream(repo="someone/fork", ref="release/v1.2")
+        )
+
+    def test_keys_the_schema_always_supplies_are_required(self) -> None:
+        for key in ("interval_hours", "upstream_repo", "upstream_ref"):
+            with self.subTest(key=key), self.assertRaises(SettingsError) as caught:
+                _app_without(key)
+            self.assertEqual(str(caught.exception), f"options file test.json: {key} is required")
+
+    def test_top_level_must_be_a_json_object(self) -> None:
+        for body, message in (
+            (b"[1]", "options file test.json must hold a JSON object"),
+            (b"{", "options file test.json is not valid JSON"),
+        ):
+            with self.subTest(body=body), self.assertRaises(SettingsError) as caught:
+                app_settings.parse_app_options(body, label="test.json")
+            self.assertEqual(str(caught.exception), message)
+
+    def test_app_options_file_is_read_by_path(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "options.json"
+            path.write_text(json.dumps(APP_OPTIONS))
+            self.assertEqual(app_settings.load_app_options(path).interval_hours, 24)
+            path.write_text(json.dumps(APP_OPTIONS | {"interval_hours": 0}))
+            with self.assertRaises(SettingsError) as invalid:
+                app_settings.load_app_options(path)
+            self.assertEqual(
+                str(invalid.exception),
+                f"options file {path}: interval_hours must be a whole number from 1 to 168",
+            )
+            with self.assertRaises(SettingsError) as caught:
+                app_settings.load_app_options(Path(folder) / "absent.json")
+
+        self.assertEqual(
+            str(caught.exception),
+            f"cannot read options file {Path(folder) / 'absent.json'}: No such file or directory",
+        )
 
 
 class LoadOptionsTest(unittest.TestCase):
