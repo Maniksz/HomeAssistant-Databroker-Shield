@@ -1,6 +1,7 @@
 """A loopback IMAP server for tests: answers only the commands the scan may send.
 
-It speaks plain IMAP on 127.0.0.1 and logs every command line. Anything
+It speaks plain IMAP on 127.0.0.1 by default, or IMAP over TLS on any
+address when given a server-side TLS context, and logs every command line. Anything
 outside CAPABILITY, LOGIN, LIST, EXAMINE, UID SEARCH ALL, UID FETCH of the
 scan's fetch items, and LOGOUT gets BAD. Every mail carries a subject and a
 body, so tests can prove that neither reaches the app.
@@ -9,6 +10,8 @@ body, so tests can prove that neither reaches the app.
 import dataclasses
 import re
 import socketserver
+import ssl
+import sys
 import threading
 
 FETCH_ITEMS = b"(UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM)])"
@@ -57,14 +60,42 @@ class Behaviour:
     refuse_examine: bool = False
 
 
+class _Server(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, address, handler, ssl_context: ssl.SSLContext | None) -> None:
+        self.ssl_context = ssl_context
+        super().__init__(address, handler)
+
+    def get_request(self):
+        sock, address = super().get_request()
+        if self.ssl_context is not None:
+            sock = self.ssl_context.wrap_socket(
+                sock, server_side=True, do_handshake_on_connect=False
+            )
+        return sock, address
+
+    def handle_error(self, request, client_address) -> None:
+        # A client that rejects the certificate is a test outcome, not a server fault.
+        if not isinstance(sys.exc_info()[1], ssl.SSLError):
+            super().handle_error(request, client_address)
+
+
 class FakeImapServer:
-    def __init__(self, folders: list[FakeFolder], behaviour: Behaviour | None = None) -> None:
+    def __init__(
+        self,
+        folders: list[FakeFolder],
+        behaviour: Behaviour | None = None,
+        *,
+        ssl_context: ssl.SSLContext | None = None,
+        address: tuple[str, int] = ("127.0.0.1", 0),
+    ) -> None:
         self.folders = folders
         self.behaviour = behaviour or Behaviour()
         self.log: list[bytes] = []
         self.fetches = 0
-        self._server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), self._handler())
-        self._server.daemon_threads = True
+        self._server = _Server(address, self._handler(), ssl_context)
         self._thread = threading.Thread(
             target=self._server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
         )
@@ -97,6 +128,11 @@ class FakeImapServer:
         server = self
 
         class Handler(socketserver.StreamRequestHandler):
+            def setup(self) -> None:
+                if isinstance(self.request, ssl.SSLSocket):
+                    self.request.do_handshake()
+                super().setup()
+
             def handle(self) -> None:
                 server._session(self.rfile, self.wfile)
 

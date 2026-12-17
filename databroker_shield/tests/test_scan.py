@@ -5,6 +5,7 @@ import imaplib
 import shutil
 import socket
 import ssl
+import subprocess
 import tempfile
 import unittest
 import weakref
@@ -363,6 +364,66 @@ class FixtureScanTest(ScanTestCase):
         with self.assertRaises(MailboxError) as caught:
             scan.run(self.conn, lambda: settings, factory=failing)
 
+        self.assertEqual(str(caught.exception), "TLS check of the mail server failed")
+
+
+def _throwaway_certificate(folder: Path) -> tuple[Path, Path]:
+    """A self-signed certificate for 127.0.0.1, made per test and never committed."""
+    cert, key = folder / "cert.pem", folder / "key.pem"
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:P-256",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=fake imap",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+            "-keyout",
+            str(key),
+            "-out",
+            str(cert),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return cert, key
+
+
+@unittest.skipUnless(shutil.which("openssl"), "needs openssl for a throwaway certificate")
+class TlsScanTest(ScanTestCase):
+    def test_scan_over_tls_checks_the_certificate_and_the_host(self) -> None:
+        self.sync(FIXTURES / "new")
+        cert, key = _throwaway_certificate(self.tmp)
+        server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_context.load_cert_chain(cert, key)
+        server = FakeImapServer(_gmail([_mail(5)], []), ssl_context=server_context).start()
+        self.addCleanup(server.stop)
+        settings = MailboxSettings(
+            host="127.0.0.1",
+            port=server.port,
+            user=MAILBOX,
+            password=Secret(SENTINEL),
+            address=MAILBOX,
+        )
+        trusted = ssl.create_default_context(cafile=cert)
+
+        def factory(host: str, port: int) -> imaplib.IMAP4:
+            return imaplib.IMAP4_SSL(host, port, ssl_context=trusted, timeout=2)
+
+        result = scan.run(self.conn, lambda: settings, factory=factory)
+
+        self.assertEqual(self.summary(result), [("ca-1461", MAIN, Strength.STRONG, Outcome.NEW)])
+        # The production factory trusts only the system's CAs, so the same server fails.
+        with self.assertRaises(MailboxError) as caught:
+            scan.run(self.conn, lambda: settings, factory=imap_client.tls_connection)
         self.assertEqual(str(caught.exception), "TLS check of the mail server failed")
 
 

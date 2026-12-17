@@ -1,0 +1,292 @@
+#!/usr/bin/env bash
+# Docker smoke run of the app image against TLS fakes, on the dev machine.
+#
+# Builds local/databroker-shield, then runs the app container on an internal
+# Docker network next to a sidecar (scripts/smoke_fakes.py) that answers as
+# imap.test, api.github.com and raw.githubusercontent.com. A throwaway CA made
+# in a scratch directory outside the repository reaches the app only through
+# SSL_CERT_FILE; TLS checks stay on. Every container, the network and the
+# scratch directory are removed on exit, also after a failed check or Ctrl-C.
+#
+# Usage: scripts/docker_smoke.sh   (exits 0 when every check passed)
+
+set -euo pipefail
+
+DOCKER=${DOCKER:-docker}
+APP_DIR=$(cd "$(dirname "$0")/.." && pwd)
+IMAGE=local/databroker-shield
+PLATFORM=linux/amd64
+RUN=dbs-smoke-$$
+NETWORK=$RUN-net
+FAKES=$RUN-fakes
+APP=$RUN-app
+# Invented values only: the sentinel must never show up in logs or /data.
+SENTINEL=Smoke-Sentinel-Pw-4b8e
+USER_NAME=scan.worker@mail.example.org
+ADDRESS=shield@mail.example.org
+SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/dbs-smoke.XXXXXX")
+
+cleanup() {
+    "$DOCKER" rm -f "$APP" "$FAKES" >/dev/null 2>&1 || true
+    "$DOCKER" network rm "$NETWORK" >/dev/null 2>&1 || true
+    rm -rf "$SCRATCH"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+step() { printf '\n== %s\n' "$*"; }
+pass() { printf 'ok   %s\n' "$*"; }
+fail() {
+    printf 'FAIL %s\n' "$*" >&2
+    exit 1
+}
+
+# Wait until the container's log holds the n-th line matching a pattern.
+wait_for_log() {
+    local container=$1 pattern=$2 count=${3:-1} seconds=${4:-240}
+    local waited=0
+    while ((waited < seconds)); do
+        if (($("$DOCKER" logs "$container" 2>&1 | grep -c -- "$pattern" || true) >= count)); then
+            return 0
+        fi
+        if [[ $("$DOCKER" inspect -f '{{.State.Running}}' "$container") != true ]]; then
+            "$DOCKER" logs "$container" >&2 || true
+            fail "$container stopped while waiting for: $pattern"
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    "$DOCKER" logs "$container" >&2 || true
+    fail "timed out waiting in $container for: $pattern"
+}
+
+# The n-th status block (1-based) of a container's log.
+block() {
+    "$DOCKER" logs "$1" 2>/dev/null | awk -v n="$2" '
+        /^Cycle started / { seen++ }
+        seen == n { print }
+        seen == n && /^Next cycle: / { exit }'
+}
+
+expect_line() {
+    grep -qxF -- "$2" <<<"$1" || {
+        printf '%s\n' "$1" >&2
+        fail "missing line: $2"
+    }
+    pass "$2"
+}
+
+expect_prefix() {
+    grep -q -- "^$2" <<<"$1" || {
+        printf '%s\n' "$1" >&2
+        fail "missing line starting with: $2"
+    }
+    pass "$2..."
+}
+
+# Write options.json into a fresh data directory; extra JSON members may follow.
+make_data() {
+    local data=$SCRATCH/$1 mailbox=$2
+    mkdir -p "$data"
+    local members='"interval_hours": 24, "upstream_repo": "gary23w/f-ck_data_brokers",
+        "upstream_ref": "main", "mailbox_port": 993'
+    if [[ $mailbox == mailbox ]]; then
+        members+=", \"mailbox_host\": \"imap.test\", \"mailbox_user\": \"$USER_NAME\",
+            \"mailbox_password\": \"$SENTINEL\", \"mailbox_address\": \"$ADDRESS\""
+    fi
+    printf '{%s%s}\n' "$members" "${3:-}" >"$data/options.json"
+}
+
+start_fakes() {
+    "$DOCKER" rm -f "$FAKES" >/dev/null 2>&1 || true
+    "$DOCKER" run -d --name "$FAKES" --platform "$PLATFORM" --log-opt max-size=1m \
+        --network "$NETWORK" \
+        --network-alias imap.test \
+        --network-alias api.github.com \
+        --network-alias raw.githubusercontent.com \
+        -v "$APP_DIR/tests:/smoke/tests:ro" \
+        -v "$APP_DIR/scripts:/smoke/scripts:ro" \
+        -v "$SCRATCH/server:/smoke/certs:ro" \
+        -e PYTHONPATH=/smoke \
+        --entrypoint /usr/local/bin/python3 \
+        "$IMAGE" /smoke/scripts/smoke_fakes.py --certs /smoke/certs --github "$1" >/dev/null
+    wait_for_log "$FAKES" "fakes ready" 1 120
+}
+
+start_app() {
+    "$DOCKER" rm -f "$APP" >/dev/null 2>&1 || true
+    "$DOCKER" run -d --name "$APP" --platform "$PLATFORM" --log-opt max-size=1m \
+        --network "$NETWORK" \
+        -v "$SCRATCH/$1:/data" \
+        -v "$SCRATCH/trust:/trust:ro" \
+        -e SSL_CERT_FILE=/trust/ca.pem \
+        -e SSL_CERT_DIR=/trust/empty \
+        "$IMAGE" >/dev/null
+}
+
+# Run the app in the foreground until it exits; prints its output.
+run_app_to_exit() {
+    "$DOCKER" run --rm --platform "$PLATFORM" --log-opt max-size=1m \
+        --network "$NETWORK" \
+        -v "$SCRATCH/$1:/data" \
+        -v "$SCRATCH/trust:/trust:ro" \
+        -e SSL_CERT_FILE=/trust/ca.pem \
+        -e SSL_CERT_DIR=/trust/empty \
+        "$IMAGE" 2>&1
+}
+
+expect_stop() {
+    local data=$1 message=$2 output code=0
+    output=$(run_app_to_exit "$data") || code=$?
+    ((code != 0)) || fail "$data: container exited 0"
+    [[ $(grep -c '^error: ' <<<"$output") == 1 ]] || fail "$data: not exactly one error line"
+    expect_line "$output" "error: $message"
+    no_sentinel "$output" "$data output"
+    pass "$data: exit code $code"
+}
+
+no_sentinel() {
+    if grep -qF -- "$SENTINEL" <<<"$1"; then fail "sentinel in $2"; fi
+    if grep -qF -- "$USER_NAME" <<<"$1"; then fail "mailbox user in $2"; fi
+    if grep -qF -- "$ADDRESS" <<<"$1"; then fail "mailbox address in $2"; fi
+    pass "no secret in $2"
+}
+
+step "Build the image"
+"$DOCKER" build --quiet --platform "$PLATFORM" -t "$IMAGE" "$APP_DIR" >/dev/null
+version=$("$DOCKER" run --rm --platform "$PLATFORM" --entrypoint /usr/local/bin/python3 "$IMAGE" --version)
+[[ $version == "Python 3.14."* ]] || fail "unexpected interpreter: $version"
+pass "$version"
+leftovers=$("$DOCKER" run --rm --platform "$PLATFORM" --entrypoint /bin/sh "$IMAGE" -c \
+    'find / -xdev \( -name tests -o -name .venv -o -name mutants -o -name __pycache__ \) \
+        -not -path "/usr/local/lib/python3.14/*" -print 2>/dev/null; ls -A /opt/databroker_shield')
+[[ $leftovers == databroker_shield ]] || fail "image holds more than the package: $leftovers"
+pass "image holds no tests, .venv, mutants or caches"
+
+step "Make the throwaway CA, server certificate and options"
+mkdir -p "$SCRATCH/ca" "$SCRATCH/server" "$SCRATCH/trust/empty"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+    -subj "/CN=databroker-shield smoke CA" \
+    -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign" \
+    -keyout "$SCRATCH/ca/ca.key" -out "$SCRATCH/trust/ca.pem" 2>/dev/null
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+    -subj "/CN=imap.test" \
+    -keyout "$SCRATCH/server/server.key" -out "$SCRATCH/ca/server.csr" 2>/dev/null
+# Python's strict X.509 checks want the key identifiers and usages spelled out.
+cat >"$SCRATCH/ca/server.ext" <<'EXT'
+subjectAltName=DNS:imap.test,DNS:api.github.com,DNS:raw.githubusercontent.com
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature
+extendedKeyUsage=serverAuth
+subjectKeyIdentifier=hash
+authorityKeyIdentifier=keyid
+EXT
+openssl x509 -req -in "$SCRATCH/ca/server.csr" -CA "$SCRATCH/trust/ca.pem" \
+    -CAkey "$SCRATCH/ca/ca.key" -CAcreateserial -days 1 -extfile "$SCRATCH/ca/server.ext" \
+    -out "$SCRATCH/server/server.pem" 2>/dev/null
+chmod 644 "$SCRATCH/server/server.key"
+make_data ae1 mailbox
+make_data ae2-mailbox mailbox
+make_data ae2-none none
+make_data ae3-interval none ', "interval_hours": 0'
+make_data ae3-password mailbox ', "mailbox_password": "qzxv wkpj"'
+make_data ae3-schema none
+pass "certificates and options in $SCRATCH"
+
+"$DOCKER" network create --internal "$NETWORK" >/dev/null
+start_fakes on
+
+step "AE1: first cycle syncs, scans and keeps the secret"
+start_app ae1
+wait_for_log "$APP" "^Next cycle: "
+first=$(block "$APP" 1)
+printf '%s\n' "$first"
+expect_line "$first" "Sync: applied from github:gary23w/f-ck_data_brokers@main (commit e75fc42)"
+expect_line "$first" "broker: 1773 added"
+expect_line "$first" "Scan: done"
+expect_line "$first" "main: 1 read, 1 matched, 0 skipped"
+expect_line "$first" "junk: 1 read, 1 matched, 0 skipped"
+expect_prefix "$first" 'new  ca-1461  "33 Mile Radius LLC"  strong  mail.33mileradius.com  main'
+expect_prefix "$first" 'new  ca-1461  "33 Mile Radius LLC"  weak  mail.33mileradius.com  junk'
+no_sentinel "$("$DOCKER" logs "$APP" 2>&1)" "app log"
+for file in "$SCRATCH/ae1"/*; do
+    [[ $(basename "$file") == options.json ]] && continue
+    if grep -qaF -- "$SENTINEL" "$file"; then fail "sentinel in $(basename "$file")"; fi
+done
+pass "no sentinel in /data besides options.json"
+files=$(cd "$SCRATCH/ae1" && ls -A | tr '\n' ' ')
+[[ $files == "databroker-shield.sqlite3 options.json " ]] || fail "/data during sleep: $files"
+pass "/data during sleep: $files"
+# Ignored besides /run and /tmp: the bind-mount points, and the translation cache
+# that Rosetta writes when the amd64 image runs emulated on Apple silicon.
+changed=$("$DOCKER" diff "$APP" | awk '{ print $2 }' |
+    grep -vE '^/(run|tmp)(/|$)' |
+    grep -vxE '/data|/trust|/root|/root/\.cache|/root/\.cache/rosetta(/.*)?' || true)
+[[ -z $changed ]] || fail "container changed outside /run and /tmp: $changed"
+[[ -z $("$DOCKER" exec "$APP" ls -A /tmp) ]] || fail "/tmp is not empty"
+pass "no change outside /run and /tmp, and /tmp is empty"
+
+step "Stop within 10 s, then a restart is up to date"
+started=$(date +%s)
+"$DOCKER" stop -t 10 "$APP" >/dev/null
+stopped=$(($(date +%s) - started))
+((stopped < 10)) || fail "stop took $stopped s"
+pass "stopped after $stopped s"
+"$DOCKER" start "$APP" >/dev/null
+wait_for_log "$APP" "^Next cycle: " 2
+second=$(block "$APP" 2)
+printf '%s\n' "$second"
+expect_line "$second" "Sync: up to date with github:gary23w/f-ck_data_brokers@main (commit e75fc42)"
+if grep -q '^new  ' <<<"$second"; then fail "second cycle reported new rows"; fi
+pass "second cycle reports no new rows"
+"$DOCKER" rm -f "$APP" >/dev/null
+check=$("$DOCKER" run --rm --platform "$PLATFORM" -v "$SCRATCH/ae1:/data" \
+    --entrypoint /usr/local/bin/python3 "$IMAGE" -c \
+    'import sqlite3; print(sqlite3.connect("/data/databroker-shield.sqlite3").execute("PRAGMA integrity_check").fetchone()[0])')
+[[ $check == ok ]] || fail "integrity check after stop: $check"
+pass "database consistent after stop"
+
+step "AE2: fake GitHub stopped"
+start_fakes off
+start_app ae2-mailbox
+wait_for_log "$APP" "^Next cycle: "
+waiting=$(block "$APP" 1)
+printf '%s\n' "$waiting"
+expect_prefix "$waiting" "Sync failed: request to https://api.github.com/"
+expect_line "$waiting" "Scan waiting: no broker list yet; it runs after the first sync"
+[[ $("$DOCKER" inspect -f '{{.State.Running}}' "$APP") == true ]] || fail "app stopped"
+pass "app keeps running"
+"$DOCKER" rm -f "$APP" >/dev/null
+start_app ae2-none
+wait_for_log "$APP" "^Next cycle: "
+skipped=$(block "$APP" 1)
+printf '%s\n' "$skipped"
+expect_prefix "$skipped" "Sync failed: request to https://api.github.com/"
+expect_line "$skipped" "Scan skipped: no mailbox is configured"
+[[ $("$DOCKER" inspect -f '{{.State.Running}}' "$APP") == true ]] || fail "app stopped"
+pass "app keeps running"
+"$DOCKER" rm -f "$APP" >/dev/null
+
+step "AE2: fake GitHub back, the app restarts and applies the sync"
+start_fakes on
+start_app ae2-mailbox
+wait_for_log "$APP" "^Next cycle: "
+applied=$(block "$APP" 1)
+printf '%s\n' "$applied"
+expect_line "$applied" "Sync: applied from github:gary23w/f-ck_data_brokers@main (commit e75fc42)"
+expect_line "$applied" "Scan: done"
+"$DOCKER" rm -f "$APP" >/dev/null
+
+step "AE3: a start-time error stops the app with one line"
+expect_stop ae3-interval \
+    "options file /data/options.json: interval_hours must be a whole number from 1 to 168"
+expect_stop ae3-password \
+    "options file /data/options.json: mailbox_password may contain only printable ASCII characters without spaces; enter a Gmail app password without the spaces Google displays"
+if grep -qaF "qzxv" "$SCRATCH/ae3-password"/*.sqlite3 2>/dev/null; then fail "password in database"; fi
+"$DOCKER" run --rm --platform "$PLATFORM" -v "$SCRATCH/ae3-schema:/data" \
+    --entrypoint /usr/local/bin/python3 "$IMAGE" -c \
+    'import sqlite3; sqlite3.connect("/data/databroker-shield.sqlite3").execute("PRAGMA user_version = 99")'
+expect_stop ae3-schema \
+    "database schema version 99 is newer than this app supports (3); update the app"
+
+printf '\nSmoke run passed.\n'
