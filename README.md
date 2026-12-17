@@ -23,7 +23,7 @@ Hundreds of data brokers collect names, email addresses, postal addresses and ph
 <table>
   <tr>
     <td width="48" align="center"><img src="docs/images/icons/sync.svg" width="28" alt=""></td>
-    <td><b>Up-to-date broker list</b><br>Syncs more than 900 active data brokers for the EU and the US every day.</td>
+    <td><b>Up-to-date broker list</b><br>Syncs more than 900 active data brokers for the EU and the US every day from the community list <a href="https://github.com/gary23w/f-ck_data_brokers">gary23w/f-ck_data_brokers</a>.</td>
     <td><img src="https://img.shields.io/badge/ready-2e7d32" alt="ready"></td>
   </tr>
   <tr>
@@ -64,6 +64,10 @@ The app's **Documentation** tab explains every option. A step-by-step guide in G
 The app keeps the broker list in sync and scans a work mailbox read-only for mail from brokers. As a Home Assistant app (folder [`databroker_shield/`](databroker_shield/)) it runs continuously and writes a status block to the log after each cycle. On its own page in the Home Assistant sidebar (Ingress), each Home Assistant user manages their people with email addresses, postal addresses, phone numbers and legal regions, and sees only their own; the same page tests the connection to the work mailbox. In Home Assistant the app shows one sensor per person with the number of brokers that apply to that person's regions, and one sensor with the number of brokers the shared work mailbox has evidence for; it reports new findings as a notification, for example to a phone. On a person's page, one button creates request drafts for every broker that applies. The command line inside the container remains for admins. The app does not send any requests yet, drafts included, and email addresses stay unconfirmed until then.
 
 The design notes are in German: concept in [docs/konzept.md](docs/konzept.md), glossary in [docs/glossar.md](docs/glossar.md). The broker list comes from [gary23w/f-ck_data_brokers](https://github.com/gary23w/f-ck_data_brokers); see [NOTICE.md](NOTICE.md).
+
+## Credits
+
+The broker list, the contact data and the law table come from [gary23w/f-ck_data_brokers](https://github.com/gary23w/f-ck_data_brokers), published under the MIT license. That project collects data brokers from official registries (California, Oregon, Texas) and reviewed international reports. Databroker Shield downloads it at runtime and turns it into request drafts for the people you protect. Details are in [NOTICE.md](NOTICE.md).
 
 ## License
 
