@@ -35,7 +35,11 @@ In der EU gibt es keinen Index, in dem man nachschlagen kann, wer welche Daten h
 ## Nachweis-Quellen
 
 Passiv (es gehen keine Daten raus):
-1. Postfach-Abgleich: Absender-Domains gegen Broker-Domains, nur Absender und Datum, keine Inhalte.
+1. Postfach-Abgleich: Absender-Domains gegen Broker-Domains, nur Absender und Datum, keine Inhalte. Gebaut in Scheibe 2 (`scan`):
+   - Gelesen werden der Ordner mit dem Merkmal `\All` (sonst `INBOX`) als Ordnerrolle `main` und der Ordner mit `\Junk` als `junk`. Die Ordner werden nur über ihr Merkmal gewählt, nie über ihren übersetzten Namen, und nur lesend geöffnet. Pro Mail werden nur UID, Eingangsdatum des Servers und die Kopfzeile `From` geholt; Betreff und Inhalt kommen nie an.
+   - Broker-Domains sind die Website-Hosts aktiver Broker und Plattformen. Ein Alias zählt für seinen Haupteintrag, ausgelassene Einträge zählen nicht. Plattformen beanspruchen Domains, bekommen aber nie einen Nachweis. Kontaktadressen treffen nur als exakt gleiche Absenderadresse.
+   - Eine Absender-Domain trifft, wenn sie oder eine übergeordnete Domain beansprucht ist. Stark ist ein Nachweis nur, wenn genau ein Broker die Domain beansprucht und die Mail im Hauptordner lag; sonst schwach. Die Stärke wird beim Lesen aus der aktuellen Broker-Liste berechnet, nie gespeichert.
+   - Jeder Scan liest alle Mails neu, so wird ein neu abgeglichener Broker auch gegen alte Post geprüft. Dieselbe Mail ein zweites Mal ändert nichts; andere Mails erweitern nur den Zeitraum.
 2. Alias-Leak: Mail an einen Alias von einem fremden Absender.
 3. Werbebrief: Nach Art. 14 DSGVO muss die Herkunft der Adresse drinstehen (Foto hochladen, später Texterkennung).
 4. Have I Been Pwned (kostenpflichtiger API-Schlüssel).
@@ -55,10 +59,12 @@ Siehe auch [Glossar](glossar.md).
 | Broker | Name, Domains, Kontakt (Mail oder Formular), Kategorie, Regionen, erster Abgleich, letzte Änderung, entfernt in Abgleich |
 | Abgleich | Zeitpunkt, Quelle, Commit, Prüfsummen beider Dateien, Parser-Version |
 | Änderung | Abgleich, Art, Schlüssel, Typ (hinzugefügt, entfernt, wieder da, geändert), alt → neu je Feld |
-| Nachweis | Identität, Broker, Quelle, Datum, Stärke |
+| Nachweis | Mailadresse, Broker, Ordnerrolle, Absender-Domain, Art des Treffers (Website-Domain oder Kontaktadresse), erstes und letztes Eingangsdatum; die Stärke wird beim Lesen berechnet |
 | Antrag | Person, Broker, Runde, vorige Runde, Auslöser, Status, Frist, Aktenzeichen |
 | Ereignis | Antrag, Zeitpunkt, Art |
 | Herkunft | Broker A hat die Daten von Broker B, laut Auskunft nach Art. 15 |
+
+Ein Nachweis aus dem Postfach-Scan gehört zu einer Mailadresse, vorerst der des Arbeits-Postfachs, nicht zu einer Person. Personen erreicht er nur über eine Identität mit derselben Adresse. Die Adresse des Arbeits-Postfachs gehört noch keiner Person. Wird ein Broker upstream entfernt, bleibt sein Nachweis gespeichert und wird als nicht mehr gelistet angezeigt.
 
 Status eines Antrags (nur diese Übergänge sind erlaubt):
 
@@ -76,11 +82,11 @@ Jede Scheibe endet in einem prüfbaren Zustand.
 |---|---|---|
 | 1 | Datenmodell (Broker, Person, Identität) und Broker-Abgleich in SQLite | Anzahl Broker und Änderungsprotokoll stimmen |
 | 1b | Rechtsregionen pro Person, Gesetzestabelle aus Upstream, welche Broker mit welcher Rechtsgrundlage gelten | Nur-Gesetzes-Änderung wird übernommen; Person in `eu` und `california` bekommt GDPR und CCPA |
-| 2 | Postfach-Scan, nur lesend | Test gegen nachgebauten IMAP-Server findet eine bekannte Broker-Mail |
+| 2 | Postfach-Scan, nur lesend (gebaut: `scan`, `evidence list`) | Test gegen nachgebauten IMAP-Server findet eine bekannte Broker-Mail |
 | 3 | App aus der Vorlage `home-assistant/apps-example`, lokal unter `local_apps` | App startet in HA |
 | 4 | Ingress-Oberfläche: Postfach einrichten (Verbindungstest), Personen pro HA-Nutzer | Personen sind nur für ihren HA-Nutzer sichtbar |
-| 5 | Sensoren und Handy-Benachrichtigungen über die Core-API | Sensor „X Broker haben dich“, Knopf löst einen Entwurf aus |
-| 6 | Versand und Antworten (Art. 15, 17, 21), Antworten erkennen; nur EU und USA (siehe Erstausbau) | Ende-zu-Ende-Test mit dem echten Gmail-Konto |
+| 5 | Sensoren und Handy-Benachrichtigungen über die Core-API; der geplante Postfach-Scan läuft mindestens wöchentlich, weil Gmail Spam nach 30 Tagen löscht | Sensor „X Broker haben dich“, Knopf löst einen Entwurf aus |
+| 6 | Versand und Antworten (Art. 15, 17, 21), Antworten erkennen; nur EU und USA (siehe Erstausbau). Mail eines Brokers nach dem ersten Antrag an ihn ist eine Antwort, kein Nachweis, und nur ein neuer Nachweis löst einen Entwurf aus; sonst schaukeln sich Anträge und Antworten auf | Ende-zu-Ende-Test mit dem echten Gmail-Konto |
 | 7 | Ausbau: Alias-Leaks, monatlicher Modus, Herkunftsketten, ggf. Integration | je Baustein |
 
 ## Vorgaben aus der offiziellen App-Doku
@@ -98,7 +104,7 @@ Quelle: https://contributors.home-assistant.io/apps/
 Das App-Passwort des Arbeits-Postfachs muss im Klartext an Gmail gehen. Es lässt sich nicht hashen. Selbst verschlüsseln bringt nichts, weil der Schlüssel daneben auf derselben Platte läge. Der Schutz kommt aus fünf Regeln:
 
 1. **Kleiner Schaden:** eigenes Konto nur für Broker-Post, App-Passwort statt Hauptpasswort, Zwei-Faktor an. Wenn es leakt, wird es im Google-Konto widerrufen und neu erzeugt.
-2. **Eine Kopie:** Das Passwort liegt nur in den App-Optionen (`/data/options.json`, Typ `password`). Es steht nie in der Datenbank, in Logs, in Fehlermeldungen oder im Repo. Tests belegen das, sobald das Postfach angebunden ist (Scheibe 2).
+2. **Eine Kopie:** Das Passwort liegt nur in den App-Optionen (`/data/options.json`, Typ `password`). Es steht nie in der Datenbank, in Logs, in Fehlermeldungen oder im Repo. Seit Scheibe 2 belegen Tests das auf jedem Ausgang mit einem erfundenen Prüf-Passwort: nicht in Ausgabe, Fehlermeldung, Ausnahme-Kette oder Datenbankdatei (auch `-wal` und `-shm`).
 3. **Backups verschlüsselt:** HA-Backups enthalten die Optionen. Den Backup-Schlüssel im Passwortmanager ablegen.
 4. **Host abgesichert:** Wer root auf Proxmox oder der HA-VM hat, kann die Optionen lesen. Deshalb SSH nur mit Schlüssel und Zwei-Faktor für HA-Admins.
 5. **Nicht sichtbar:** Die Oberfläche zeigt das Feld nur maskiert, das Dashboard nie.
@@ -110,3 +116,4 @@ Später optional: OAuth statt App-Passwort. Das Token ist genauso ein Geheimnis 
 - Anmeldung von Freunden ohne HA-Zugang: nur per E-Mail (Einladung, Code, Freigabe per Mail) oder mit Link von außen.
 - Nachweis, dass eine gesuchte Adresse zum Antragsteller gehört, wenn der Antrag vom Arbeits-Postfach kommt (Art. 12 Abs. 6).
 - Ob die automatische Erkennung (Discovery) auch mit einer eigenen HACS-Integration funktioniert.
+- Für wen die Adresse des Arbeits-Postfachs geschützt ist, damit ihre Nachweise in den Sensor und die Anträge einer Person fließen; vor Scheibe 5 oder 6 zu klären.

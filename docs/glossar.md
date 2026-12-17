@@ -23,7 +23,13 @@ Ein Begriff, eine Bedeutung. Im Code stehen die englischen Namen.
 | Stichtag | Gate-Tabelle in `applicability` | Ein Gesetz, das ab oder bis zu einem Datum gilt (Paraguay, Indien, Montenegro), nach dem Ortsdatum. Spiegelt Upstreams Datumslogik; ändert die sich, warnt der Abgleich. |
 | Anwendbarkeit | `applicable_entries`, `Applicability`, `Reason` | Welche Broker für eine Person gelten und mit welcher Rechtsgrundlage. Plattformen und Firmendaten stehen getrennt. |
 | Eintragsrolle | `EntryRole`, `classify_entries` | Was ein aktiver Broker-Listen-Eintrag ist: Alias, ausgelassen, Plattform oder Broker. Eine Stelle für Summen und Anwendbarkeit. |
-| Nachweis | `Evidence` | Ein Beleg, dass ein Broker eine Identität hat. Hat Quelle, Datum und Stärke. |
+| Nachweis | `Evidence`, `GradedEvidence`, `merge`, `list_evidence` (Tabelle `evidence`) | Ein Beleg, dass ein Broker eine Mailadresse hat. Eine Zeile pro Mailadresse, Broker, Ordnerrolle, Absender-Domain und Art des Treffers, mit erstem und letztem Eingangsdatum. Ein neuer Scan erweitert nur den Zeitraum. Personen erreicht er über eine Identität mit derselben Adresse. |
+| Postfach-Scan | `scan.run`, `ScanResult`, `RoleCounts` | Ein Lauf, der das Arbeits-Postfach nur lesend nach Broker-Mail durchsucht und Nachweise speichert. Liest jedes Mal alle Mails, in Paketen zu 500, jedes Paket in einer eigenen Transaktion. |
+| Absender-Domain | `Sender`, `parse_sender` | Die Domain der einen Adresse in der Kopfzeile `From`, kleingeschrieben und IDNA-kodiert. Eine Mail ohne lesbare Absender-Domain oder lesbares Datum wird übersprungen und gezählt. |
+| Broker-Domain | `DomainIndex`, `build_index`, `website_hosts` | Ein Website-Host eines aktiven Brokers oder einer Plattform, ohne führendes `www.`. Ein Alias beansprucht für seinen Haupteintrag. Teilen sich mehrere Einträge eine Domain oder eine übergeordnete, ist der Treffer geteilt. |
+| Ordnerrolle | `FolderRole` (`main`, `junk`) | Wo eine Mail lag: `main` ist der Ordner mit dem Merkmal `\All` (sonst `INBOX`), `junk` der mit `\Junk`. Gewählt nach Merkmal, nie nach Name. |
+| Stärke | `Strength` (`strong`, `weak`) | Wie belastbar ein Nachweis ist. `strong` nur für eine Website-Domain, die ein Broker allein beansprucht, im Ordner `main`; sonst `weak`. Wird beim Lesen berechnet, nie gespeichert. |
+| Postfach-Einstellungen | `MailboxSettings`, `Secret`, `load_options` | Server, Port, Benutzer, App-Passwort und Mailadresse des Arbeits-Postfachs aus den App-Optionen (`/data/options.json`). Das Passwort ist ein `Secret`, das seinen Wert nie zeigt. |
 | Fundstelle | `Finding` | Ein Broker zusammen mit allen Nachweisen zu einer Person. |
 | Herkunft | `Origin` | Von wem ein Broker die Daten hat, laut Auskunft nach Art. 15 Abs. 1 lit. g DSGVO. |
 | Antrag | `Request` | Ein Schreiben an einen Broker in einer Runde: Auskunft (Art. 15), Löschung (Art. 17), Widerspruch (Art. 21). |
