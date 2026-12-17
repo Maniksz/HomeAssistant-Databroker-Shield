@@ -182,6 +182,7 @@ def person_page(**changes: object) -> bytes:
         "tokens": ui_pages.form_tokens(KEY, USER),
         "person": person(),
         "places": PLACES,
+        "brokers": 0,
         "drafts": 0,
         "nothing_to_draft": None,
     }
@@ -469,24 +470,17 @@ class PersonPageTest(unittest.TestCase):
         self.assertEqual(
             items,
             [
-                "erika@example.orgaktuellunbestätigt – noch nicht geschützt"
+                "erika@example.orgMail-Adresseaktuellunbestätigt – noch nicht geschützt"
                 "Als früher markierenLöschen",
-                "+15550100123früherAls aktuell markierenLöschen",
-                "Musterweg 1, 12345 Musterstadt, DEaktuellAls früher markierenLöschen",
+                "+15550100123TelefonnummerfrüherAls aktuell markierenLöschen",
+                "Musterweg 1, 12345 Musterstadt, DEPostanschriftaktuellAls früher markierenLöschen",
             ],
         )
+        (contacts,) = [s for s in parsed.by_tag("section") if s.text.startswith("Kontaktdaten")]
+        self.assertEqual(len(parsed.by_class("identity")), 3)
+        self.assertEqual(contacts.attrs["class"], "card")
         headings = [h2.text for h2 in parsed.by_tag("h2")]
-        self.assertEqual(
-            headings,
-            [
-                "Mail-Adressen",
-                "Telefonnummern",
-                "Postanschriften",
-                "Regionen",
-                "Antrags-Entwürfe",
-                "Person löschen",
-            ],
-        )
+        self.assertEqual(headings, ["Person löschen", "Stand", "Kontaktdaten", "Regionen"])
 
     def test_confirmed_mail_shows_no_unconfirmed_hint(self) -> None:
         confirmed = StoredIdentity(
@@ -498,12 +492,17 @@ class PersonPageTest(unittest.TestCase):
         parsed = Parsed(person_page(person=person(identities=(confirmed,))))
 
         (item,) = parsed.by_class("identity")
-        self.assertEqual(item.text, "erika@example.orgaktuellAls früher markierenLöschen")
+        self.assertEqual(
+            item.text, "erika@example.orgMail-AdresseaktuellAls früher markierenLöschen"
+        )
 
-    def test_kind_without_identity_says_none_yet(self) -> None:
+    def test_kind_without_identity_shows_only_its_add_form(self) -> None:
         parsed = Parsed(person_page(person=person(identities=(ERIKA_MAIL,))))
 
-        self.assertEqual([p.text for p in parsed.by_class("empty")][:2], ["Noch keine."] * 2)
+        self.assertEqual(len(parsed.by_class("identity")), 1)
+        self.assertNotIn("Noch keine.", parsed.text)
+        parsed.form("add-identity", kind="phone")
+        parsed.form("add-identity", kind="postal_address")
 
     def test_each_identity_has_a_status_and_a_delete_form(self) -> None:
         parsed = Parsed(person_page())
@@ -577,10 +576,27 @@ class PersonPageTest(unittest.TestCase):
             for name in ("email", "phone")
         }
         self.assertEqual(modes, {"email": "email", "phone": "tel"})
+        adders = [d for d in parsed.by_class("add") if d.tag == "details"]
         self.assertEqual(
-            [h3.text for h3 in parsed.by_tag("h3")],
-            ["Mail-Adresse hinzufügen", "Telefonnummer hinzufügen", "Postanschrift hinzufügen"],
+            [d.text.split("hinzufügen")[0] + "hinzufügen" for d in adders],
+            [
+                "Mail-Adresse hinzufügen",
+                "Telefonnummer hinzufügen",
+                "Postanschrift hinzufügen",
+                "Region hinzufügen",
+            ],
         )
+        self.assertEqual(
+            [s.text for s in parsed.by_tag("summary")],
+            [
+                "Mail-Adresse hinzufügen",
+                "Telefonnummer hinzufügen",
+                "Postanschrift hinzufügen",
+                "Region hinzufügen",
+            ],
+        )
+        # A fresh page folds the contact forms; the region form is open while none is chosen.
+        self.assertEqual(["open" in d.attrs for d in adders], [False, False, False, True])
 
     def test_refused_identity_refills_only_its_own_kind_and_escapes_the_message(self) -> None:
         detail = "email address 'x\"<i>' needs exactly one @ and no spaces"
@@ -605,6 +621,8 @@ class PersonPageTest(unittest.TestCase):
             [r.attrs["value"] for r in phone.fields("status") if "checked" in r.attrs], ["current"]
         )
         self.assertEqual(len(parsed.by_class("field-error")), 1)
+        opened = [d.text.split(" ")[0] for d in parsed.by_tag("details") if "open" in d.attrs]
+        self.assertEqual(opened, ["Mail-Adresse", "Region"])
         self.assertNotIn(b"<i>", page)
         self.assertIn(b"&#x27;x&quot;&lt;i&gt;&#x27;", page)
 
@@ -728,11 +746,13 @@ class PersonPageTest(unittest.TestCase):
             items,
             [
                 "atlantisnicht mehr gelistetEntfernen",
-                "Brazil – noch keine Anträge (Erstausbau EU/USA)Entfernen",
+                "Brazilnoch keine Anträge (Erstausbau EU/USA)Entfernen",
                 "CaliforniaEntfernen",
                 "European UnionEntfernen",
             ],
         )
+        (picker,) = [d for d in parsed.by_tag("details") if d.text.startswith("Region")]
+        self.assertNotIn("open", picker.attrs)
         for region in regions:
             with self.subTest(region=region.code):
                 form = parsed.form("remove-region", region=region.code)
@@ -768,10 +788,62 @@ class PersonPageTest(unittest.TestCase):
         self.assertIn("Frühere Backups enthalten die Daten weiterhin.", parsed.text)
         (label,) = form.by_tag("label")
         self.assertEqual(label.text, " Ja, diese Person endgültig löschen *")
-        (button,) = form.by_tag("button")
+        cancel, button = form.by_tag("button")
+        self.assertEqual(cancel.text, "Abbrechen")
         self.assertEqual(
-            (button.attrs, button.text), ({"class": "button danger"}, "Person löschen")
+            (button.attrs, button.text), ({"class": "button loud-danger"}, "Person löschen")
         )
+
+    def test_delete_opens_as_a_dialog_from_a_button_beside_the_name(self) -> None:
+        parsed = Parsed(person_page())
+
+        (head,) = parsed.by_class("page-head")
+        self.assertEqual(head.text, "Erika MusterPerson löschen")
+        opener = [b for b in parsed.by_tag("button") if b.attrs.get("popovertarget")]
+        self.assertEqual(
+            [(b.attrs, b.text) for b in opener],
+            [
+                (
+                    {"class": "button danger", "type": "button", "popovertarget": "delete-person"},
+                    "Person löschen",
+                ),
+                (
+                    {
+                        "class": "button secondary",
+                        "type": "button",
+                        "popovertarget": "delete-person",
+                        "popovertargetaction": "hide",
+                    },
+                    "Abbrechen",
+                ),
+            ],
+        )
+        (dialog,) = [e for e in parsed.elements if e.attrs.get("id") == "delete-person"]
+        self.assertEqual(
+            dialog.attrs,
+            {
+                "class": "dialog",
+                "id": "delete-person",
+                "popover": None,
+                "role": "dialog",
+                "aria-labelledby": "delete-person-heading",
+            },
+        )
+        self.assertTrue(dialog.text.startswith("Person löschenLöscht die Person"))
+
+    def test_a_refused_delete_shows_its_form_open_on_the_page(self) -> None:
+        refused = FormErrors(
+            form=Form.DELETE_PERSON,
+            person_id=7,
+            values={"person": "7"},
+            errors={Field.CONFIRM: FieldError(problem=Problem.REQUIRED)},
+        )
+        parsed = Parsed(person_page(refill=refused))
+
+        (dialog,) = [e for e in parsed.elements if e.attrs.get("id") == "delete-person"]
+        self.assertEqual(dialog.attrs["class"], "card")
+        self.assertNotIn("popover", dialog.attrs)
+        self.assertNotIn("Abbrechen", dialog.text)
 
     def test_unconfirmed_delete_shows_its_error_and_a_busy_retry_keeps_the_tick(self) -> None:
         refused = FormErrors(
@@ -816,11 +888,11 @@ class PersonPageTest(unittest.TestCase):
         self.assertEqual(notice.text, "War schon vorhanden; nichts geändert.")
 
 
-DRAFTS_HEADING = "Antrags-Entwürfe"
+DRAFTS_HEADING = "Stand"
 
 
 def drafts_section(page: bytes) -> tuple[str, Parsed]:
-    """The drafts card's text, and the page parsed."""
+    """The status card's text, with the drafts and their buttons, and the page parsed."""
     parsed = Parsed(page)
     (section,) = [
         element for element in parsed.by_tag("section") if element.text.startswith(DRAFTS_HEADING)
@@ -838,7 +910,8 @@ class DraftsSectionTest(unittest.TestCase):
 
         self.assertEqual(
             text,
-            "Antrags-EntwürfeEntwürfe: 0Entwürfe werden noch nicht gesendet.Entwürfe anlegen",
+            "Stand0 Regionen0 zutreffende Broker0 Entwürfe"
+            "Entwürfe werden noch nicht gesendet.Entwürfe anlegen",
         )
         self.assertEqual(draft_forms(parsed), ["create-drafts"])
         form = parsed.form("create-drafts")
@@ -853,12 +926,12 @@ class DraftsSectionTest(unittest.TestCase):
 
         self.assertEqual(
             text,
-            "Antrags-EntwürfeEntwürfe: 231"
+            "Stand0 Regionen0 zutreffende Broker231 Entwürfe"
             "Entwürfe werden noch nicht gesendet."
-            "Entwürfe anlegen"
-            "Alle Entwürfe verwerfen",
+            "Alle Entwürfe verwerfen"
+            "Entwürfe anlegen",
         )
-        self.assertEqual(draft_forms(parsed), ["create-drafts", "discard-drafts"])
+        self.assertEqual(draft_forms(parsed), ["discard-drafts", "create-drafts"])
         form = parsed.form("discard-drafts")
         self.assertEqual(form.value("person"), "7")
         self.assertEqual(form.value("csrf"), TOKENS[Form.DISCARD_DRAFTS])
@@ -884,8 +957,10 @@ class DraftsSectionTest(unittest.TestCase):
 
                 self.assertEqual(
                     text,
-                    f"Antrags-EntwürfeEntwürfe: 0Entwürfe werden noch nicht gesendet.{why}",
+                    "Stand0 Regionen0 zutreffende Broker0 Entwürfe"
+                    f"Entwürfe werden noch nicht gesendet.{why}",
                 )
+                self.assertEqual(parsed.by_class("card-actions"), [])
                 self.assertEqual(draft_forms(parsed), [])
                 (shown,) = [e for e in parsed.by_class("empty") if e.text == why]
                 self.assertEqual(shown.tag, "p")
@@ -896,17 +971,29 @@ class DraftsSectionTest(unittest.TestCase):
 
         self.assertEqual(
             text,
-            "Antrags-EntwürfeEntwürfe: 3"
+            "Stand0 Regionen0 zutreffende Broker3 Entwürfe"
             "Entwürfe werden noch nicht gesendet."
             "noch keine Anträge (Erstausbau EU/USA)"
             "Alle Entwürfe verwerfen",
         )
         self.assertEqual(draft_forms(parsed), ["discard-drafts"])
 
-    def test_drafts_section_sits_between_regions_and_delete(self) -> None:
-        headings = texts(person_page(), "h2")
+    def test_status_card_counts_regions_brokers_and_drafts_before_the_details(self) -> None:
+        regions = (
+            PersonRegion(code="eu", listed=True, first_buildout=True),
+            PersonRegion(code="brazil", listed=True, first_buildout=False),
+        )
+        page = person_page(person=person(regions=regions), brokers=807, drafts=12)
+        parsed = Parsed(page)
 
-        self.assertEqual(headings[-3:], ["Regionen", DRAFTS_HEADING, "Person löschen"])
+        stats = [(s.text, s.tag) for s in parsed.by_class("stat")]
+        self.assertEqual(
+            stats,
+            [("2 Regionen", "p"), ("807 zutreffende Broker", "p"), ("12 Entwürfe", "p")],
+        )
+        self.assertEqual(texts(page, "h2")[1:], [DRAFTS_HEADING, "Kontaktdaten", "Regionen"])
+        (columns,) = parsed.by_class("columns")
+        self.assertEqual(columns.tag, "div")
 
     def test_delete_says_it_deletes_the_drafts_too(self) -> None:
         self.assertIn(
@@ -1107,7 +1194,7 @@ def every_page() -> dict[str, bytes]:
 
 HTML_TAGS = frozenset(
     "html head meta title link body header nav main a h1 h2 h3 p section ul li form input"
-    " button div label span fieldset legend select option dl dt dd".split()
+    " button div label span fieldset legend select option dl dt dd details summary".split()
 )
 """Every tag the panel writes, lowercase as the pages write them."""
 
@@ -1385,16 +1472,49 @@ class OutlineTest(unittest.TestCase):
             drafts=4,
             nothing_to_draft=NothingToDraft.OUTSIDE_FIRST_BUILDOUT,
         )
+        add_identity = ["details.add", "summary", *ADD_IDENTITY]
+        stat = ["p.stat", "span.stat-num", "span.stat-label"]
         self.assertEqual(
             outline(page),
             [
+                "a.back",
+                "div.page-head",
                 "h1",
+                "button.button.danger",
                 "p.banner",
+                "div.dialog",
+                "h2",
+                "p",
+                "form",
+                "input",
+                "input",
+                "div.field",
+                "label",
+                "input",
+                "span.required",
+                "div.dialog-actions",
+                "button.button.secondary",
+                "button.button.loud-danger",
+                "section.card",
+                "h2",
+                "div.stats",
+                *stat * 3,
+                "p.hint",
+                "p.empty",
+                "div.card-actions",
+                "form",
+                "input",
+                "input",
+                "button.button.danger",
+                "div.columns",
                 "section.card",
                 "h2",
                 "ul.list",
                 "li.item.identity",
+                "div.item-text",
                 "span.value",
+                "span.secondary",
+                "span",
                 "span.badge",
                 "span.badge.warn",
                 "div.actions",
@@ -1404,39 +1524,38 @@ class OutlineTest(unittest.TestCase):
                 "form",
                 *["input"] * 3,
                 "button.button.danger",
-                "h3",
-                *ADD_IDENTITY,
+                *add_identity,
                 *FIELD,
                 "p.hint",
                 *STATUS,
+                "div.form-actions",
                 "button.button",
-                "section.card",
-                "h2",
-                "p.empty",
-                "h3",
-                *ADD_IDENTITY,
+                *add_identity,
                 *FIELD,
                 "p.hint",
                 *STATUS,
+                "div.form-actions",
                 "button.button",
-                "section.card",
-                "h2",
-                "p.empty",
-                "h3",
-                *ADD_IDENTITY,
+                *add_identity,
                 *FIELD * 4,
                 "p.hint",
                 *STATUS,
+                "div.form-actions",
                 "button.button",
                 "section.card",
                 "h2",
                 "ul.list",
                 "li.item.region",
+                "div.item-text",
                 "span.value",
-                "span.hint",
+                "span.secondary",
+                "span.badge",
+                "div.actions",
                 "form",
                 *["input"] * 3,
                 "button.button.secondary",
+                "details.add",
+                "summary",
                 "form",
                 "input",
                 "input",
@@ -1446,27 +1565,8 @@ class OutlineTest(unittest.TestCase):
                 "select",
                 "option",
                 "option",
+                "div.form-actions",
                 "button.button",
-                "section.card",
-                "h2",
-                "p",
-                "p.hint",
-                "p.empty",
-                "form",
-                "input",
-                "input",
-                "button.button.danger",
-                "section.card",
-                "h2",
-                "p",
-                "form",
-                "input",
-                "input",
-                "div.field",
-                "label",
-                "input",
-                "span.required",
-                "button.button.danger",
             ],
         )
 

@@ -427,7 +427,10 @@ def ae1_sensor_and_drafts(proxy: Proxy, control: smoke_core.Control, user: str) 
     # are the sum of the laws over the applicable brokers. Every broker that applies to eu
     # cites one law there, so for a person in eu only the drafts equal the sensor's count.
     shown = press(proxy, user, person, Form.CREATE_DRAFTS, Notice.DRAFTED)
-    check(ui_text.draft_count(applicable) in shown.text, "the page shows another draft count")
+    check(f"{applicable} {ui_text.STAT_DRAFTS}" in shown.text, "the page shows another draft count")
+    check(
+        f"{applicable} {ui_text.STAT_BROKERS}" in shown.text, "the page shows another broker count"
+    )
     sensor_shows(control, ERIKA_NAME, str(applicable), applicable)
     ok(f"AE1: the first press makes drafts {applicable}, on the page and the sensor")
     mark = len(control.dump().requests)

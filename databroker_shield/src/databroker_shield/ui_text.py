@@ -121,17 +121,13 @@ FIRST_EMAIL_HINT = "Wird unbestätigt gespeichert – noch nicht geschützt."
 ADD_BUTTON = "Hinzufügen"
 
 # Person page
-KIND_HEADINGS: Mapping[IdentityKind, str] = {
-    IdentityKind.EMAIL: "Mail-Adressen",
-    IdentityKind.PHONE: "Telefonnummern",
-    IdentityKind.POSTAL_ADDRESS: "Postanschriften",
-}
+BACK_TO_PERSONS = "Alle Personen"
+CONTACTS_HEADING = "Kontaktdaten"
 KIND_ADD_HEADINGS: Mapping[IdentityKind, str] = {
     IdentityKind.EMAIL: "Mail-Adresse hinzufügen",
     IdentityKind.PHONE: "Telefonnummer hinzufügen",
     IdentityKind.POSTAL_ADDRESS: "Postanschrift hinzufügen",
 }
-NONE_YET = "Noch keine."
 STATUS_LEGEND = "Status"
 STATUSES: Mapping[IdentityStatus, str] = {
     IdentityStatus.CURRENT: "aktuell",
@@ -145,6 +141,13 @@ UNCONFIRMED = "unbestätigt – noch nicht geschützt"
 DELETE_BUTTON = "Löschen"
 EMAIL_LABEL = "Mail-Adresse"
 PHONE_LABEL = "Telefonnummer"
+POSTAL_LABEL = "Postanschrift"
+KIND_LABELS: Mapping[IdentityKind, str] = {
+    IdentityKind.EMAIL: EMAIL_LABEL,
+    IdentityKind.PHONE: PHONE_LABEL,
+    IdentityKind.POSTAL_ADDRESS: POSTAL_LABEL,
+}
+"""The kind of a contact entry, shown in its row."""
 PHONE_HINT = "International, beginnend mit +."
 STREET_LABEL = "Straße und Hausnummer"
 POSTAL_CODE_LABEL = "Postleitzahl"
@@ -156,6 +159,7 @@ REGIONS_HEADING = "Regionen"
 NO_REGIONS = "Noch keine Region gewählt."
 REGION_LABEL = "Region"
 REGION_PLACEHOLDER = "Region wählen"
+ADD_REGION_HEADING = "Region hinzufügen"
 NO_REQUESTS_YET = "noch keine Anträge (Erstausbau EU/USA)"
 """What a region outside the first build-out gets, by the settled decision."""
 NOT_BUILT_OUT = f" – {NO_REQUESTS_YET}"
@@ -165,7 +169,10 @@ REGIONS_AFTER_SYNC = (
     "Regionen stehen nach der ersten erfolgreichen Synchronisierung der Broker-Liste zur Wahl."
 )
 
-DRAFTS_HEADING = "Antrags-Entwürfe"
+STATUS_HEADING = "Stand"
+STAT_REGIONS = "Regionen"
+STAT_BROKERS = "zutreffende Broker"
+STAT_DRAFTS = "Entwürfe"
 DRAFTS_NOT_SENT = "Entwürfe werden noch nicht gesendet."
 CREATE_DRAFTS_BUTTON = "Entwürfe anlegen"
 DISCARD_DRAFTS_BUTTON = "Alle Entwürfe verwerfen"
@@ -178,10 +185,6 @@ NOTHING_TO_DRAFT: Mapping[NothingToDraft, str] = {
 """Why a press can draft nothing; shown instead of the create button."""
 
 
-def draft_count(count: int) -> str:
-    return f"Entwürfe: {count}"
-
-
 DELETE_PERSON_HEADING = "Person löschen"
 DELETE_PERSON_TEXT = (
     "Löscht die Person mit allen Mail-Adressen, Telefonnummern, Postanschriften,"
@@ -189,6 +192,7 @@ DELETE_PERSON_TEXT = (
 )
 DELETE_PERSON_CONFIRM = "Ja, diese Person endgültig löschen"
 DELETE_PERSON_BUTTON = "Person löschen"
+CANCEL_BUTTON = "Abbrechen"
 
 PROBLEMS: Mapping[Problem, str] = {
     Problem.REQUIRED: "Bitte ausfüllen.",

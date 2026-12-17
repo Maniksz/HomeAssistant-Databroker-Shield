@@ -35,6 +35,8 @@
   --badge-text: #424242;
   --warn-bg: #fff2db;
   --warn-text: #7a4a00;
+  --scrim: #000000;
+  --dialog: #ffffff;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -63,6 +65,8 @@
     --badge-text: #e1e1e1;
     --warn-bg: #3b301a;
     --warn-text: #ffd27a;
+    --scrim: #000000;
+    --dialog: #282828;
   }
 }
 
@@ -135,6 +139,38 @@ main {
   padding: 24px 16px 48px;
 }
 
+main.wide {
+  max-width: 1104px;
+}
+
+.back {
+  display: inline-block;
+  margin: 0 0 8px;
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.back::before {
+  content: "‹ ";
+}
+
+.page-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  margin: 0 0 24px;
+}
+
+.page-head h1 {
+  margin: 0;
+}
+
+.page-head .button.danger {
+  background-color: var(--bg);
+}
+
 h1 {
   margin: 0 0 24px;
   font-size: 28px;
@@ -167,6 +203,55 @@ h3 {
   background-color: var(--card);
 }
 
+/* Two columns where the page is wide enough, one below the other on a phone. */
+.columns {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr));
+  align-items: start;
+  gap: 0 16px;
+}
+
+.stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.stat {
+  margin: 0;
+  padding: 12px 16px;
+  border-radius: 8px;
+  color: var(--text);
+  background-color: var(--field);
+}
+
+.stat-num {
+  display: block;
+  font-size: 28px;
+  line-height: 36px;
+}
+
+.stat-label {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--muted);
+  background-color: var(--field);
+}
+
+.stats + .hint {
+  margin-top: 12px;
+}
+
+.card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin: 16px -16px -16px;
+  padding: 8px;
+  border-top: 1px solid var(--border);
+}
+
 .list {
   margin: 0 -16px 8px;
   padding: 0;
@@ -193,15 +278,27 @@ h3 {
   border-top: 0;
 }
 
-.value {
-  font-size: 16px;
-  line-height: 24px;
+.item-text {
+  flex: 1 1 160px;
+  min-width: 0;
 }
 
-.identity .value,
-.region .value {
-  flex: 1 1 200px;
+.value {
+  display: block;
+  font-size: 16px;
+  line-height: 24px;
   overflow-wrap: anywhere;
+}
+
+.secondary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--muted);
 }
 
 .actions {
@@ -209,6 +306,12 @@ h3 {
   flex-wrap: wrap;
   gap: 0 4px;
   margin-left: auto;
+}
+
+/* A plain button's text lines up with the card's edge. */
+.identity .actions,
+.region .actions {
+  margin-right: -12px;
 }
 
 .badge {
@@ -239,6 +342,83 @@ p.hint {
 
 form {
   margin: 0;
+}
+
+/* An add form folded under a line, opened without script. */
+details.add {
+  margin: 0 -16px;
+  border-top: 1px solid var(--border);
+}
+
+details.add > summary {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 48px;
+  padding: 0 16px;
+  font-weight: 500;
+  list-style: none;
+  cursor: pointer;
+  color: var(--link);
+}
+
+details.add > summary::-webkit-details-marker {
+  display: none;
+}
+
+details.add > summary::before {
+  content: "+";
+  width: 24px;
+  font-size: 24px;
+  font-weight: 400;
+  text-align: center;
+}
+
+details.add[open] > summary::before {
+  content: "–";
+}
+
+.card > details.add:last-child {
+  margin-bottom: -16px;
+}
+
+details.add > form {
+  padding: 8px 16px 16px;
+}
+
+.form-actions,
+.dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* HA's dialog: a popover over a dimmed page. */
+.dialog {
+  box-sizing: border-box;
+  width: min(560px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  margin: auto;
+  padding: 24px;
+  border: 0;
+  border-radius: 24px;
+  color: var(--text);
+  background-color: var(--dialog);
+}
+
+.dialog .button.secondary {
+  color: var(--link);
+  background-color: var(--dialog);
+}
+
+.dialog::backdrop {
+  opacity: 0.32;
+  background-color: var(--scrim);
+}
+
+.dialog h2 {
+  margin: 0 0 16px;
 }
 
 .field {

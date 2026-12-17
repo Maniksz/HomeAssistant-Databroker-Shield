@@ -201,7 +201,7 @@ class PanelTestCase(unittest.TestCase):
         page = self.get(f"/person?id={person_id}")
         self.assertEqual(page.status, 200)
         text, parsed = drafts_section(page.body)
-        shown = re.search(r"Entwürfe: ([0-9]+)", text)
+        shown = re.search(r"([0-9]+) Entwürfe", text)
         assert shown is not None
         return int(shown[1]), text, draft_forms(parsed)
 
@@ -394,6 +394,8 @@ class DraftsTest(PanelTestCase):
         self.assertEqual(expected, len(brokers))
         self.assertGreater(expected, 0)
         self.assertEqual(self.shown_drafts(person)[0], 0)
+        brokers_shown = self.shown_drafts(person)[1]
+        self.assertIn(f"{len(brokers)} zutreffende Broker", brokers_shown)
 
         first = self.post(Form.CREATE_DRAFTS, {"person": person})
 
@@ -403,7 +405,7 @@ class DraftsTest(PanelTestCase):
         count, text, forms = self.shown_drafts(person)
         self.assertEqual(count, expected)
         self.assertIn(ui_text.DRAFTS_NOT_SENT, text)
-        self.assertEqual(forms, [Form.CREATE_DRAFTS, Form.DISCARD_DRAFTS])
+        self.assertEqual(forms, [Form.DISCARD_DRAFTS, Form.CREATE_DRAFTS])
         self.assertEqual(self.drafts(), expected)
         drafted = self.get(f"/{first.header('Location')}")
         (notice,) = Parsed(drafted.body).by_class("notice")

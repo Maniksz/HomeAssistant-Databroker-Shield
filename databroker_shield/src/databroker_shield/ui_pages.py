@@ -57,6 +57,8 @@ class PersonView:
     person: Person
     places: tuple[ListedPlace, ...]
     """Every place upstream lists; empty before the first sync."""
+    brokers: int
+    """How many brokers apply to the person's regions; 0 when nothing can be drafted."""
     drafts: int
     """How many drafts the person has."""
     nothing_to_draft: NothingToDraft | None
@@ -133,8 +135,14 @@ _TABS = (("./", ui_text.NAV_PERSONS), ("mailbox", ui_text.NAV_MAILBOX))
 """The top bar's tabs: each route with its label."""
 
 
-def _document(heading: str, *body: Node, tab: str | None = None) -> bytes:
-    """A page; ``tab`` is the route of the tab it belongs to, None for a fixed page."""
+def _document(
+    heading: str, *body: Node, tab: str | None = None, top_of_main: Node = None, wide: bool = False
+) -> bytes:
+    """A page; ``tab`` is the route of the tab it belongs to, None for a fixed page.
+
+    ``top_of_main`` replaces the plain ``h1`` of ``heading``; a ``wide`` page has room
+    for two columns.
+    """
     head = _el(
         "head",
         _el("meta", charset="utf-8"),
@@ -154,7 +162,9 @@ def _document(heading: str, *body: Node, tab: str | None = None) -> bytes:
         ),
         class_="top",
     )
-    page = _el("html", head, _el("body", top, _el("main", _el("h1", heading), body)), lang="de")
+    first = _el("h1", heading) if top_of_main is None else top_of_main
+    main = _el("main", first, body, class_="wide" if wide else None)
+    page = _el("html", head, _el("body", top, main), lang="de")
     return f"<!DOCTYPE html>\n{page}\n".encode()
 
 
@@ -311,20 +321,37 @@ def _field_error(
 
 
 def person_page(view: PersonView) -> bytes:
-    """One person: identities by kind with their forms, regions, and the delete section."""
+    """One person: name with the delete button, the status, contact data and regions."""
     person = view.person
-    sections = [_identity_section(view, kind) for kind in _KIND_ORDER]
+    top = (
+        _el("a", ui_text.BACK_TO_PERSONS, class_="back", href="./"),
+        _el(
+            "div",
+            _el("h1", person.display_name),
+            _el(
+                "button",
+                ui_text.DELETE_PERSON_BUTTON,
+                class_="button danger",
+                type="button",
+                popovertarget=_DELETE_DIALOG,
+            ),
+            class_="page-head",
+        ),
+    )
     return _document(
         person.display_name,
         _alerts(view.banner, view.notice),
-        sections,
-        _region_section(view),
-        _drafts_section(view),
-        _delete_section(view),
+        _delete_dialog(view),
+        _status_section(view),
+        _el("div", _contacts_section(view), _region_section(view), class_="columns"),
         tab="./",
+        top_of_main=top,
+        wide=True,
     )
 
 
+_DELETE_DIALOG = "delete-person"
+"""The id of the delete dialog, which the button beside the name opens."""
 _KIND_ORDER = (IdentityKind.EMAIL, IdentityKind.PHONE, IdentityKind.POSTAL_ADDRESS)
 _OTHER_STATUS = {
     IdentityStatus.CURRENT: IdentityStatus.FORMER,
@@ -332,15 +359,74 @@ _OTHER_STATUS = {
 }
 
 
-def _identity_section(view: PersonView, kind: IdentityKind) -> Markup:
-    held = [identity for identity in view.person.identities if identity.value.kind is kind]
-    items = [_identity_item(view, identity) for identity in held]
-    listing = _el("ul", items, class_="list") if items else _empty(ui_text.NONE_YET)
+def _status_section(view: PersonView) -> Markup:
+    """The counts, that nothing is sent, why nothing can be drafted, then the draft buttons."""
+    person_id = view.person.id
+    stats = _el(
+        "div",
+        _stat(len(view.person.regions), ui_text.STAT_REGIONS),
+        _stat(view.brokers, ui_text.STAT_BROKERS),
+        _stat(view.drafts, ui_text.STAT_DRAFTS),
+        class_="stats",
+    )
+    discard = (
+        _form(
+            Form.DISCARD_DRAFTS,
+            view.tokens,
+            _button(ui_text.DISCARD_DRAFTS_BUTTON, "danger"),
+            person=person_id,
+        )
+        if view.drafts
+        else None
+    )
+    create = (
+        _form(
+            Form.CREATE_DRAFTS,
+            view.tokens,
+            _button(ui_text.CREATE_DRAFTS_BUTTON),
+            person=person_id,
+        )
+        if view.nothing_to_draft is None
+        else None
+    )
+    why = (
+        None
+        if view.nothing_to_draft is None
+        else _empty(ui_text.NOTHING_TO_DRAFT[view.nothing_to_draft])
+    )
+    actions = _el("div", discard, create, class_="card-actions") if discard or create else None
     return _card(
-        ui_text.KIND_HEADINGS[kind],
-        listing,
-        _el("h3", ui_text.KIND_ADD_HEADINGS[kind]),
-        _add_identity_form(view, kind),
+        ui_text.STATUS_HEADING,
+        stats,
+        _el("p", ui_text.DRAFTS_NOT_SENT, class_="hint"),
+        why,
+        actions,
+    )
+
+
+def _stat(count: int, label: str) -> Markup:
+    return _el(
+        "p",
+        _el("span", count, class_="stat-num"),
+        " ",
+        _el("span", label, class_="stat-label"),
+        class_="stat",
+    )
+
+
+def _contacts_section(view: PersonView) -> Markup:
+    """Every identity in one list, by kind, then one folded add form per kind."""
+    held = [
+        identity
+        for kind in _KIND_ORDER
+        for identity in view.person.identities
+        if identity.value.kind is kind
+    ]
+    items = [_identity_item(view, identity) for identity in held]
+    return _card(
+        ui_text.CONTACTS_HEADING,
+        _el("ul", items, class_="list") if items else None,
+        (_add_identity_form(view, kind) for kind in _KIND_ORDER),
     )
 
 
@@ -354,9 +440,18 @@ def _identity_item(view: PersonView, identity: StoredIdentity) -> Markup:
     unconfirmed = identity.value.kind is IdentityKind.EMAIL and identity.verified_at is None
     return _el(
         "li",
-        _el("span", _value_text(identity.value), class_="value"),
-        _el("span", ui_text.STATUSES[identity.status], class_="badge"),
-        _el("span", ui_text.UNCONFIRMED, class_="badge warn") if unconfirmed else None,
+        _el(
+            "div",
+            _el("span", _value_text(identity.value), class_="value"),
+            _el(
+                "span",
+                _el("span", ui_text.KIND_LABELS[identity.value.kind]),
+                _el("span", ui_text.STATUSES[identity.status], class_="badge"),
+                _el("span", ui_text.UNCONFIRMED, class_="badge warn") if unconfirmed else None,
+                class_="secondary",
+            ),
+            class_="item-text",
+        ),
         _el(
             "div",
             _form(
@@ -390,18 +485,29 @@ def _value_text(value: IdentityValue) -> str:
             return ui_text.postal_line(value)
 
 
+def _folded(summary: str, form: Markup, *, open_: bool) -> Markup:
+    """A form folded under a line that opens it, without script."""
+    return _el("details", _el("summary", summary), form, class_="add", open=open_)
+
+
 def _add_identity_form(view: PersonView, kind: IdentityKind) -> Markup:
     prefix = f"add-{kind}"
     refill = _refill_for(view.refill, Form.ADD_IDENTITY, kind=kind)
-    return _form(
+    form = _form(
         Form.ADD_IDENTITY,
         view.tokens,
         _IDENTITY_FIELDS[kind](prefix, refill),
         _status_choice(prefix, refill),
-        _button(ui_text.ADD_BUTTON),
+        _submit(ui_text.ADD_BUTTON),
         person=view.person.id,
         kind=kind,
     )
+    return _folded(ui_text.KIND_ADD_HEADINGS[kind], form, open_=refill is not _FRESH)
+
+
+def _submit(text: str) -> Markup:
+    """A form's own button, at the end of its row."""
+    return _el("div", _button(text), class_="form-actions")
 
 
 _IDENTITY_FIELDS: Mapping[IdentityKind, Callable[[str, _Refill], Node]] = {
@@ -466,16 +572,25 @@ def _region_name(region: PersonRegion, labels: Mapping[str, str]) -> str:
 
 
 def _region_item(view: PersonView, region: PersonRegion, labels: Mapping[str, str]) -> Markup:
+    hint = _region_hint(region)
     return _el(
         "li",
-        _el("span", _region_name(region, labels), class_="value"),
-        _region_hint(region),
-        _form(
-            Form.REMOVE_REGION,
-            view.tokens,
-            _button(ui_text.REMOVE_BUTTON, "secondary"),
-            person=view.person.id,
-            region=region.code,
+        _el(
+            "div",
+            _el("span", _region_name(region, labels), class_="value"),
+            None if hint is None else _el("span", hint, class_="secondary"),
+            class_="item-text",
+        ),
+        _el(
+            "div",
+            _form(
+                Form.REMOVE_REGION,
+                view.tokens,
+                _button(ui_text.REMOVE_BUTTON, "secondary"),
+                person=view.person.id,
+                region=region.code,
+            ),
+            class_="actions",
         ),
         class_="item region",
     )
@@ -486,15 +601,17 @@ def _region_hint(region: PersonRegion) -> Markup | None:
     if not region.listed:
         return _el("span", ui_text.NOT_LISTED, class_="badge warn")
     if not region.first_buildout:
-        return _el("span", ui_text.NOT_BUILT_OUT, class_="hint")
+        return _el("span", ui_text.NO_REQUESTS_YET, class_="badge")
     return None
 
 
 def _region_picker(view: PersonView) -> Markup:
+    """The folded region form; open while the person has no region or its error shows."""
     if not view.places:
         return _empty(ui_text.REGIONS_AFTER_SYNC)
     field_id = "add-region-region"
-    error = _refill_for(view.refill, Form.ADD_REGION).errors.get(Field.REGION)
+    refill = _refill_for(view.refill, Form.ADD_REGION)
+    error = refill.errors.get(Field.REGION)
     error_id = f"{field_id}-error"
     places = sorted(view.places, key=lambda place: (place.label.casefold(), place.code))
     options = (
@@ -524,47 +641,27 @@ def _region_picker(view: PersonView) -> Markup:
         _field_error(error_id, error),
         class_="field",
     )
-    return _form(
-        Form.ADD_REGION, view.tokens, field, _button(ui_text.ADD_BUTTON), person=view.person.id
+    form = _form(
+        Form.ADD_REGION, view.tokens, field, _submit(ui_text.ADD_BUTTON), person=view.person.id
+    )
+    return _folded(
+        ui_text.ADD_REGION_HEADING,
+        form,
+        open_=not view.person.regions or refill is not _FRESH,
     )
 
 
-def _drafts_section(view: PersonView) -> Markup:
-    """The count, that nothing is sent, then the create button or why there is none."""
-    person_id = view.person.id
-    if view.nothing_to_draft is None:
-        create = _form(
-            Form.CREATE_DRAFTS,
-            view.tokens,
-            _button(ui_text.CREATE_DRAFTS_BUTTON),
-            person=person_id,
-        )
-    else:
-        create = _empty(ui_text.NOTHING_TO_DRAFT[view.nothing_to_draft])
-    discard = (
-        _form(
-            Form.DISCARD_DRAFTS,
-            view.tokens,
-            _button(ui_text.DISCARD_DRAFTS_BUTTON, "danger"),
-            person=person_id,
-        )
-        if view.drafts
-        else None
-    )
-    return _card(
-        ui_text.DRAFTS_HEADING,
-        _el("p", ui_text.draft_count(view.drafts)),
-        _el("p", ui_text.DRAFTS_NOT_SENT, class_="hint"),
-        create,
-        discard,
-    )
+def _delete_dialog(view: PersonView) -> Markup:
+    """The delete confirmation: a dialog the button opens, or a card while its error shows.
 
-
-def _delete_section(view: PersonView) -> Markup:
+    A popover opens without script. The server cannot open it, so a refused delete
+    shows the same form as a card on the page instead.
+    """
     field_id = "delete-person-confirm"
     refill = _refill_for(view.refill, Form.DELETE_PERSON)
     error = refill.errors.get(Field.CONFIRM)
     error_id = f"{field_id}-error"
+    as_dialog = refill is _FRESH
     confirm = _el(
         "input",
         id=field_id,
@@ -590,14 +687,41 @@ def _delete_section(view: PersonView) -> Markup:
         _field_error(error_id, error),
         class_="field",
     )
+    cancel = (
+        _el(
+            "button",
+            ui_text.CANCEL_BUTTON,
+            class_="button secondary",
+            type="button",
+            popovertarget=_DELETE_DIALOG,
+            popovertargetaction="hide",
+        )
+        if as_dialog
+        else None
+    )
     form = _form(
         Form.DELETE_PERSON,
         view.tokens,
         field,
-        _button(ui_text.DELETE_PERSON_BUTTON, "danger"),
+        _el(
+            "div",
+            cancel,
+            _button(ui_text.DELETE_PERSON_BUTTON, "loud-danger"),
+            class_="dialog-actions",
+        ),
         person=view.person.id,
     )
-    return _card(ui_text.DELETE_PERSON_HEADING, _el("p", ui_text.DELETE_PERSON_TEXT), form)
+    return _el(
+        "div",
+        _el("h2", ui_text.DELETE_PERSON_HEADING, id=f"{_DELETE_DIALOG}-heading"),
+        _el("p", ui_text.DELETE_PERSON_TEXT),
+        form,
+        class_="dialog" if as_dialog else "card",
+        id=_DELETE_DIALOG,
+        popover=as_dialog,
+        role="dialog" if as_dialog else None,
+        aria_labelledby=f"{_DELETE_DIALOG}-heading" if as_dialog else None,
+    )
 
 
 def mailbox_page(view: MailboxView) -> bytes:

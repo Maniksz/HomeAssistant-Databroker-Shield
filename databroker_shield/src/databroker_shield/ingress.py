@@ -418,6 +418,7 @@ def _form_page(
             tokens=tokens,
             person=person,
             places=places,
+            brokers=0 if isinstance(applicable, NothingToDraft) else len(applicable),
             drafts=requests.count_owned_drafts(conn, user, person_id),
             nothing_to_draft=applicable if isinstance(applicable, NothingToDraft) else None,
             refill=refill,
