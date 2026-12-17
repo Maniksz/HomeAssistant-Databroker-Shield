@@ -12,7 +12,7 @@ import html
 from collections.abc import Callable, Iterable, Mapping
 
 from databroker_shield import ui_text
-from databroker_shield.mailbox_check import COOLDOWN, LOGIN_REFUSED, LastCheck
+from databroker_shield.mailbox_check import COOLDOWN, LOGIN_REFUSED, LastCheck, Ok
 from databroker_shield.people import (
     Email,
     HaUser,
@@ -769,48 +769,65 @@ def _delete_dialog(view: PersonView) -> Markup:
 
 
 def mailbox_page(view: MailboxView) -> bytes:
-    """The mailbox status from the last app start, the last test result and the test button."""
+    """What the work mailbox is for, whether it is set up, and the connection test."""
     return _document(
         ui_text.MAILBOX_HEADING,
+        _el("p", ui_text.MAILBOX_EXPLAINED, class_="lead"),
         _alerts(None, view.notice),
-        _card(
-            ui_text.SETTINGS_HEADING,
-            _el("p", ui_text.SETTINGS_FROM_START, class_="hint"),
-            _mailbox_status(view.mailbox),
-        ),
+        _setup_section(view.mailbox),
         _card(ui_text.TEST_HEADING, _el("p", ui_text.TEST_EXPLAINED, class_="hint"), _test(view)),
         tab="mailbox",
     )
 
 
-def _mailbox_status(mailbox: MailboxSettings | None) -> Node:
+def _setup_section(mailbox: MailboxSettings | None) -> Markup:
+    """The state in the card's head; the steps while there is no mailbox, else server and port."""
+    ready = mailbox is not None
+    state = _el(
+        "span",
+        ui_text.CONFIGURED if ready else ui_text.NOT_CONFIGURED,
+        class_="badge ok state" if ready else "badge warn state",
+    )
     if mailbox is None:
-        return _el("p", ui_text.NOT_CONFIGURED), _el("p", ui_text.CONFIGURE_HINT, class_="hint")
+        content: Node = _el("ol", (_el("li", step) for step in ui_text.SETUP_STEPS), class_="steps")
+    else:
+        content = _el(
+            "dl",
+            _el("dt", ui_text.SERVER_LABEL),
+            _el("dd", mailbox.host),
+            _el("dt", ui_text.PORT_LABEL),
+            _el("dd", mailbox.port),
+        )
     return _el(
-        "dl",
-        _el("dt", ui_text.SERVER_LABEL),
-        _el("dd", mailbox.host),
-        _el("dt", ui_text.PORT_LABEL),
-        _el("dd", mailbox.port),
+        "section",
+        _el("div", _el("h2", ui_text.SETUP_HEADING), state, class_="card-head"),
+        content,
+        _el("p", ui_text.SETTINGS_FROM_START, class_="hint"),
+        class_="card",
     )
 
 
 def _test(view: MailboxView) -> Node:
+    if view.mailbox is None:
+        return _empty(ui_text.TEST_AFTER_SETUP)
     last = view.last
     if last is None:
         return _el("p", ui_text.NO_TEST_YET), _test_form(view)
     blocked = last.outcome == LOGIN_REFUSED
     cooling = view.notice is Notice.COOLING
+    good = "ok" if isinstance(last.outcome, Ok) else "failed"
     return (
         _el("p", ui_text.last_test(last.at)),
-        _el("p", ui_text.outcome_text(last.outcome), class_="result"),
+        _el("p", ui_text.outcome_text(last.outcome), class_=f"result {good}"),
         _el("p", ui_text.BLOCKED_UNTIL_RESTART, class_="blocked") if blocked else None,
         _el("p", ui_text.next_test(last.at + COOLDOWN), class_="hint") if cooling else None,
         None if blocked else _test_form(view),
     )
 
 
-def _test_form(view: MailboxView) -> Markup | None:
-    if view.mailbox is None:
-        return None
-    return _form(Form.MAILBOX_TEST, view.tokens, _button(ui_text.TEST_BUTTON))
+def _test_form(view: MailboxView) -> Markup:
+    return _el(
+        "div",
+        _form(Form.MAILBOX_TEST, view.tokens, _button(ui_text.TEST_BUTTON)),
+        class_="card-actions",
+    )

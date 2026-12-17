@@ -227,13 +227,28 @@ def postal_line(address: PostalAddress) -> str:
 
 
 # Mailbox page
-MAILBOX_HEADING = "Postfach"
-SETTINGS_HEADING = "Einstellungen"
-SETTINGS_FROM_START = "Status und Test nutzen die Einstellungen vom letzten Start der App."
-NOT_CONFIGURED = "Postfach: nicht eingerichtet"
-CONFIGURE_HINT = (
-    "Trage das Postfach im Tab „Konfiguration“ der App ein und starte die App danach neu."
+MAILBOX_HEADING = "Arbeits-Postfach"
+MAILBOX_EXPLAINED = (
+    "Ein gemeinsames Postfach für alle Personen. Die App liest dort Post von Brokern;"
+    " später gehen auch die Anträge von hier aus."
 )
+SETUP_HEADING = "Einrichtung"
+CONFIGURED = "eingerichtet"
+NOT_CONFIGURED = "nicht eingerichtet"
+SETUP_STEPS = (
+    "Ein eigenes Mail-Konto für die App anlegen, etwa bei Gmail,"
+    " und dort ein App-Passwort erzeugen.",
+    "Server, Benutzer und App-Passwort im Tab „Konfiguration“ der App eintragen."
+    " Den Tab öffnen nur Administratoren.",
+    "Die App neu starten.",
+    "Hier die Verbindung testen.",
+)
+"""How a work mailbox gets set up, in order; the page lists them while there is none."""
+SETTINGS_FROM_START = (
+    "Status und Test nutzen die Einstellungen vom letzten Start der App."
+    " Ändern lässt es sich im Tab „Konfiguration“ der App; danach die App neu starten."
+)
+TEST_AFTER_SETUP = "Der Test ist erst nach der Einrichtung möglich."
 SERVER_LABEL = "Server"
 PORT_LABEL = "Port"
 TEST_HEADING = "Verbindungstest"

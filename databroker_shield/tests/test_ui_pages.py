@@ -1108,13 +1108,49 @@ class MailboxPageTest(unittest.TestCase):
 
         self.assertIn(b"<dd>&lt;b&gt;imap&lt;/b&gt;.example.org</dd>", page)
 
-    def test_without_mailbox_it_points_to_the_configuration_tab_and_offers_no_test(self) -> None:
+    def test_without_mailbox_it_lists_the_setup_steps_and_offers_no_test(self) -> None:
         parsed = Parsed(mailbox_page(mailbox=None))
 
-        self.assertIn("Postfach: nicht eingerichtet", parsed.text)
-        self.assertIn("im Tab „Konfiguration“ der App", parsed.text)
+        (state,) = parsed.by_class("state")
+        self.assertEqual(
+            (state.text, state.attrs["class"]), ("nicht eingerichtet", "badge warn state")
+        )
+        steps = [li.text for li in parsed.by_tag("li")]
+        self.assertEqual(
+            steps,
+            [
+                "Ein eigenes Mail-Konto für die App anlegen, etwa bei Gmail,"
+                " und dort ein App-Passwort erzeugen.",
+                "Server, Benutzer und App-Passwort im Tab „Konfiguration“ der App eintragen."
+                " Den Tab öffnen nur Administratoren.",
+                "Die App neu starten.",
+                "Hier die Verbindung testen.",
+            ],
+        )
+        (listing,) = parsed.by_tag("ol")
+        self.assertEqual(listing.attrs, {"class": "steps"})
         self.assertEqual(parsed.by_tag("dl"), [])
         self.assertEqual(parsed.forms, [])
+        self.assertIn("Der Test ist erst nach der Einrichtung möglich.", parsed.text)
+
+    def test_configured_mailbox_says_so_and_where_it_is_changed(self) -> None:
+        parsed = Parsed(mailbox_page())
+
+        (state,) = parsed.by_class("state")
+        self.assertEqual((state.text, state.attrs["class"]), ("eingerichtet", "badge ok state"))
+        self.assertEqual(parsed.by_tag("ol"), [])
+        self.assertIn(
+            "Ändern lässt es sich im Tab „Konfiguration“ der App; danach die App neu starten.",
+            parsed.text,
+        )
+
+    def test_page_says_what_the_work_mailbox_is_for(self) -> None:
+        (lead,) = Parsed(mailbox_page()).by_class("lead")
+        self.assertEqual(
+            lead.text,
+            "Ein gemeinsames Postfach für alle Personen. Die App liest dort Post von Brokern;"
+            " später gehen auch die Anträge von hier aus.",
+        )
 
     def test_before_the_first_test_it_says_no_test_yet(self) -> None:
         parsed = Parsed(mailbox_page())
@@ -1142,6 +1178,8 @@ class MailboxPageTest(unittest.TestCase):
                 parsed = Parsed(page)
                 (result,) = parsed.by_class("result")
                 self.assertEqual(result.text, text)
+                good = "ok" if isinstance(outcome, Ok) else "failed"
+                self.assertEqual(result.attrs["class"], f"result {good}")
                 self.assertIn("Letzter Test: 17.12.2026, 10:15:03 UTC", parsed.text)
                 self.assertNotIn(b"<OSError>", page)
 
@@ -1242,7 +1280,7 @@ def every_page() -> dict[str, bytes]:
 
 
 HTML_TAGS = frozenset(
-    "html head meta title link body header nav main a h1 h2 h3 p section ul li form input"
+    "html head meta title link body header nav main a h1 h2 p section ul ol li form input"
     " button div label span fieldset legend select option dl dt dd details summary strong".split()
 )
 """Every tag the panel writes, lowercase as the pages write them."""
@@ -1632,24 +1670,40 @@ class OutlineTest(unittest.TestCase):
 
     def test_mailbox(self) -> None:
         last = LastCheck(outcome=Failed(category=MailboxFailure.LOGIN), at=AT)
-        settings = ["section.card", "h2", "p.hint"]
+        intro = ["h1", "p.lead"]
+        setup = ["section.card", "div.card-head", "h2", "span.badge.ok.state"]
         test = ["section.card", "h2", "p.hint"]
         self.assertEqual(
             outline(mailbox_page(last=last, notice=Notice.COOLING)),
             [
-                "h1",
+                *intro,
                 "p.notice",
-                *settings,
+                *setup,
                 *["dl", "dt", "dd", "dt", "dd"],
+                "p.hint",
                 *test,
-                *["p", "p.result", "p.blocked", "p.hint"],
+                *["p", "p.result.failed", "p.blocked", "p.hint"],
             ],
         )
         self.assertEqual(
             outline(mailbox_page(mailbox=None)),
-            ["h1", *settings, "p", "p.hint", *test, "p"],
+            [
+                *intro,
+                "section.card",
+                "div.card-head",
+                "h2",
+                "span.badge.warn.state",
+                "ol.steps",
+                *["li"] * 4,
+                "p.hint",
+                *test,
+                "p.empty",
+            ],
         )
-        self.assertEqual(outline(mailbox_page())[-4:], ["p", "form", "input", "button.button"])
+        self.assertEqual(
+            outline(mailbox_page())[-5:],
+            ["p", "div.card-actions", "form", "input", "button.button"],
+        )
 
     def test_fixed_page(self) -> None:
         self.assertEqual(outline(ui_pages.fixed_page(FixedPage.ERROR)), ["h1", "p.card", "p", "a"])
@@ -1729,13 +1783,14 @@ class HeadingsAndLinkageTest(unittest.TestCase):
     def test_mailbox_headings_and_explanations(self) -> None:
         page = mailbox_page()
 
-        self.assertEqual(texts(page, "title"), ["Postfach – Databroker Shield"])
-        self.assertEqual(texts(page, "h1"), ["Postfach"])
-        self.assertEqual(texts(page, "h2"), ["Einstellungen", "Verbindungstest"])
+        self.assertEqual(texts(page, "title"), ["Arbeits-Postfach – Databroker Shield"])
+        self.assertEqual(texts(page, "h1"), ["Arbeits-Postfach"])
+        self.assertEqual(texts(page, "h2"), ["Einrichtung", "Verbindungstest"])
         self.assertEqual(
             [e.text for e in Parsed(page).by_class("hint")],
             [
-                "Status und Test nutzen die Einstellungen vom letzten Start der App.",
+                "Status und Test nutzen die Einstellungen vom letzten Start der App."
+                " Ändern lässt es sich im Tab „Konfiguration“ der App; danach die App neu starten.",
                 "Der Test verbindet sich per TLS, meldet sich an, listet die Ordner und meldet"
                 " sich ab. Er liest und sendet keine Mail.",
             ],
