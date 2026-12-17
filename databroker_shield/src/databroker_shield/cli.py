@@ -15,7 +15,8 @@ from contextlib import closing
 from datetime import UTC, datetime
 from typing import TextIO
 
-from databroker_shield import applicability, fetch, people, store
+from databroker_shield import applicability, evidence, fetch, imap_client, people, scan, store
+from databroker_shield.settings import DEFAULT_OPTIONS, load_options
 from databroker_shield.sync import Change, ChangeType, Totals
 from databroker_shield.upstream import ParseError, RecordKind
 
@@ -23,6 +24,7 @@ DEFAULT_DB = "databroker-shield.sqlite3"
 
 _EXPECTED_ERRORS = (
     fetch.FetchError,
+    imap_client.MailboxError,
     ParseError,
     store.SchemaTooNewError,
     LookupError,
@@ -45,6 +47,7 @@ class _Env:
     err: TextIO
     opener: Callable
     clock: Callable[[], datetime]
+    imap_factory: imap_client.Factory
 
 
 def main(
@@ -54,12 +57,13 @@ def main(
     err: TextIO | None = None,
     opener: Callable = urllib.request.urlopen,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    imap_factory: imap_client.Factory = imap_client.tls_connection,
 ) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
     if args.command == "sync" and args.from_dir and (args.repo or args.ref):
         parser.error("--from-dir cannot be combined with --repo or --ref")
-    env = _Env(out or sys.stdout, err or sys.stderr, opener, clock)
+    env = _Env(out or sys.stdout, err or sys.stderr, opener, clock, imap_factory)
     try:
         with closing(store.connect(args.db)) as conn:
             return args.handler(args, conn, env)
@@ -71,7 +75,10 @@ def main(
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="databroker-shield",
-        description="Keep the data broker list current and manage protected persons.",
+        description=(
+            "Keep the data broker list current, manage protected persons"
+            " and find broker mail in the work mailbox."
+        ),
     )
     parser.add_argument("--db", default=DEFAULT_DB, help=f"database file (default {DEFAULT_DB})")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -120,6 +127,22 @@ def _parser() -> argparse.ArgumentParser:
     region_remove.add_argument("person_id", type=int)
     region_remove.add_argument("code")
     region_remove.set_defaults(handler=_region_remove)
+
+    scan_parser = commands.add_parser(
+        "scan", help="read the work mailbox read-only and store evidence of broker mail"
+    )
+    scan_parser.add_argument(
+        "--options",
+        default=DEFAULT_OPTIONS,
+        help=f"Home Assistant app options with the mailbox settings (default {DEFAULT_OPTIONS})",
+    )
+    scan_parser.set_defaults(handler=_scan)
+
+    evidence_parser = commands.add_parser("evidence", help="list evidence found by scans")
+    evidence_commands = evidence_parser.add_subparsers(dest="action", required=True)
+    evidence_commands.add_parser("list", help="list every evidence row").set_defaults(
+        handler=_evidence_list
+    )
 
     identity = commands.add_parser("identity", help="add, retire or delete identities")
     identity_commands = identity.add_subparsers(dest="action", required=True)
@@ -357,3 +380,35 @@ def _region_remove(args: argparse.Namespace, conn: sqlite3.Connection, env: _Env
     people.remove_region(conn, args.person_id, code)
     print(f"Removed region {code} from person {args.person_id}", file=env.out)
     return 0
+
+
+def _scan(args: argparse.Namespace, conn: sqlite3.Connection, env: _Env) -> int:
+    result = scan.run(conn, lambda: load_options(args.options), factory=env.imap_factory)
+    for role, counts in result.counts.items():
+        print(
+            f"{role.value}: {counts.read} read, {counts.matched} matched, {counts.skipped} skipped",
+            file=env.out,
+        )
+    for row in result.rows:
+        print(_shown(f"{row.outcome.value}  {_evidence_line(row.graded)}"), file=env.out)
+    return 0
+
+
+def _evidence_list(args: argparse.Namespace, conn: sqlite3.Connection, env: _Env) -> int:
+    rows = evidence.list_evidence(conn)
+    if not rows:
+        print("No evidence yet.", file=env.out)
+    for row in rows:
+        print(_shown(_evidence_line(row)), file=env.out)
+    return 0
+
+
+def _evidence_line(graded: evidence.GradedEvidence) -> str:
+    """One row without its mailbox address, which is never printed."""
+    row = graded.evidence
+    name = "(unknown)" if graded.name is None else f'"{graded.name}"'
+    line = (
+        f"{row.broker_key}  {name}  {graded.strength.value}  {row.sender_domain}"
+        f"  {row.role.value}  {row.first_received.isoformat()} .. {row.last_received.isoformat()}"
+    )
+    return line if graded.listed else f"{line}  (no longer listed upstream)"

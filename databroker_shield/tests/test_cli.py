@@ -1,14 +1,19 @@
 """End-to-end tests for the command line, on a temporary database."""
 
 import contextlib
+import imaplib
 import io
+import json
 import shutil
+import socket
 import tempfile
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
 
+from databroker_shield import store
 from databroker_shield.cli import main
+from tests.imap_fake import Behaviour, FakeFolder, FakeImapServer, FakeMail
 
 FIXTURES = Path(__file__).parent / "fixtures" / "upstream"
 NOW = datetime(2026, 12, 17, 9, 0, tzinfo=UTC)
@@ -22,6 +27,14 @@ def _copy_laws(folder: Path) -> None:
 
 def _no_network(request, timeout):
     raise AssertionError(f"unexpected network request to {request.full_url}")
+
+
+def _no_imap(host, port):
+    raise AssertionError("unexpected mail server connection")
+
+
+def _plain_imap(host: str, port: int) -> imaplib.IMAP4:
+    return imaplib.IMAP4(host, port, timeout=2)
 
 
 def _serve_fixture(folder: str):
@@ -45,9 +58,18 @@ class CliTestCase(unittest.TestCase):
         self.tmp = Path(directory.name)
         self.db = str(self.tmp / "test.sqlite3")
 
-    def run_cli(self, *args: str, opener=_no_network) -> tuple[int, str, str]:
+    def run_cli(
+        self, *args: str, opener=_no_network, imap_factory=_no_imap
+    ) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
-        code = main(["--db", self.db, *args], out=out, err=err, opener=opener, clock=lambda: NOW)
+        code = main(
+            ["--db", self.db, *args],
+            out=out,
+            err=err,
+            opener=opener,
+            clock=lambda: NOW,
+            imap_factory=imap_factory,
+        )
         return code, out.getvalue(), err.getvalue()
 
     def sync(self, folder: str) -> tuple[int, str, str]:
@@ -386,6 +408,230 @@ class RegionCommandTest(CliTestCase):
         self.assertNotIn("\x1b", out)
 
 
+# Invented values only: no real mailbox or password belongs in the repository.
+SENTINEL = "Sentinel-Pw-7f3a!"
+USER = "scan.worker@mail.example.org"
+MAILBOX = "shield@mail.example.org"
+BROKER_MAIL = "News <news@mail.33mileradius.com>"
+AE1_MAIN = (
+    'new  ca-1461  "33 Mile Radius LLC"  strong  mail.33mileradius.com  main'
+    "  2026-12-01T08:00:00+00:00 .. 2026-12-01T08:00:00+00:00"
+)
+AE1_JUNK = (
+    'new  ca-1461  "33 Mile Radius LLC"  weak  mail.33mileradius.com  junk'
+    "  2026-12-02T08:00:00+00:00 .. 2026-12-02T08:00:00+00:00"
+)
+
+
+def _mail(uid: int, sender: str = BROKER_MAIL, day: int = 1) -> FakeMail:
+    return FakeMail(uid=uid, internaldate=f"{day:02d}-Dec-2026 09:00:00 +0100", sender=sender)
+
+
+def _gmail(all_mail: list[FakeMail], spam: list[FakeMail]) -> list[FakeFolder]:
+    return [
+        FakeFolder('"[Gmail]/All Mail"', "\\All", all_mail),
+        FakeFolder('"[Gmail]/Spam"', "\\Junk", spam),
+    ]
+
+
+class ScanCommandTest(CliTestCase):
+    def serve(self, folders: list[FakeFolder], **behaviour) -> FakeImapServer:
+        server = FakeImapServer(folders, Behaviour(**behaviour)).start()
+        self.addCleanup(server.stop)
+        return server
+
+    def options(self, port: int, **changes) -> str:
+        path = self.tmp / "options.json"
+        options = {
+            "mailbox_host": "127.0.0.1",
+            "mailbox_port": port,
+            "mailbox_user": USER,
+            "mailbox_password": SENTINEL,
+            "mailbox_address": MAILBOX,
+            "log_level": "info",
+        }
+        path.write_text(json.dumps(options | changes))
+        return str(path)
+
+    def scan(self, options: str) -> tuple[int, str, str]:
+        return self.run_cli("scan", "--options", options, imap_factory=_plain_imap)
+
+    def assert_nothing_leaks(self, out: str, err: str, password: str = SENTINEL) -> None:
+        """Covers R3 and R16 on one exit path."""
+        for text in (out, err):
+            self.assertNotIn(password, text)
+            self.assertNotIn(USER, text)
+            self.assertNotIn(MAILBOX, text)
+        for path in self.tmp.glob("test.sqlite3*"):
+            with self.subTest(path=path.name):
+                self.assertNotIn(password.encode(), path.read_bytes())
+
+    def assert_one_line_error(self, result: tuple[int, str, str], message: str) -> None:
+        code, out, err = result
+        self.assertEqual(code, 1)
+        self.assertEqual(err, f"error: {message}\n")
+        self.assert_nothing_leaks(out, err)
+
+    def test_sync_then_scan_prints_counts_and_new_rows(self) -> None:
+        """Covers AE1."""
+        self.sync("new")
+        server = self.serve(
+            _gmail([_mail(5), _mail(6, sender="friend@unrelated.example")], [_mail(7, day=2)])
+        )
+
+        code, out, err = self.scan(self.options(server.port))
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(
+            out.splitlines(),
+            [
+                "main: 2 read, 1 matched, 0 skipped",
+                "junk: 1 read, 1 matched, 0 skipped",
+                AE1_MAIN,
+                AE1_JUNK,
+            ],
+        )
+        self.assert_nothing_leaks(out, err)
+
+    def test_second_scan_reports_only_counts(self) -> None:
+        """Covers AE2."""
+        self.sync("new")
+        server = self.serve(_gmail([_mail(5)], []))
+        options = self.options(server.port)
+        self.scan(options)
+
+        code, out, _ = self.scan(options)
+
+        self.assertEqual(
+            (code, out),
+            (0, "main: 1 read, 1 matched, 0 skipped\njunk: 0 read, 0 matched, 0 skipped\n"),
+        )
+
+    def test_evidence_list_prints_rows_with_their_date_range(self) -> None:
+        self.sync("new")
+        server = self.serve(_gmail([_mail(5), _mail(6, day=3)], [_mail(7, day=2)]))
+        self.scan(self.options(server.port))
+
+        code, out, err = self.run_cli("evidence", "list")
+
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(
+            out.splitlines(),
+            [
+                'ca-1461  "33 Mile Radius LLC"  weak  mail.33mileradius.com  junk'
+                "  2026-12-02T08:00:00+00:00 .. 2026-12-02T08:00:00+00:00",
+                'ca-1461  "33 Mile Radius LLC"  strong  mail.33mileradius.com  main'
+                "  2026-12-01T08:00:00+00:00 .. 2026-12-03T08:00:00+00:00",
+            ],
+        )
+        self.assert_nothing_leaks(out, err)
+
+    def test_evidence_of_a_broker_removed_later_is_marked(self) -> None:
+        self.sync("old")
+        server = self.serve(_gmail([_mail(1, sender="dpo@reworldmedia.com")], []))
+        self.scan(self.options(server.port))
+        self.sync("new")
+
+        _, out, _ = self.run_cli("evidence", "list")
+
+        self.assertEqual(
+            out,
+            'more-reworld-media-unify-group  "Reworld Media (Unify Group)"  weak'
+            "  reworldmedia.com  main  2026-12-01T08:00:00+00:00 .. 2026-12-01T08:00:00+00:00"
+            "  (no longer listed upstream)\n",
+        )
+
+    def test_evidence_list_without_rows(self) -> None:
+        self.assertEqual(self.run_cli("evidence", "list"), (0, "No evidence yet.\n", ""))
+
+    def test_refused_login_exits_with_one_line(self) -> None:
+        """Covers AE4."""
+        self.sync("new")
+        server = self.serve(_gmail([_mail(1)], []), refuse_login=True)
+
+        self.assert_one_line_error(
+            self.scan(self.options(server.port)), "login refused by the mail server"
+        )
+
+    def test_mid_fetch_disconnect_exits_with_one_line(self) -> None:
+        self.sync("new")
+        server = self.serve(_gmail([_mail(1)], []), drop_on_fetch=1)
+
+        self.assert_one_line_error(
+            self.scan(self.options(server.port)), "connection to the mail server was lost"
+        )
+
+    def test_closed_port_exits_with_one_line(self) -> None:
+        self.sync("new")
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+
+        self.assert_one_line_error(
+            self.scan(self.options(port)), "could not connect to the mail server"
+        )
+
+    def test_missing_options_file_exits_with_one_line(self) -> None:
+        self.sync("new")
+        path = self.tmp / "absent.json"
+
+        self.assert_one_line_error(
+            self.scan(str(path)), f"cannot read options file {path}: No such file or directory"
+        )
+
+    def test_password_with_spaces_exits_before_connecting(self) -> None:
+        self.sync("new")
+        options = self.options(1, mailbox_password="qzxv wkpj hrtn bmlc")
+
+        code, out, err = self.run_cli("scan", "--options", options)
+
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            err,
+            f"error: options file {options}: mailbox_password may contain only printable ASCII"
+            " characters without spaces; enter a Gmail app password without the spaces Google"
+            " displays\n",
+        )
+        for part in ("qzxv", "wkpj", "hrtn", "bmlc"):
+            self.assertNotIn(part, out + err)
+
+    def test_scan_before_sync_never_opens_the_options_file(self) -> None:
+        code, out, err = self.run_cli("scan", "--options", str(self.tmp / "absent.json"))
+
+        self.assertEqual((code, out), (1, ""))
+        self.assertEqual(err, "error: no brokers known yet; run sync first\n")
+
+    def test_broker_name_with_a_control_character_is_printed_escaped(self) -> None:
+        folder = self.tmp / "evil"
+        folder.mkdir()
+        (folder / "brokers.json").write_text(
+            '{"brokers": {"ca-1": {"name": "Evil\\u001b[2J", "website": "evil.example"}}}'
+        )
+        (folder / "more_brokers.json").write_text('{"dead": {}, "found": {}, "left_out": {}}')
+        _copy_laws(folder)
+        self.run_cli("sync", "--from-dir", str(folder))
+        server = self.serve(_gmail([_mail(1, sender="x@evil.example")], []))
+
+        _, out, _ = self.scan(self.options(server.port))
+
+        self.assertIn('ca-1  "Evil\\x1b[2J"  strong  evil.example  main', out)
+        self.assertNotIn("\x1b", out)
+
+    def test_stored_sender_domain_is_printed_escaped(self) -> None:
+        self.run_cli("evidence", "list")
+        with contextlib.closing(store.connect(self.db)) as conn:
+            conn.execute(
+                "INSERT INTO evidence VALUES (?, 'ca-1', 'main', 'x\x1b[2J.example',"
+                " 'website_domain', '2026-12-01T08:00:00+00:00', '2026-12-01T08:00:00+00:00')",
+                (MAILBOX,),
+            )
+
+        _, out, _ = self.run_cli("evidence", "list")
+
+        self.assertIn("x\\x1b[2J.example", out)
+        self.assertNotIn("\x1b", out)
+
+
 class HelpTest(unittest.TestCase):
     def test_help_lists_the_command_groups(self) -> None:
         out = io.StringIO()
@@ -393,7 +639,7 @@ class HelpTest(unittest.TestCase):
             main(["--help"])
 
         self.assertEqual(exit_.exception.code, 0)
-        for command in ("sync", "person", "identity", "region"):
+        for command in ("sync", "person", "identity", "region", "scan", "evidence"):
             self.assertIn(command, out.getvalue())
 
 
