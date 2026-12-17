@@ -1,6 +1,6 @@
 # databroker-shield – Konzept
 
-Stand: 16.12.2026. Ergebnis des Brainstormings. Scheibe 1 (Broker-Abgleich, Personen und Identitäten, Kommandozeile) und Scheibe 1b (Rechtsregionen) sind gebaut.
+Stand: 17.12.2026. Ergebnis des Brainstormings. Gebaut sind Scheibe 1 (Broker-Abgleich, Personen und Identitäten, Kommandozeile), Scheibe 1b (Rechtsregionen), Scheibe 2 (Postfach-Scan) und Scheibe 3 (Home-Assistant-App im Dauerbetrieb). Die Installation in Home Assistant macht ein Mensch nach [installation.md](installation.md).
 
 ## Ziel
 
@@ -40,6 +40,7 @@ Passiv (es gehen keine Daten raus):
    - Broker-Domains sind die Website-Hosts aktiver Broker und Plattformen. Ein Alias zählt für seinen Haupteintrag, ausgelassene Einträge zählen nicht. Plattformen beanspruchen Domains, bekommen aber nie einen Nachweis. Kontaktadressen treffen nur als exakt gleiche Absenderadresse.
    - Eine Absender-Domain trifft, wenn sie oder eine übergeordnete Domain beansprucht ist. Stark ist ein Nachweis nur, wenn genau ein Broker die Domain beansprucht und die Mail im Hauptordner lag; sonst schwach. Die Stärke wird beim Lesen aus der aktuellen Broker-Liste berechnet, nie gespeichert.
    - Jeder Scan liest alle Mails neu, so wird ein neu abgeglichener Broker auch gegen alte Post geprüft. Dieselbe Mail ein zweites Mal ändert nichts; andere Mails erweitern nur den Zeitraum.
+   - Seit Scheibe 3 läuft der Scan in der App von selbst: in jedem Zyklus nach dem Broker-Abgleich, beim Start und dann alle `interval_hours` Stunden, höchstens wöchentlich, weil Gmail Spam nach 30 Tagen löscht.
 2. Alias-Leak: Mail an einen Alias von einem fremden Absender.
 3. Werbebrief: Nach Art. 14 DSGVO muss die Herkunft der Adresse drinstehen (Foto hochladen, später Texterkennung).
 4. Have I Been Pwned (kostenpflichtiger API-Schlüssel).
@@ -83,9 +84,9 @@ Jede Scheibe endet in einem prüfbaren Zustand.
 | 1 | Datenmodell (Broker, Person, Identität) und Broker-Abgleich in SQLite | Anzahl Broker und Änderungsprotokoll stimmen |
 | 1b | Rechtsregionen pro Person, Gesetzestabelle aus Upstream, welche Broker mit welcher Rechtsgrundlage gelten | Nur-Gesetzes-Änderung wird übernommen; Person in `eu` und `california` bekommt GDPR und CCPA |
 | 2 | Postfach-Scan, nur lesend (gebaut: `scan`, `evidence list`) | Test gegen nachgebauten IMAP-Server findet eine bekannte Broker-Mail |
-| 3 | App aus der Vorlage `home-assistant/apps-example`, lokal unter `local_apps` | App startet in HA |
+| 3 | App aus der Vorlage `home-assistant/apps-example`, lokal unter `local_apps` (gebaut: `serve`). Dauerbetrieb ohne Oberfläche: ein Zyklus aus Broker-Abgleich und Postfach-Scan beim Start und danach alle `interval_hours` Stunden (1 bis 168, also mindestens wöchentlich, weil Gmail Spam nach 30 Tagen löscht), ein Statusblock pro Zyklus im Log | App startet in HA; Docker-Smoke-Lauf gegen nachgebaute TLS-Server auf dem Entwicklungsrechner |
 | 4 | Ingress-Oberfläche: Postfach einrichten (Verbindungstest), Personen pro HA-Nutzer | Personen sind nur für ihren HA-Nutzer sichtbar |
-| 5 | Sensoren und Handy-Benachrichtigungen über die Core-API; der geplante Postfach-Scan läuft mindestens wöchentlich, weil Gmail Spam nach 30 Tagen löscht | Sensor „X Broker haben dich“, Knopf löst einen Entwurf aus |
+| 5 | Sensoren und Handy-Benachrichtigungen über die Core-API, auf den Ergebnissen der Zyklen aus Scheibe 3 | Sensor „X Broker haben dich“, Knopf löst einen Entwurf aus |
 | 6 | Versand und Antworten (Art. 15, 17, 21), Antworten erkennen; nur EU und USA (siehe Erstausbau). Mail eines Brokers nach dem ersten Antrag an ihn ist eine Antwort, kein Nachweis, und nur ein neuer Nachweis löst einen Entwurf aus; sonst schaukeln sich Anträge und Antworten auf | Ende-zu-Ende-Test mit dem echten Gmail-Konto |
 | 7 | Ausbau: Alias-Leaks, monatlicher Modus, Herkunftsketten, ggf. Integration | je Baustein |
 
@@ -94,9 +95,9 @@ Jede Scheibe endet in einem prüfbaren Zustand.
 Quelle: https://contributors.home-assistant.io/apps/
 
 - Basis-Image `ghcr.io/home-assistant/base-python` mit fester Version, nur `amd64`.
-- Daten unter `/data` (sind in HA-Backups enthalten), Caches per `backup_exclude` ausnehmen.
+- Daten unter `/data` (sind in HA-Backups enthalten), Caches per `backup_exclude` ausnehmen. Das greift erst, sobald es Caches gibt; Scheibe 3 schreibt nur die Datenbank und schließt sie zwischen zwei Zyklen, damit ein Backup im laufenden Betrieb eine ruhende Datei kopiert.
 - Ingress: nur Anfragen von `172.30.32.2` annehmen, relative URLs, `homeassistant: "2026.12.0"` für `X-Forwarded-Prefix`.
-- Ziel Sicherheitsstufe 8: Ingress, eigenes AppArmor-Profil, keine offenen Ports, kein Host-Netzwerk.
+- Ziel Sicherheitsstufe 8: Basis 5, eigenes AppArmor-Profil +1, und +2 dafür, wie die App erreichbar ist. Seit Scheibe 3 kommen die +2 daher, dass nichts offen ist (kein Ingress, kein Port, kein Host-Netzwerk); ab Scheibe 4 kommen sie von Ingress.
 - Optionen nur für Grundeinstellungen (Typ `password` für das App-Passwort). Personen und Adressen liegen in der eigenen Datenbank.
 
 ## Geheimnisse
@@ -104,7 +105,7 @@ Quelle: https://contributors.home-assistant.io/apps/
 Das App-Passwort des Arbeits-Postfachs muss im Klartext an Gmail gehen. Es lässt sich nicht hashen. Selbst verschlüsseln bringt nichts, weil der Schlüssel daneben auf derselben Platte läge. Der Schutz kommt aus fünf Regeln:
 
 1. **Kleiner Schaden:** eigenes Konto nur für Broker-Post, App-Passwort statt Hauptpasswort, Zwei-Faktor an. Wenn es leakt, wird es im Google-Konto widerrufen und neu erzeugt.
-2. **Eine Kopie:** Das Passwort liegt nur in den App-Optionen (`/data/options.json`, Typ `password`). Es steht nie in der Datenbank, in Logs, in Fehlermeldungen oder im Repo. Seit Scheibe 2 belegen Tests das auf jedem Ausgang mit einem erfundenen Prüf-Passwort: nicht in Ausgabe, Fehlermeldung, Ausnahme-Kette oder Datenbankdatei (auch `-wal` und `-shm`).
+2. **Eine Kopie:** Das Passwort liegt nur in den App-Optionen (`/data/options.json`, Typ `password`). Es steht nie in der Datenbank, in Logs, in Fehlermeldungen oder im Repo. Seit Scheibe 2 belegen Tests das auf jedem Ausgang mit einem erfundenen Prüf-Passwort: nicht in Ausgabe, Fehlermeldung, Ausnahme-Kette oder Datenbankdatei (auch `-wal` und `-shm`). Seit Scheibe 3 auch auf jedem Weg von `serve` und im Docker-Smoke-Lauf: nicht im Log und in keiner Datei unter `/data` außer `options.json`. Der Startbefehl des Containers liest die Optionen nicht, das Passwort wird also nie Argument oder Umgebungsvariable.
 3. **Backups verschlüsselt:** HA-Backups enthalten die Optionen. Den Backup-Schlüssel im Passwortmanager ablegen.
 4. **Host abgesichert:** Wer root auf Proxmox oder der HA-VM hat, kann die Optionen lesen. Deshalb SSH nur mit Schlüssel und Zwei-Faktor für HA-Admins.
 5. **Nicht sichtbar:** Die Oberfläche zeigt das Feld nur maskiert, das Dashboard nie.
