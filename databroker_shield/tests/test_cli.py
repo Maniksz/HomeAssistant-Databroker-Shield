@@ -11,7 +11,7 @@ import unittest
 from datetime import UTC, datetime
 from pathlib import Path
 
-from databroker_shield import store
+from databroker_shield import people, store
 from databroker_shield.cli import main
 from tests.imap_fake import (
     Behaviour,
@@ -249,6 +249,32 @@ class PeopleCommandTest(CliTestCase):
         self.assertIn("warning: family@example.org is also stored", err)
         self.assertIn("already", again)
 
+    def test_person_list_shows_the_owner_or_no_ha_user(self) -> None:
+        owner = "0123456789abcdef0123456789abcdef"
+        self.run_cli("person", "add", "Cli Person")
+        with contextlib.closing(store.connect(self.db)) as conn:
+            people.add_owned_person(
+                conn,
+                people.parse_ha_user([owner]),
+                "Erika Muster",
+                people.parse_email("erika@example.org"),
+                now=NOW,
+            )
+
+        code, listing, _ = self.run_cli("person", "list")
+
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            listing,
+            "1  Cli Person\n"
+            "    no HA user\n"
+            "    no legal region: gets no requests\n"
+            "2  Erika Muster\n"
+            f"    HA user {owner}\n"
+            "    identity 1  email  erika@example.org  current  unverified\n"
+            "    no legal region: gets no requests\n",
+        )
+
     def test_unknown_person_exits_1(self) -> None:
         code, _, err = self.run_cli("identity", "add", "5", "--email", "test@example.com")
 
@@ -307,12 +333,16 @@ class RegionCommandTest(CliTestCase):
         self.assertEqual(
             listing,
             "1  Test Person\n"
+            "    no HA user\n"
             "    region eu\n"
             "2  Other Person\n"
+            "    no HA user\n"
             "    no legal region: gets no requests\n",
         )
         self.assertEqual(removed, (0, "Removed region eu from person 1\n", ""))
-        self.assertIn("1  Test Person\n    no legal region: gets no requests\n", after)
+        self.assertIn(
+            "1  Test Person\n    no HA user\n    no legal region: gets no requests\n", after
+        )
 
     def test_region_add_before_sync_exits_1(self) -> None:
         self.run_cli("person", "add", "Test Person")
@@ -708,7 +738,7 @@ class ServeCommandTest(CliTestCase):
 
         self.assert_stops(
             self.serve(self.options()),
-            "database schema version 99 is newer than this app supports (3); update the app",
+            "database schema version 99 is newer than this app supports (4); update the app",
         )
 
     def test_database_that_cannot_be_opened_stops_the_app(self) -> None:

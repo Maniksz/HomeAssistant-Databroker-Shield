@@ -72,13 +72,13 @@ class StoreTestCase(unittest.TestCase):
 
 
 class SchemaTest(StoreTestCase):
-    def test_fresh_database_has_version_three_and_foreign_keys(self) -> None:
-        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone(), (3,))
+    def test_fresh_database_has_version_four_and_foreign_keys(self) -> None:
+        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone(), (4,))
         self.assertEqual(self.conn.execute("PRAGMA foreign_keys").fetchone(), (1,))
         self.assertEqual(self.conn.execute("PRAGMA journal_mode").fetchone(), ("wal",))
 
     def test_database_from_newer_code_is_refused_and_untouched(self) -> None:
-        self.conn.execute("PRAGMA user_version = 4")
+        self.conn.execute("PRAGMA user_version = 5")
         self.conn.close()
         before = self.path.read_bytes()
 
@@ -92,7 +92,7 @@ class SchemaTest(StoreTestCase):
         self.conn.close()
 
         with closing(store.connect(self.path)) as reopened:
-            self.assertEqual(reopened.execute("PRAGMA user_version").fetchone(), (3,))
+            self.assertEqual(reopened.execute("PRAGMA user_version").fetchone(), (4,))
             self.assertEqual(reopened.execute("SELECT count(*) FROM sync_run").fetchone(), (1,))
 
 
@@ -126,13 +126,15 @@ class UpgradeTest(unittest.TestCase):
 
     def test_slice_one_database_is_migrated_and_keeps_its_rows(self) -> None:
         with closing(store.connect(self.path)) as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (3,))
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (4,))
             self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
             rows = {
                 table: conn.execute(f"SELECT * FROM {table}").fetchall() for table in TABLES[:5]
             }
-            # The added sync_run column is NULL on the run from before the upgrade.
+            # The added sync_run and person columns are NULL on rows from before the upgrade.
+            self.assertEqual([row[-1] for row in rows["sync_run"] + rows["person"]], [None, None])
             rows["sync_run"] = [row[:-1] for row in rows["sync_run"]]
+            rows["person"] = [row[:-1] for row in rows["person"]]
             self.assertEqual(rows, self.v1_rows)
             self.assertEqual(conn.execute("SELECT laws_sha256 FROM sync_run").fetchall(), [(None,)])
             self.assertEqual(conn.execute("SELECT * FROM person_region").fetchall(), [])
@@ -173,12 +175,42 @@ class UpgradeFromTwoTest(unittest.TestCase):
                 }
 
             with closing(store.connect(path)) as conn:
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (3,))
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (4,))
                 after = {
                     table: conn.execute(f"SELECT * FROM {table}").fetchall() for table in TABLES[:6]
                 }
+                after["person"] = [row[:-1] for row in after["person"]]
                 self.assertEqual(after, before)
                 self.assertEqual(conn.execute("SELECT * FROM evidence").fetchall(), [])
+
+
+class UpgradeFromThreeTest(unittest.TestCase):
+    """A database written by Slice 3 (schema version 3) gains the person's owner."""
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "slice3.sqlite3"
+        with closing(sqlite3.connect(self.path, autocommit=True)) as v3:
+            v3.executescript("".join(store._MIGRATIONS[:3]))
+            v3.execute("PRAGMA user_version = 3")
+            v3.execute("INSERT INTO person VALUES (1, 'Alex Example', '2026-12-01T09:00:00+00:00')")
+
+    def test_person_keeps_its_row_and_has_no_owner(self) -> None:
+        with closing(store.connect(self.path)) as conn:
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (4,))
+            self.assertEqual(
+                conn.execute("SELECT * FROM person").fetchall(),
+                [(1, "Alex Example", "2026-12-01T09:00:00+00:00", None)],
+            )
+
+    def test_a_set_owner_must_not_be_blank(self) -> None:
+        with closing(store.connect(self.path)) as conn:
+            for blank in ("", "   "):
+                with self.subTest(owner=blank), self.assertRaises(sqlite3.IntegrityError):
+                    conn.execute("UPDATE person SET owner_user_id = ?", (blank,))
+            conn.execute("UPDATE person SET owner_user_id = 'a'")
+            self.assertEqual(conn.execute("SELECT owner_user_id FROM person").fetchone(), ("a",))
 
 
 class SyncTest(StoreTestCase):
@@ -272,14 +304,14 @@ class SyncTest(StoreTestCase):
                 "77acbc80ff112b10a300b78a0bcf20cab46a9c24745922810c2501491ca0da6f",
                 "030154f5a1c6d29b352397c082afde850749707f33f4622dd87793cf3ddfe313",
                 "bb8606d784600e3398dee82a93edbd26348e6b9e597f5f22ac8da03addac7b2e",
-                1,
+                2,
             ),
         )
 
     def test_newer_parser_version_applies_the_same_bodies_again(self) -> None:
         self.sync("new")
 
-        with mock.patch.object(store, "PARSER_VERSION", 2):
+        with mock.patch.object(store, "PARSER_VERSION", store.PARSER_VERSION + 1):
             result = self.sync("new")
 
         self.assertTrue(result.applied)
@@ -324,6 +356,35 @@ class LawSyncTest(StoreTestCase):
         )
         self.assertEqual(self.belize(), ("Belize", None))
         self.assertEqual(self.log("belize"), ["added", "removed", "readded"])
+
+    def test_places_stored_before_first_buildout_existed_change_once(self) -> None:
+        """A parser-1 database shows every place as changed in its next sync, then nothing."""
+        self.sync("new")
+        self.conn.execute(
+            "UPDATE upstream_record SET fields = json_remove(fields, '$.first_buildout')"
+            " WHERE kind = 'place'"
+        )
+        self.conn.execute("UPDATE sync_run SET parser_version = 1")
+
+        upgraded = self.sync("new")
+        again = self.sync("new")
+
+        self.assertTrue(upgraded.applied)
+        self.assertEqual(
+            {(c.kind, c.type) for c in upgraded.changes},
+            {(RecordKind.PLACE, ChangeType.CHANGED)},
+        )
+        self.assertEqual(len(upgraded.changes), 69)
+        self.assertEqual(self.first_buildout("eu"), (1,))
+        self.assertEqual(self.first_buildout("uk"), (0,))
+        self.assertEqual((again.applied, again.changes), (False, []))
+
+    def first_buildout(self, code: str) -> tuple:
+        return self.conn.execute(
+            "SELECT json_extract(fields, '$.first_buildout') FROM upstream_record"
+            " WHERE kind = 'place' AND key = ?",
+            (code,),
+        ).fetchone()
 
     def belize(self) -> tuple:
         return self.conn.execute(

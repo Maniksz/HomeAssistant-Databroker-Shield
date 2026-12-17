@@ -9,11 +9,20 @@ dates or ID numbers cannot be stored.
 A legal region is a place code from the synced upstream law table, such as
 ``eu`` or ``california``. A person holds none by default. A region stays
 assigned when upstream stops listing it; it is then marked as not listed.
+
+A person created in the panel is owned by one Home Assistant user. The
+``owned`` functions are the panel's only data access: each carries the owner
+inside its SQL, and a row the user does not own raises the same ``NotFound``
+as a row that does not exist. A person without an owner, such as one created
+with the CLI, matches no owner. The other functions serve the CLI and ignore
+owners.
 """
 
 import dataclasses
 import json
+import re
 import sqlite3
+from collections.abc import Sequence
 from datetime import datetime
 from enum import StrEnum
 from typing import ClassVar
@@ -25,6 +34,29 @@ from databroker_shield.upstream import PLACE_CODE
 
 class InvalidValue(ValueError):
     """A name, identity value or region code was rejected; the message says why."""
+
+
+class UnlistedRegion(InvalidValue):
+    """A region code that upstream does not list as a place."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(f"region {code!r} is not listed upstream")
+
+
+class NotFound(LookupError):
+    """The row does not exist or the user does not own it; both read the same."""
+
+    def __init__(self) -> None:
+        super().__init__("not found")
+
+
+class LastCurrentEmail(Exception):
+    """The change would leave a person without a current email address."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "a person keeps at least one current email address; delete the person instead"
+        )
 
 
 class IdentityKind(StrEnum):
@@ -84,6 +116,9 @@ _VALUE_TYPES: dict[IdentityKind, type[IdentityValue]] = {
     value_type.kind: value_type for value_type in (Email, Phone, PostalAddress)
 }
 _PHONE_SEPARATORS = str.maketrans("", "", " -./()")
+# HA uses 32 lowercase hex characters; the wider rule keeps a future format working.
+_HA_USER_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_USER_HEADER = "X-Remote-User-Id"
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -114,12 +149,32 @@ class PersonRegion:
     code: str
     listed: bool
     """False when upstream no longer lists the region as a place."""
+    first_buildout: bool
+    """True when the listed place lies in the first build-out (EU and US)."""
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class ListedPlace:
+    """A place upstream lists, which a person can take as a legal region."""
+
+    code: str
+    label: str
+    first_buildout: bool
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class HaUser:
+    """The Home Assistant user a request comes from. Create with ``parse_ha_user``."""
+
+    id: str
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class Person:
     id: int
     display_name: str
+    owner: HaUser | None
+    """None for a person created with the CLI or before persons had owners."""
     identities: tuple[StoredIdentity, ...]
     regions: tuple[PersonRegion, ...]
 
@@ -188,13 +243,31 @@ def parse_region_code(text: str) -> RegionCode:
     return RegionCode(code=code)
 
 
+def parse_ha_user(values: Sequence[str]) -> HaUser:
+    """Parse every ``X-Remote-User-Id`` value of one request; exactly one must be given.
+
+    The message never repeats the value.
+    """
+    if len(values) != 1:
+        raise InvalidValue(f"{_USER_HEADER} must occur exactly once")
+    (text,) = values
+    if not _HA_USER_ID.fullmatch(text):
+        raise InvalidValue(f"{_USER_HEADER} is not a valid HA user ID")
+    return HaUser(id=text)
+
+
 def add_person(conn: sqlite3.Connection, display_name: str, *, now: datetime) -> int:
+    return conn.execute(
+        "INSERT INTO person (display_name, created_at) VALUES (?, ?)",
+        (_person_name(display_name), utc_iso(now)),
+    ).lastrowid
+
+
+def _person_name(display_name: str) -> str:
     name = display_name.strip()
     if not name:
         raise InvalidValue("a person needs a name")
-    return conn.execute(
-        "INSERT INTO person (display_name, created_at) VALUES (?, ?)", (name, utc_iso(now))
-    ).lastrowid
+    return name
 
 
 def delete_person(conn: sqlite3.Connection, person_id: int) -> None:
@@ -209,27 +282,43 @@ def add_identity(
     created_at = utc_iso(now)
     with transaction(conn):
         _require_person(conn, person_id)
-        existing = conn.execute(
-            "SELECT id FROM identity WHERE person_id = ? AND kind = ? AND normalized = ?",
-            (person_id, value.kind.value, value.normalized),
-        ).fetchone()
-        if existing is not None:
-            return AddedIdentity(id=existing[0], created=False, warnings=())
-        identity_id = conn.execute(
-            "INSERT INTO identity (person_id, kind, value, normalized, status, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?)",
-            (
-                person_id,
-                value.kind.value,
-                canonical_json(dataclasses.asdict(value)),
-                value.normalized,
-                IdentityStatus.CURRENT.value,
-                created_at,
-            ),
-        ).lastrowid
+        identity_id, created = _insert_identity(
+            conn, person_id, value, IdentityStatus.CURRENT, created_at
+        )
+        if not created:
+            return AddedIdentity(id=identity_id, created=False, warnings=())
         return AddedIdentity(
             id=identity_id, created=True, warnings=_shared_email_warnings(conn, person_id, value)
         )
+
+
+def _insert_identity(
+    conn: sqlite3.Connection,
+    person_id: int,
+    value: IdentityValue,
+    status: IdentityStatus,
+    created_at: str,
+) -> tuple[int, bool]:
+    """Store a value for a person unless they have it; return its ID and whether it is new."""
+    existing = conn.execute(
+        "SELECT id FROM identity WHERE person_id = ? AND kind = ? AND normalized = ?",
+        (person_id, value.kind.value, value.normalized),
+    ).fetchone()
+    if existing is not None:
+        return existing[0], False
+    identity_id = conn.execute(
+        "INSERT INTO identity (person_id, kind, value, normalized, status, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        (
+            person_id,
+            value.kind.value,
+            canonical_json(dataclasses.asdict(value)),
+            value.normalized,
+            status.value,
+            created_at,
+        ),
+    ).lastrowid
+    return identity_id, True
 
 
 def set_identity_status(conn: sqlite3.Connection, identity_id: int, status: IdentityStatus) -> None:
@@ -250,17 +339,21 @@ def add_region(conn: sqlite3.Connection, person_id: int, code_text: str, *, now:
     added_at = utc_iso(now)
     with transaction(conn):
         _require_person(conn, person_id)
-        places = _listed_places(conn)
+        places = _listed_codes(conn)
         if not places:
             raise LookupError("no legal regions known yet; run sync first")
         if region.code not in places:
             raise LookupError(f"unknown legal region {region.code!r}; see 'region list'")
-        cursor = conn.execute(
-            "INSERT INTO person_region (person_id, code, added_at) VALUES (?, ?, ?)"
-            " ON CONFLICT DO NOTHING",
-            (person_id, region.code, added_at),
-        )
-        return cursor.rowcount == 1
+        return _insert_region(conn, person_id, region.code, added_at)
+
+
+def _insert_region(conn: sqlite3.Connection, person_id: int, code: str, added_at: str) -> bool:
+    cursor = conn.execute(
+        "INSERT INTO person_region (person_id, code, added_at) VALUES (?, ?, ?)"
+        " ON CONFLICT DO NOTHING",
+        (person_id, code, added_at),
+    )
+    return cursor.rowcount == 1
 
 
 def remove_region(conn: sqlite3.Connection, person_id: int, code_text: str) -> None:
@@ -268,11 +361,15 @@ def remove_region(conn: sqlite3.Connection, person_id: int, code_text: str) -> N
     region = parse_region_code(code_text)
     with transaction(conn):
         _require_person(conn, person_id)
-        cursor = conn.execute(
-            "DELETE FROM person_region WHERE person_id = ? AND code = ?", (person_id, region.code)
-        )
-        if cursor.rowcount == 0:
+        if not _delete_region(conn, person_id, region.code):
             raise LookupError(f"person {person_id} has no region {region.code!r}")
+
+
+def _delete_region(conn: sqlite3.Connection, person_id: int, code: str) -> bool:
+    cursor = conn.execute(
+        "DELETE FROM person_region WHERE person_id = ? AND code = ?", (person_id, code)
+    )
+    return cursor.rowcount == 1
 
 
 def region_codes(conn: sqlite3.Connection, person_id: int) -> tuple[str, ...]:
@@ -285,9 +382,129 @@ def region_codes(conn: sqlite3.Connection, person_id: int) -> tuple[str, ...]:
 
 
 def list_persons(conn: sqlite3.Connection) -> list[Person]:
+    """Every person, with or without an owner; for the CLI."""
+    return _load_persons(conn, "TRUE", ())
+
+
+def listed_places(conn: sqlite3.Connection) -> tuple[ListedPlace, ...]:
+    """Every place upstream lists, in code order; empty before the first sync."""
+    # A place stored before first_buildout existed lacks the field until the next sync.
+    rows = conn.execute(
+        "SELECT key, json_extract(fields, '$.label'),"
+        " coalesce(json_extract(fields, '$.first_buildout'), 0)"
+        " FROM upstream_record WHERE kind = 'place' AND removed_run IS NULL ORDER BY key"
+    )
+    return tuple(
+        ListedPlace(code=code, label=label, first_buildout=bool(first_buildout))
+        for code, label, first_buildout in rows
+    )
+
+
+def list_owned_persons(conn: sqlite3.Connection, owner: HaUser) -> list[Person]:
+    """The persons ``owner`` owns, with identities and regions, in creation order."""
+    return _load_persons(conn, "p.owner_user_id = ?", (owner.id,))
+
+
+def owned_person(conn: sqlite3.Connection, owner: HaUser, person_id: int) -> Person:
+    persons = _load_persons(conn, "p.owner_user_id = ? AND p.id = ?", (owner.id, person_id))
+    if not persons:
+        raise NotFound()
+    return persons[0]
+
+
+def add_owned_person(
+    conn: sqlite3.Connection, owner: HaUser, display_name: str, email: Email, *, now: datetime
+) -> int:
+    """Add a person owned by ``owner`` with a first email address, current and unconfirmed."""
+    name = _person_name(display_name)
+    created_at = utc_iso(now)
+    with transaction(conn):
+        person_id = conn.execute(
+            "INSERT INTO person (display_name, created_at, owner_user_id) VALUES (?, ?, ?)",
+            (name, created_at, owner.id),
+        ).lastrowid
+        _insert_identity(conn, person_id, email, IdentityStatus.CURRENT, created_at)
+    return person_id
+
+
+def delete_owned_person(conn: sqlite3.Connection, owner: HaUser, person_id: int) -> None:
+    """Delete a person ``owner`` owns; their identities and regions go with them."""
+    cursor = conn.execute(
+        "DELETE FROM person WHERE id = ? AND owner_user_id = ?", (person_id, owner.id)
+    )
+    if cursor.rowcount == 0:
+        raise NotFound()
+
+
+def add_owned_identity(
+    conn: sqlite3.Connection,
+    owner: HaUser,
+    person_id: int,
+    value: IdentityValue,
+    status: IdentityStatus,
+    *,
+    now: datetime,
+) -> bool:
+    """Add a value with its status. Returns False, writing nothing, when the person has it."""
+    created_at = utc_iso(now)
+    with transaction(conn):
+        _require_owned_person(conn, owner, person_id)
+        _, created = _insert_identity(conn, person_id, value, status, created_at)
+        return created
+
+
+def set_owned_identity_status(
+    conn: sqlite3.Connection, owner: HaUser, identity_id: int, status: IdentityStatus
+) -> None:
+    """Set an identity current or former; the last current email address stays current."""
+    with transaction(conn):
+        last = _is_last_current_email(conn, owner, identity_id)
+        if last and status is IdentityStatus.FORMER:
+            raise LastCurrentEmail()
+        conn.execute("UPDATE identity SET status = ? WHERE id = ?", (status.value, identity_id))
+
+
+def delete_owned_identity(conn: sqlite3.Connection, owner: HaUser, identity_id: int) -> None:
+    """Delete an identity, except a person's last current email address."""
+    with transaction(conn):
+        if _is_last_current_email(conn, owner, identity_id):
+            raise LastCurrentEmail()
+        conn.execute("DELETE FROM identity WHERE id = ?", (identity_id,))
+
+
+def add_owned_region(
+    conn: sqlite3.Connection,
+    owner: HaUser,
+    person_id: int,
+    region: RegionCode,
+    *,
+    now: datetime,
+) -> bool:
+    """Give a person a region upstream lists. Returns False when they already held it."""
+    added_at = utc_iso(now)
+    with transaction(conn):
+        _require_owned_person(conn, owner, person_id)
+        if region.code not in _listed_codes(conn):
+            raise UnlistedRegion(region.code)
+        return _insert_region(conn, person_id, region.code, added_at)
+
+
+def remove_owned_region(
+    conn: sqlite3.Connection, owner: HaUser, person_id: int, region: RegionCode
+) -> None:
+    """Take a region from a person, also one upstream no longer lists or one they lack."""
+    with transaction(conn):
+        _require_owned_person(conn, owner, person_id)
+        _delete_region(conn, person_id, region.code)
+
+
+def _load_persons(conn: sqlite3.Connection, where: str, params: tuple) -> list[Person]:
+    """Persons matching ``where`` on ``person p``, with their identities and regions."""
     identities: dict[int, list[StoredIdentity]] = {}
     rows = conn.execute(
-        "SELECT id, person_id, kind, value, status, verified_at FROM identity ORDER BY id"
+        "SELECT i.id, i.person_id, i.kind, i.value, i.status, i.verified_at"
+        f" FROM identity i JOIN person p ON p.id = i.person_id WHERE {where} ORDER BY i.id",
+        params,
     )
     for identity_id, person_id, kind, value, status, verified_at in rows:
         identities.setdefault(person_id, []).append(
@@ -298,20 +515,34 @@ def list_persons(conn: sqlite3.Connection) -> list[Person]:
                 verified_at=verified_at,
             )
         )
-    places = _listed_places(conn)
+    places = {place.code: place for place in listed_places(conn)}
     regions: dict[int, list[PersonRegion]] = {}
     for person_id, code in conn.execute(
-        "SELECT person_id, code FROM person_region ORDER BY person_id, code"
+        "SELECT r.person_id, r.code FROM person_region r JOIN person p ON p.id = r.person_id"
+        f" WHERE {where} ORDER BY r.person_id, r.code",
+        params,
     ):
-        regions.setdefault(person_id, []).append(PersonRegion(code=code, listed=code in places))
+        place = places.get(code)
+        regions.setdefault(person_id, []).append(
+            PersonRegion(
+                code=code,
+                listed=place is not None,
+                first_buildout=place is not None and place.first_buildout,
+            )
+        )
     return [
         Person(
             id=person_id,
             display_name=name,
+            owner=None if owner is None else HaUser(id=owner),
             identities=tuple(identities.get(person_id, ())),
             regions=tuple(regions.get(person_id, ())),
         )
-        for person_id, name in conn.execute("SELECT id, display_name FROM person ORDER BY id")
+        for person_id, name, owner in conn.execute(
+            f"SELECT p.id, p.display_name, p.owner_user_id FROM person p WHERE {where}"
+            " ORDER BY p.id",
+            params,
+        )
     ]
 
 
@@ -330,16 +561,41 @@ def _shared_email_warnings(
     return (f"{value.address} is also stored for {others} other person(s)",)
 
 
-def _listed_places(conn: sqlite3.Connection) -> frozenset[str]:
-    rows = conn.execute(
-        "SELECT key FROM upstream_record WHERE kind = 'place' AND removed_run IS NULL"
-    )
-    return frozenset(code for (code,) in rows)
+def _listed_codes(conn: sqlite3.Connection) -> frozenset[str]:
+    return frozenset(place.code for place in listed_places(conn))
 
 
 def _require_person(conn: sqlite3.Connection, person_id: int) -> None:
     if conn.execute("SELECT 1 FROM person WHERE id = ?", (person_id,)).fetchone() is None:
         raise LookupError(f"person {person_id} does not exist")
+
+
+def _require_owned_person(conn: sqlite3.Connection, owner: HaUser, person_id: int) -> None:
+    row = conn.execute(
+        "SELECT 1 FROM person WHERE id = ? AND owner_user_id = ?", (person_id, owner.id)
+    ).fetchone()
+    if row is None:
+        raise NotFound()
+
+
+def _is_last_current_email(conn: sqlite3.Connection, owner: HaUser, identity_id: int) -> bool:
+    """Whether the identity is its person's only current email; NotFound unless owned."""
+    row = conn.execute(
+        "SELECT i.kind = :email AND i.status = :current AND NOT EXISTS"
+        " (SELECT 1 FROM identity o WHERE o.person_id = i.person_id AND o.id != i.id"
+        " AND o.kind = :email AND o.status = :current)"
+        " FROM identity i JOIN person p ON p.id = i.person_id"
+        " WHERE i.id = :id AND p.owner_user_id = :owner",
+        {
+            "email": IdentityKind.EMAIL.value,
+            "current": IdentityStatus.CURRENT.value,
+            "id": identity_id,
+            "owner": owner.id,
+        },
+    ).fetchone()
+    if row is None:
+        raise NotFound()
+    return bool(row[0])
 
 
 def _require_one(cursor: sqlite3.Cursor, what: str, row_id: int) -> None:

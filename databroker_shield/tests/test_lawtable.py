@@ -35,6 +35,7 @@ def _body(
     law_text: str = "{'atl_dpa': 'Under the Atlantis Data Act, delete my data.'}",
     regulator: str = "{'atl_dpa': ('the Atlantis Data Office', 'File online.')}",
     deadline_days: str = "{'atl_dpa': 30}",
+    us_places: str | None = "()",
     extra: str = "",
 ) -> bytes:
     lines = [
@@ -45,6 +46,8 @@ def _body(
     ]
     if law_name is not None:
         lines.append(f"LAW_NAME = {law_name}")
+    if us_places is not None:
+        lines.append(f"US_PLACES = {us_places}")
     return "\n".join([*lines, extra]).encode()
 
 
@@ -56,7 +59,7 @@ class RealFixtureTest(unittest.TestCase):
         self.assertEqual(_count(table, RecordKind.LAW), 63)
         self.assertEqual(
             table.records[(RecordKind.PLACE, "california")],
-            Place(label="California", law="ccpa"),
+            Place(label="California", law="ccpa", first_buildout=True),
         )
         self.assertIn((RecordKind.PLACE, "philippines"), table.records)
 
@@ -100,7 +103,9 @@ class SmallBodyTest(unittest.TestCase):
         self.assertEqual(
             dict(table.records),
             {
-                (RecordKind.PLACE, "atlantis"): Place(label="Atlantis", law="atl_dpa"),
+                (RecordKind.PLACE, "atlantis"): Place(
+                    label="Atlantis", law="atl_dpa", first_buildout=False
+                ),
                 (RecordKind.LAW, "atl_dpa"): Law(
                     name="Atlantis Data Act request",
                     text="Under the Atlantis Data Act, delete my data.",
@@ -122,11 +127,11 @@ class SmallBodyTest(unittest.TestCase):
 
         self.assertEqual(
             table.records[(RecordKind.PLACE, "atlantis")].fields(),
-            {"label": "Atlantis", "law": "atl_dpa"},
+            {"label": "Atlantis", "law": "atl_dpa", "first_buildout": False},
         )
 
     def test_extra_top_level_names_are_ignored(self) -> None:
-        table = parse_laws(_body(extra="NOTICE_DAYS = 7\nUS_PLACES = ('atlantis',)\n"))
+        table = parse_laws(_body(extra="NOTICE_DAYS = 7\nSTATE_TIPS = {'atlantis': 'x'}\n"))
 
         self.assertEqual(_count(table, RecordKind.PLACE), 1)
 
@@ -139,6 +144,71 @@ class SmallBodyTest(unittest.TestCase):
         law = parse_laws(_body(deadline_days="{'atl_dpa': 1}")).records[(RecordKind.LAW, "atl_dpa")]
 
         self.assertEqual(law.deadline_days, 1)
+
+
+_THREE_PLACES = (
+    "{'atlantis': ('Atlantis', 'atl_dpa'), 'eu': ('Europe', 'atl_dpa'),"
+    " 'us_a': ('US state A', 'atl_dpa')}"
+)
+
+
+def _first_buildout(table) -> dict[str, bool]:
+    return {
+        key: record.first_buildout
+        for (kind, key), record in table.records.items()
+        if kind is RecordKind.PLACE
+    }
+
+
+class FirstBuildoutTest(unittest.TestCase):
+    """Covers R9: eu and every code in upstream's US_PLACES are the first build-out."""
+
+    def test_fixture_marks_eu_and_the_us_places(self) -> None:
+        for folder in ("old", "new"):
+            with self.subTest(folder=folder):
+                marked = _first_buildout(parse_laws(_read(folder)))
+                self.assertEqual(
+                    {code: marked[code] for code in ("eu", "california", "us_other", "uk")},
+                    {"eu": True, "california": True, "us_other": True, "uk": False},
+                )
+                self.assertEqual(sum(marked.values()), 21)
+
+    def test_us_places_tuple_marks_its_codes_and_eu(self) -> None:
+        table = parse_laws(_body(places=_THREE_PLACES, us_places="('us_a',)"))
+
+        self.assertEqual(_first_buildout(table), {"atlantis": False, "eu": True, "us_a": True})
+        self.assertEqual(len(table.warnings), 1)
+
+    def test_without_the_tuple_only_eu_is_marked_and_a_warning_names_it(self) -> None:
+        lines = _read("new").splitlines(keepends=True)
+        kept = [line for line in lines if not line.startswith(b"US_PLACES = ")]
+        self.assertEqual(len(kept), len(lines) - 1)
+
+        table = parse_laws(b"".join(kept))
+
+        self.assertEqual(
+            {code for code, marked in _first_buildout(table).items() if marked}, {"eu"}
+        )
+        self.assertEqual(
+            table.warnings,
+            ("laws.py has no US_PLACES; only eu counts as the first build-out",),
+        )
+
+    def test_code_that_places_lacks_is_refused(self) -> None:
+        with self.assertRaises(ParseError) as caught:
+            parse_laws(_body(places=_THREE_PLACES, us_places="('us_a', 'nowhere')"))
+
+        self.assertEqual(
+            str(caught.exception), "laws.py table US_PLACES names 'nowhere', which PLACES lacks"
+        )
+
+    def test_value_that_is_not_a_tuple_of_texts_is_refused(self) -> None:
+        for value in ("['us_a']", "{'us_a': 1}", "('us_a', 7)", "'us_a'", "tuple(PLACES)"):
+            with self.subTest(value=value), self.assertRaises(ParseError) as caught:
+                parse_laws(_body(places=_THREE_PLACES, us_places=value))
+            self.assertEqual(
+                str(caught.exception), "laws.py table US_PLACES must be a tuple of place codes"
+            )
 
 
 class DateLogicTest(unittest.TestCase):

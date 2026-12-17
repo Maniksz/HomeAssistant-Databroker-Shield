@@ -19,7 +19,7 @@ from collections import Counter
 from collections.abc import Mapping
 from enum import StrEnum
 
-PARSER_VERSION = 1
+PARSER_VERSION = 2
 
 # The shape of a place code in upstream's law table, and so of a person's region.
 PLACE_CODE = re.compile(r"[a-z][a-z_]*")
@@ -94,6 +94,8 @@ class Place(_Record):
 
     label: str
     law: str
+    first_buildout: bool
+    """True for ``eu`` and upstream's US places, the regions requests are built for first."""
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)

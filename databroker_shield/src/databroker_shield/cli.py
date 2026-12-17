@@ -266,6 +266,8 @@ def _person_list(args: argparse.Namespace, conn: sqlite3.Connection, env: _Env) 
         print("No persons.", file=env.out)
     for person in persons:
         print(f"{person.id}  {person.display_name}", file=env.out)
+        owner = "no HA user" if person.owner is None else f"HA user {person.owner.id}"
+        print(f"    {owner}", file=env.out)
         for identity in person.identities:
             print(f"    identity {identity.id}  {_identity_text(identity)}", file=env.out)
         for region in person.regions:

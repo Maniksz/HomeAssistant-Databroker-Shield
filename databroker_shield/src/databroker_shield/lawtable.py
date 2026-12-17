@@ -7,6 +7,9 @@ is ignored.
 
 Strings are kept as upstream writes them, except that a blank regulator name
 means absent (``None``).
+
+The optional ``US_PLACES`` tuple names the US places; with ``eu`` they form the
+first build-out, the places requests are built for first.
 """
 
 import ast
@@ -29,6 +32,9 @@ _DATE_LOGIC_WARNING = (
     "upstream's date logic in laws.py (applicable, request_text) changed;"
     " review the gate table before relying on date-gated laws"
 )
+_EU = "eu"
+_NO_US_PLACES_WARNING = "laws.py has no US_PLACES; only eu counts as the first build-out"
+_US_PLACES_SHAPE = "laws.py table US_PLACES must be a tuple of place codes"
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -53,7 +59,12 @@ def parse_laws(body: bytes) -> LawTable:
         for target in node.targets
         if isinstance(target, ast.Name)
     }
-    places = _places(_table(assigned, "PLACES"))
+    pairs = _place_pairs(_table(assigned, "PLACES"))
+    us_places, us_warnings = _us_places(assigned, pairs)
+    places = {
+        code: Place(label=label, law=law, first_buildout=code == _EU or code in us_places)
+        for code, (label, law) in pairs.items()
+    }
     tables = {
         name: _table(assigned, name)
         for name in ("LAW_NAME", "LAW_TEXT", "REGULATOR", "DEADLINE_DAYS")
@@ -63,7 +74,7 @@ def parse_laws(body: bytes) -> LawTable:
     }
     for key in sorted({place.law for place in places.values()}):
         records[(RecordKind.LAW, key)] = _law(key, tables)
-    return LawTable(records=records, warnings=_date_logic_warnings(module))
+    return LawTable(records=records, warnings=_date_logic_warnings(module) + us_warnings)
 
 
 def _parse_module(body: bytes) -> ast.Module:
@@ -88,10 +99,29 @@ def _table(assigned: Mapping[str, ast.expr], name: str) -> dict:
     return value
 
 
-def _places(table: dict) -> dict[str, Place]:
+def _us_places(
+    assigned: Mapping[str, ast.expr], places: Mapping[str, object]
+) -> tuple[frozenset[str], tuple[str, ...]]:
+    """Upstream's US place codes, and a warning when the tuple is missing."""
+    node = assigned.get("US_PLACES")
+    if node is None:
+        return frozenset(), (_NO_US_PLACES_WARNING,)
+    try:
+        value = ast.literal_eval(node)
+    except (ValueError, TypeError, RecursionError, MemoryError) as error:
+        raise ParseError(_US_PLACES_SHAPE) from error
+    if not (isinstance(value, tuple) and all(isinstance(code, str) for code in value)):
+        raise ParseError(_US_PLACES_SHAPE)
+    for code in value:
+        if code not in places:
+            raise ParseError(f"laws.py table US_PLACES names {code!r}, which PLACES lacks")
+    return frozenset(value), ()
+
+
+def _place_pairs(table: dict) -> dict[str, tuple[str, str]]:
     if not table:
         raise ParseError("laws.py table PLACES lists no place")
-    places: dict[str, Place] = {}
+    places: dict[str, tuple[str, str]] = {}
     for code, value in table.items():
         if not isinstance(code, str) or not PLACE_CODE.fullmatch(code):
             raise ParseError(
@@ -102,8 +132,7 @@ def _places(table: dict) -> dict[str, Place]:
             raise ParseError(
                 f"laws.py table PLACES entry {code!r} must be a pair of non-blank texts"
             )
-        label, law = value
-        places[code] = Place(label=label, law=law)
+        places[code] = value
     return places
 
 

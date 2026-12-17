@@ -139,6 +139,12 @@ _MIGRATIONS = (
         PRIMARY KEY (mailbox, broker_key, folder_role, sender_domain, match_kind)
     ) STRICT;
     """,
+    # The HA user who owns a person. NULL for persons from before the panel or from
+    # the CLI; no panel query matches NULL, so such persons show to nobody there.
+    """
+    ALTER TABLE person ADD COLUMN owner_user_id TEXT
+        CHECK (owner_user_id IS NULL OR length(trim(owner_user_id)) > 0);
+    """,
 )
 
 _RECORD_WRITES = {
