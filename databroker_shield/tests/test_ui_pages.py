@@ -211,7 +211,11 @@ def mailbox_page(**changes: object) -> bytes:
 
 
 def overview(**changes: object) -> bytes:
-    fields: dict[str, object] = {"tokens": ui_pages.form_tokens(KEY, USER), "persons": ()}
+    fields: dict[str, object] = {
+        "tokens": ui_pages.form_tokens(KEY, USER),
+        "persons": (),
+        "mailbox_ready": True,
+    }
     fields.update(changes)
     return ui_pages.overview_page(ui_pages.OverviewView(**fields))  # type: ignore[arg-type]
 
@@ -342,7 +346,16 @@ class OverviewPageTest(unittest.TestCase):
         parsed = Parsed(overview())
 
         self.assertEqual(parsed.by_tag("ul"), [])
-        self.assertIn("Noch keine Person angelegt.", parsed.text)
+        (empty,) = parsed.by_class("empty-state")
+        self.assertEqual(
+            empty.text,
+            "Noch keine Person angelegt."
+            "Lege dich selbst oder ein Familienmitglied an."
+            " Danach wählst du Regionen und legst Antrags-Entwürfe an.",
+        )
+        (adder,) = parsed.by_tag("details")
+        self.assertIn("open", adder.attrs)
+        self.assertEqual([s.text for s in parsed.by_tag("summary")], ["Person hinzufügen"])
         form = parsed.form("add-person")
         self.assertEqual(form.attrs["method"], "post")
         self.assertEqual(
@@ -382,11 +395,46 @@ class OverviewPageTest(unittest.TestCase):
         parsed = Parsed(overview(persons=(person(), second)))
 
         (listing,) = parsed.by_tag("ul")
-        self.assertEqual(listing.attrs, {"class": "card list"})
-        self.assertEqual([li.attrs for li in parsed.by_tag("li")], [{"class": "item"}] * 2)
-        links = [(a.attrs["href"], a.text) for a in parsed.by_tag("a")[3:]]
-        self.assertEqual(links, [("person?id=7", "Erika Muster"), ("person?id=9", "Max Muster")])
+        self.assertEqual(listing.attrs, {"class": "list"})
+        self.assertEqual([li.attrs for li in parsed.by_tag("li")], [{"class": "item person"}] * 2)
+        links = [(a.attrs, a.text) for a in parsed.by_tag("a")[3:]]
+        self.assertEqual(
+            links,
+            [
+                ({"class": "row-link", "href": "person?id=7"}, "Erika MusterRegion fehlt"),
+                ({"class": "row-link", "href": "person?id=9"}, "Max MusterRegion fehlt"),
+            ],
+        )
         self.assertNotIn("Noch keine Person angelegt.", parsed.text)
+        (adder,) = parsed.by_tag("details")
+        self.assertNotIn("open", adder.attrs)
+
+    def test_each_row_says_how_many_regions_or_that_one_is_missing(self) -> None:
+        eu = PersonRegion(code="eu", listed=True, first_buildout=True)
+        us = PersonRegion(code="us_other", listed=True, first_buildout=True)
+        persons = (person(), person(id=8, regions=(eu,)), person(id=9, regions=(eu, us)))
+        parsed = Parsed(overview(persons=persons))
+
+        rows = [(e.text, e.attrs.get("class")) for e in parsed.by_class("secondary")]
+        self.assertEqual(
+            rows,
+            [("Region fehlt", "secondary"), ("1 Region", "secondary"), ("2 Regionen", "secondary")],
+        )
+        (missing,) = parsed.by_class("warn")
+        self.assertEqual(missing.text, "Region fehlt")
+
+    def test_without_mailbox_the_overview_points_to_the_mailbox_page(self) -> None:
+        parsed = Parsed(overview(mailbox_ready=False))
+
+        (hint,) = parsed.by_class("setup")
+        self.assertEqual(
+            hint.text,
+            "Das Arbeits-Postfach ist noch nicht eingerichtet."
+            " Ohne Postfach findet die App keine Post von Brokern. Postfach einrichten",
+        )
+        (link,) = [a for a in parsed.by_tag("a") if a.text == "Postfach einrichten"]
+        self.assertEqual(link.attrs["href"], "mailbox")
+        self.assertEqual(Parsed(overview()).by_class("setup"), [])
 
     def test_person_name_is_escaped(self) -> None:
         page = overview(persons=(person(display_name="<script>alert(1)</script>"),))
@@ -1165,6 +1213,7 @@ def every_page() -> dict[str, bytes]:
     pages |= {
         "overview empty": overview(),
         "overview": overview(persons=(person(),), banner=Banner.BUSY, notice=Notice.ADDED),
+        "overview without mailbox": overview(persons=(person(),), mailbox_ready=False),
         "person": person_page(
             person=person(regions=regions),
             refill=refused,
@@ -1194,7 +1243,7 @@ def every_page() -> dict[str, bytes]:
 
 HTML_TAGS = frozenset(
     "html head meta title link body header nav main a h1 h2 h3 p section ul li form input"
-    " button div label span fieldset legend select option dl dt dd details summary".split()
+    " button div label span fieldset legend select option dl dt dd details summary strong".split()
 )
 """Every tag the panel writes, lowercase as the pages write them."""
 
@@ -1443,22 +1492,33 @@ class OutlineTest(unittest.TestCase):
 
     def test_overview(self) -> None:
         self.assertEqual(
-            outline(overview(persons=(person(),), notice=Notice.ADDED)),
+            outline(overview(persons=(person(),), notice=Notice.ADDED, mailbox_ready=False)),
             [
                 "h1",
                 "p.notice",
-                "ul.card.list",
-                "li.item",
+                "p.setup",
                 "a",
                 "section.card",
-                "h2",
+                "ul.list",
+                "li.item.person",
+                "a.row-link",
+                "span.value",
+                "span.secondary",
+                "span.badge.warn",
+                "details.add",
+                "summary",
                 "form",
                 "input",
                 *FIELD,
                 *FIELD,
                 "p.hint",
+                "div.form-actions",
                 "button.button",
             ],
+        )
+        self.assertEqual(
+            outline(overview())[:5],
+            ["h1", "section.card", "div.empty-state", "strong", "p"],
         )
 
     def test_person(self) -> None:
@@ -1607,9 +1667,8 @@ class HeadingsAndLinkageTest(unittest.TestCase):
 
         self.assertEqual(texts(page, "title"), ["Personen – Databroker Shield"])
         self.assertEqual(texts(page, "h1"), ["Personen"])
-        self.assertEqual(texts(page, "h2"), ["Person hinzufügen"])
-        (empty,) = Parsed(page).by_class("card")[:1]
-        self.assertEqual((empty.tag, empty.text), ("p", "Noch keine Person angelegt."))
+        self.assertEqual(texts(page, "h2"), [])
+        self.assertEqual(texts(page, "summary"), ["Person hinzufügen"])
 
     def test_person_headings_and_buttons(self) -> None:
         page = person_page(person=person(identities=(ERIKA_MAIL,)))

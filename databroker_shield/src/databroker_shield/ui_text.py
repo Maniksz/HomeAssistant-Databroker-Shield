@@ -115,6 +115,22 @@ BANNERS: Mapping[Banner, str] = {
 # Overview
 PERSONS_HEADING = "Personen"
 NO_PERSONS = "Noch keine Person angelegt."
+FIRST_PERSON_HINT = (
+    "Lege dich selbst oder ein Familienmitglied an."
+    " Danach wählst du Regionen und legst Antrags-Entwürfe an."
+)
+REGION_MISSING = "Region fehlt"
+MAILBOX_MISSING = (
+    "Das Arbeits-Postfach ist noch nicht eingerichtet."
+    " Ohne Postfach findet die App keine Post von Brokern."
+)
+SET_UP_MAILBOX = "Postfach einrichten"
+
+
+def region_count(count: int) -> str:
+    return "1 Region" if count == 1 else f"{count} Regionen"
+
+
 ADD_PERSON_HEADING = "Person hinzufügen"
 NAME_LABEL = "Name"
 FIRST_EMAIL_HINT = "Wird unbestätigt gespeichert – noch nicht geschützt."

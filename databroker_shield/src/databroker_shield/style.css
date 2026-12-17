@@ -308,6 +308,57 @@ h3 {
   margin-left: auto;
 }
 
+.card > .list:first-child {
+  margin-top: -12px;
+}
+
+/* A person's row on the overview: the whole row is the link, with a chevron. */
+.person {
+  padding: 0;
+}
+
+.row-link {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  position: relative;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 72px;
+  padding: 8px 48px 8px 16px;
+  text-decoration: none;
+  color: var(--text);
+}
+
+.row-link::after {
+  content: "›";
+  position: absolute;
+  top: 50%;
+  right: 16px;
+  transform: translateY(-50%);
+  font-size: 24px;
+  color: var(--muted);
+}
+
+.empty-state {
+  padding: 16px 0 24px;
+  text-align: center;
+  color: var(--muted);
+}
+
+.empty-state strong {
+  display: block;
+  margin: 0 0 4px;
+  font-size: 16px;
+  line-height: 24px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.empty-state p {
+  margin: 0;
+}
+
 /* A plain button's text lines up with the card's edge. */
 .identity .actions,
 .region .actions {
@@ -528,6 +579,7 @@ select:focus-visible,
 }
 
 .notice,
+.setup,
 .banner,
 .blocked {
   display: flex;
@@ -541,6 +593,17 @@ select:focus-visible,
 .notice {
   color: var(--notice-text);
   background-color: var(--notice-bg);
+}
+
+.setup {
+  display: block;
+  color: var(--warn-text);
+  background-color: var(--warn-bg);
+}
+
+.setup a {
+  font-weight: 500;
+  color: var(--warn-text);
 }
 
 .banner,

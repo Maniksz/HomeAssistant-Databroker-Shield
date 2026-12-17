@@ -45,6 +45,8 @@ class OverviewView:
     tokens: Tokens
     persons: tuple[Person, ...]
     """The user's own persons, in the order shown."""
+    mailbox_ready: bool
+    """Whether the app started with a work mailbox; without one the page points to it."""
     refill: FormErrors | None = None
     """The add-person form as posted, with its errors; empty errors only refill the values."""
     banner: Banner | None = None
@@ -181,7 +183,7 @@ def fixed_page(page: FixedPage) -> bytes:
 
 
 def overview_page(view: OverviewView) -> bytes:
-    """The user's persons and the form to add one."""
+    """The user's persons as rows, and the folded form to add one."""
     refill = _refill_for(view.refill, Form.ADD_PERSON)
     add = _form(
         Form.ADD_PERSON,
@@ -195,25 +197,67 @@ def overview_page(view: OverviewView) -> bytes:
             hint=ui_text.FIRST_EMAIL_HINT,
             inputmode="email",
         ),
-        _button(ui_text.ADD_BUTTON),
+        _submit(ui_text.ADD_BUTTON),
+    )
+    setup = (
+        None
+        if view.mailbox_ready
+        else _el(
+            "p",
+            ui_text.MAILBOX_MISSING,
+            " ",
+            _el("a", ui_text.SET_UP_MAILBOX, href="mailbox"),
+            class_="setup",
+        )
     )
     return _document(
         ui_text.PERSONS_HEADING,
         _alerts(view.banner, view.notice),
-        _person_list(view.persons),
-        _card(ui_text.ADD_PERSON_HEADING, add),
+        setup,
+        _el(
+            "section",
+            _person_list(view.persons),
+            _folded(
+                ui_text.ADD_PERSON_HEADING,
+                add,
+                open_=not view.persons or refill is not _FRESH,
+            ),
+            class_="card",
+        ),
         tab="./",
     )
 
 
 def _person_list(persons: tuple[Person, ...]) -> Markup:
     if not persons:
-        return _el("p", ui_text.NO_PERSONS, class_="card")
+        return _el(
+            "div",
+            _el("strong", ui_text.NO_PERSONS),
+            _el("p", ui_text.FIRST_PERSON_HINT),
+            class_="empty-state",
+        )
     items = (
-        _el("li", _el("a", person.display_name, href=f"person?id={person.id}"), class_="item")
+        _el(
+            "li",
+            _el(
+                "a",
+                _el("span", person.display_name, class_="value"),
+                _el("span", _region_summary(person), class_="secondary"),
+                class_="row-link",
+                href=f"person?id={person.id}",
+            ),
+            class_="item person",
+        )
         for person in persons
     )
-    return _el("ul", items, class_="card list")
+    return _el("ul", items, class_="list")
+
+
+def _region_summary(person: Person) -> Markup | str:
+    """How many regions a person has; a warning while there is none to draft for."""
+    if not person.regions:
+        return _el("span", ui_text.REGION_MISSING, class_="badge warn")
+    return ui_text.region_count(len(person.regions))
 
 
 def _alerts(banner: Banner | None, notice: Notice | None) -> Node:

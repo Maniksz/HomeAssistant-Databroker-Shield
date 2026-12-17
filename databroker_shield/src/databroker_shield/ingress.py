@@ -407,7 +407,12 @@ def _form_page(
     if person_id is None:
         persons = tuple(people.list_owned_persons(conn, user))
         view = OverviewView(
-            tokens=tokens, persons=persons, refill=refill, banner=banner, notice=notice
+            tokens=tokens,
+            persons=persons,
+            mailbox_ready=panel.mailbox is not None,
+            refill=refill,
+            banner=banner,
+            notice=notice,
         )
         return ui_pages.overview_page(view)
     person = people.owned_person(conn, user, person_id)
