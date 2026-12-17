@@ -38,7 +38,7 @@ The app gains a sidebar panel through Ingress. Each HA user sees a list of the p
 
 Since Slice 3 the app runs unattended in Home Assistant, but persons, identities and regions can only be managed with the CLI inside the container. Only someone with shell access can do that, and the CLI shows every person to whoever runs it. The concept's users are the owner, friends and family, each of whom should manage their own persons from HA and see nobody else's. Without this, no person gets a legal region or a mail address from inside HA, so later slices have nothing to send requests for.
 
-The mailbox also needs a check. A wrong Gmail app password shows up today only as a `Scan failed: login refused` line in the log after the next cycle, up to a week later.
+The mailbox also needs a check that every household member can see. `serve` runs a cycle right at start, so a wrong Gmail app password shows up within minutes of the restart that applies it, but only as a `Scan failed: login refused` line in the Log tab, which only admins can read. A password that stops working while the app runs shows up only at the next cycle, up to `interval_hours` (at most a week) later.
 
 ### Key Decisions
 
@@ -46,9 +46,9 @@ The mailbox also needs a check. A wrong Gmail app password shows up today only a
 - **The app password lives only in the app options.** (session-settled: user-approved — chosen over encrypting it in the database: the key would sit on the same disk.) Governs R11, R15.
 - **Stdlib-only Python 3.14 runtime, English code, German docs, publishable without household data or country defaults.** (session-settled: user-directed — chosen over other languages or third-party runtime dependencies: HA app constraints and publishability.) Governs R9, R18.
 - **The first build-out covers only EU and US legal regions; a person chooses regions and none is preset.** (session-settled: user-directed — chosen over all regions at once: effort per law.) It limits requests, which this slice does not send. Governs R9.
-- **The panel is shown to every HA user, not only admins.** Family members without admin rights are the point of persons per user, and with HA's default (`panel_admin: true`) non-admins get no Ingress session at all. Governs R1, R11, R12.
-- **Mailbox settings are entered in the app's Configuration tab; the panel shows their status and tests them.** The UI never receives the password, so the password rule above holds without exception, and HA restricts the Configuration tab to admins. This narrows the concept's "Postfach einrichten" to status plus connection test. Governs R11, R12.
-- **Confirmation by code waits for Slice 6.** Delivering a code means sending mail from the work mailbox, which belongs to Slice 6 together with SMTP and its end-to-end test. Until then every mail address added in the panel is stored and shown as unconfirmed and not yet protected. Governs R8.
+- **The panel is shown to every HA user, not only admins.** Family members without admin rights are the point of persons per user, and with HA's default (`panel_admin: true`) non-admins get no Ingress session at all. (lfg assumption 2026-12-17, user may revert) Governs R1, R11, R12.
+- **Mailbox settings are entered in the app's Configuration tab; the panel shows their status and tests them.** The UI never receives the password, so the password rule above holds without exception, and HA restricts the Configuration tab to admins. This narrows the concept's "Postfach einrichten" to status plus connection test. (lfg assumption 2026-12-17, user may revert) Governs R11, R12.
+- **Confirmation by code waits for Slice 6.** Delivering a code means sending mail from the work mailbox, which belongs to Slice 6 together with SMTP and its end-to-end test. Until then every mail address added in the panel is stored and shown as "unbestätigt – noch nicht geschützt". (lfg assumption 2026-12-17, user may revert) Documented consequence: until Slice 6 a person exists with unconfirmed mail addresses only, so the settled person rule "at least one confirmed mail address" holds in this slice as "at least one current mail address" (R7), and becomes "confirmed" when Slice 6 delivers codes. (lfg assumption 2026-12-17, user may revert) Governs R7, R8.
 
 ### Requirements
 
@@ -65,17 +65,17 @@ The mailbox also needs a check. A wrong Gmail app password shows up today only a
 - R6. A user adds mail addresses, postal addresses and phone numbers to their person, each as current or former; sets an identity current or former; and deletes an identity. Name and each field have a length limit.
 - R7. In the panel a person always keeps at least one current mail address: retiring or deleting the last one is refused with a hint to delete the person instead.
 - R8. A mail address added in the panel is stored unconfirmed and shown as "unbestätigt – noch nicht geschützt".
-- R9. A user gives their person legal regions chosen from the places upstream lists, with none preselected, and removes any region the person holds, including one upstream no longer lists. Before the first successful sync the panel says that regions become available after it.
+- R9. A user gives their person legal regions chosen from every place upstream lists, with none preselected, and removes any region the person holds, including one upstream no longer lists. A place outside the first build-out (EU and US: `eu`, the US states upstream lists and `us_other`) shows the visible hint "noch keine Anträge (Erstausbau EU/USA)" in the picker and in the person's region list, as the concept's Erstausbau row requires. (lfg assumption 2026-12-17, user may revert) Before the first successful sync the panel says that regions become available after it.
 - R10. A user deletes their person, with its identities and regions, after an explicit confirmation that also says earlier backups still hold the data.
 
 **Mailbox**
 
-- R11. The mailbox page shows whether a mailbox is configured and, if so, its server and port. It never shows the mailbox user, address or password. When the options file has changed since the app started, the page says the change applies after a restart.
+- R11. The mailbox page shows whether a mailbox is configured and, if so, its server and port. It never shows the mailbox user, address or password. The page says that status and test use the settings from the last app start. (lfg assumption 2026-12-17, user may revert)
 - R12. Any panel user can run a connection test with the settings the app started with: connect over TLS, log in, list folders, log out. The result names the folder roles found (`main`, `junk`) or one fixed failure category. Only one test runs at a time, a new test waits at least 60 seconds after the previous one, and after "login refused" no further test runs until the app restarts.
 
 **Safety**
 
-- R13. Every form submission is checked against cross-site forgery. A form sent after an app restart is shown again with its input and asks to send it again; a delete form comes back without its confirmation.
+- R13. Every form submission is checked against cross-site forgery. A form with a bad or outdated token, such as one sent after an app restart, gets a fixed page that asks to reload the page and send again; the input is not restored. (lfg assumption 2026-12-17, user may revert)
 - R14. Every text from users, upstream, HA headers or the mail server is escaped in the page, and no page runs script.
 - R15. Personal data never appears in a URL or the log. The app password appears in no response, log line or database file. No path of the panel prints a traceback; an unexpected error logs only its class.
 - R16. The panel answers within seconds of the app starting and while a cycle runs. A change made during a cycle is saved, or the page says to try again.
@@ -83,7 +83,7 @@ The mailbox also needs a check. A wrong Gmail app password shows up today only a
 
 **Documentation**
 
-- R18. German documentation explains the panel, the connection test results and the human install and check steps; concept, glossary and README describe Slice 4 as built.
+- R18. German documentation explains the panel, the connection test results, that persons of a deleted HA user stay stored and can only be removed with the CLI, and the human install and check steps; concept, glossary and README describe Slice 4 as built.
 
 ### Acceptance Examples
 
@@ -112,22 +112,29 @@ The mailbox also needs a check. A wrong Gmail app password shows up today only a
   - Per-owner limits on persons and identities, and a daily cap on connection tests. The users are one household, and a successful test already waits 60 seconds (R12).
   - Opaque per-owner IDs in URLs. Sequential IDs let a user estimate how many persons others created, but reveal no content; accepted.
   - Showing the HA display name. The stdlib server decodes headers as Latin-1, so umlauts would break, and the panel needs no greeting.
+  - Restoring a form's input after an app restart. The failure is visible at once and costs one retyped form; restoring it needed a key ID that an attacker can invent, so a forged POST could come back prefilled. (lfg assumption 2026-12-17, user may revert)
+  - A "changed since start" notice for the options file. It needed a hash of the options file, and an admin who saves options knows a restart applies them. (lfg assumption 2026-12-17, user may revert)
+  - A shared-address hint in the panel. When built, it counts only the same owner's persons, because a count across owners tells user A what user B stores. (lfg assumption 2026-12-17, user may revert)
   - Following the HA theme. An Ingress page is a separate document without access to HA's theme variables; the page follows the device's light or dark setting (KTD8).
 
 #### Deferred to Follow-Up Work
 
-- Slice 6: deliver the confirmation code by mail, set `verified_at`, and send no request for an unconfirmed address or an owner-less person.
-- Slice 6: mark places outside the first build-out as "vorerst keine Anträge" in the region picker. Upstream's `laws.py` already holds a `US_PLACES` tuple that the law-table parser does not read yet.
+- Slice 6: deliver the confirmation code by mail, set `verified_at`, and send no request for an unconfirmed address, an owner-less person, or a person whose owner no longer exists as an HA user. (lfg assumption 2026-12-17, user may revert)
+- Slice 6: send requests only for places inside the first build-out (EU and US); places outside it keep the "noch keine Anträge" hint from this slice and get no requests until a later slice builds them out.
 - Slice 5 and 6: join evidence to a person only through a confirmed identity, so that adding someone else's address shows nothing about them.
 - Slice 5: HA entities are visible to every HA user. Sensors must not name or count another user's persons; reconcile before building per-person sensors.
 
 ### Open Questions
 
-None blocks implementation. Three product calls were made by default in this plan, and the user may revert each one:
+None blocks implementation. These calls were settled during the lfg run on 2026-12-17; each is an lfg assumption the user may revert:
 
-- Show the panel to every HA user (`panel_admin: false`), with the mailbox page hiding user and address and the test limited per R12; the alternative is an admin-only panel, which leaves per-user isolation untested for non-admins.
-- Defer confirmation by code to Slice 6 and store panel addresses as unconfirmed; the alternative is SMTP from the work mailbox now, which brings sending forward.
-- Keep mailbox settings in the Configuration tab and offer status plus test in the panel; the alternative is writing options through the Supervisor API, which routes the password through the panel.
+- Show the panel to every HA user (`panel_admin: false`); the alternative is an admin-only panel, which leaves per-user isolation untested for non-admins.
+- Defer confirmation by code to Slice 6 and show panel addresses as "unbestätigt – noch nicht geschützt"; a person may hold only unconfirmed addresses until then. The alternative is SMTP from the work mailbox now, which brings sending forward.
+- Keep mailbox settings in the Configuration tab and offer status plus connection test in the panel; the alternative is writing options through the Supervisor API, which routes the password through the panel.
+- No form restore after a restart (R13), no "options changed" notice (R11), and no shared-address hint in the panel.
+- The picker lists every upstream place and marks places outside EU/US with "noch keine Anträge (Erstausbau EU/USA)" (R9); the build-out set comes from upstream's `US_PLACES` plus `eu`.
+- Panel text and button colours reach 4.5:1 contrast and so differ slightly from HA's literal primary token (KTD8).
+- Slice 3's "no `-wal` file while the app sleeps" holds between panel requests too (KTD12).
 
 ---
 
@@ -145,22 +152,21 @@ None blocks implementation. Three product calls were made by default in this pla
   - add and remove a region, where removing an absent region succeeds;
   - delete a person.
 
-  The shared-address warning counts only the same owner's persons, because a count across owners tells user A what user B stores. The CLI keeps its existing owner-blind functions and global warning. Implements R4, R5, R6, R7, R9, R10.
+  The panel's add functions return no shared-address warning; the CLI keeps its existing owner-blind functions and global warning. Implements R4, R5, R6, R7, R9, R10.
 - KTD4. **The HTTP layer is a pure core and a thin shell.** `ui_forms.py` turns a method, flat path and decoded form into one typed command or a field error. `ui_pages.py` turns a view into HTML bytes. `ingress.py` is the shell: peer check in the server's `verify_request`, so a foreign connection is closed before a handler thread starts and without a byte sent; then header parse, CSRF check, one database connection per request, dispatch, response headers. Tests drive the core without sockets and the shell through a real server on loopback, with the trusted peer injected and `172.30.32.2` wired only in `cli`. Implements R2, R3, R16.
 - KTD5. **Routes are flat and every URL is relative; Post/Redirect/Get answers a successful POST with `303` and a relative `Location`.** Paths are `./`, `person?id=N`, `mailbox`, `style.css` and one POST path per action. A notice after a redirect travels as a fixed code in the query (`?done=added`), never as a value. A form with errors is answered `400` with the form re-rendered and the input escaped, not redirected. The app does not read `X-Forwarded-Prefix` or `X-Ingress-Path`; relative URLs make both unnecessary, and the `homeassistant: "2026.12.0"` minimum stays as the docs require. Implements R15, R17.
-- KTD6. **CSRF tokens carry a random per-process key ID and `HMAC-SHA256(per-process key, user ID and form name)`, in a hidden field, compared in constant time.** The HMAC input encodes user ID and form name unambiguously, with a length prefix, because KTD2 allows `-` and `_` in IDs. A POST whose `Sec-Fetch-Site` header is present and not `same-origin` is refused; when the header is absent the token decides. Only a well-formed token whose key ID differs from the current one counts as stale: the shell re-renders the form from the posted fields with a fresh token and drops any delete confirmation (R13). Every other bad token gets the fixed `403` page, so a forged POST never comes back as a prefilled form. No server-side session state exists. Implements R13.
+- KTD6. **CSRF tokens are `HMAC-SHA256(per-process random key, user ID and form name)`, in a hidden field, compared in constant time.** The HMAC input encodes user ID and form name unambiguously, with a length prefix, because KTD2 allows `-` and `_` in IDs. A POST whose `Sec-Fetch-Site` header is present and not `same-origin` is refused; when the header is absent the token decides. Every missing, malformed or non-matching token, including one minted before an app restart, gets the fixed `403` page with the hint to reload the page and send again, so a forged POST never comes back as a prefilled form. No server-side session state exists. Implements R13.
 - KTD7. **Requests are bounded and parsed strictly at the boundary.** Only `GET` and `POST` are served, and `ingress_stream` stays off. The server speaks HTTP/1.0 and closes every connection after its response, and a request with a `Transfer-Encoding` header is refused, so an unread body can never be parsed as a second request with its own user header. Each connection has a socket timeout of 10 seconds. A POST needs a `Content-Length` of at most 16 KiB and the type `application/x-www-form-urlencoded`, decodes as strict UTF-8, and refuses a repeated field. Field limits: name 120 characters, street and city 200, postal code 20; mail and phone keep their parser rules. Implements R6, R15.
 - KTD8. **HTML is built only through one escaping helper, and the page carries a strict policy.** Every dynamic value passes through `html.escape` with quotes; tests feed `<script>`, quotes and `&` through person names, postal fields, place labels and parser messages. Response headers on every page:
   - `Content-Security-Policy: default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'self'; base-uri 'none'`;
   - `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`;
   - no `X-Frame-Options`, because HA shows the panel in a frame.
 
-  Styling is one static `style.css` in the package, copying HA's design tokens: a Roboto-first system font stack without web fonts, primary `#009ac7` (dark `#18bcf2`), 4 px spacing steps, 12 px card radius, 40 px pill buttons, danger `#dc3146`, light and dark through `prefers-color-scheme`. Labels are visible above fields, required fields carry `*`, errors show as text next to the field. All panel text lives in `ui_text.py`. Implements R14, R16.
+  Styling is one static `style.css` in the package, copying HA's design tokens: a Roboto-first system font stack without web fonts, primary `#009ac7` (dark `#18bcf2`), 4 px spacing steps, 12 px card radius, 40 px pill buttons, danger `#dc3146`, light and dark through `prefers-color-scheme`. Every text, link and button-label pair reaches at least 4.5:1 contrast in both schemes: link text and button fills in light mode use a darker shade of the primary hue, and button labels on `#18bcf2` in dark mode are dark text. (lfg assumption 2026-12-17, user may revert) Labels are visible above fields, required fields carry `*`, errors show as text next to the field. All panel text lives in `ui_text.py`. Implements R14, R16.
 - KTD9. **The server logs nothing per request, and every answer goes through the shell's pages.** `log_message` is silenced, the server version string is blank, and `send_error` is replaced so the stdlib's own answers (bad request line, oversized headers, unsupported method) use the fixed page with the KTD8 headers. `handle_error` writes one line `ui: unexpected <Class>` and answers `500` with a fixed page. A `sqlite3.OperationalError` from a locked database answers `503` with "Gerade beschäftigt, bitte erneut senden" and the form re-rendered. Implements R15, R16.
-- KTD10. **The mailbox page reads only the `AppOptions` loaded at start, plus a SHA-256 of the options file bytes taken at start.** On each mailbox page view the shell hashes the file again; a different hash shows "geändert – gilt nach Neustart". The hash is never shown or logged. Implements R11.
+- KTD10. **The mailbox page reads only the `AppOptions` loaded at start and never opens the options file.** It says that status and test use the settings from the last app start. Implements R11.
 - KTD11. **`mailbox_check.py` runs the connection test through the existing `open_mailbox`, `folders` and `choose_folders`, so its secret hygiene carries over unchanged.** A process-wide object owns a non-blocking lock, the time of the last test, the last result with its time, and a "login refused" latch, with the clock injected. The test POST answers `303` to `mailbox`, and the mailbox page renders the stored last result for every user, or "noch kein Test" before the first one, so a reload never repeats a test. The result is a sum type: ok with the roles found, one `MailboxError` category, busy, cooling down until a time, or blocked until restart. An unexpected exception becomes `unexpected <Class>`. Implements R12, R15.
-- KTD12. **Each request opens and closes its own database connection with `store.connect`.** WAL and the 5-second busy timeout already serialize the panel with a cycle. Closing the last connection removes the `-wal` file, so the idle state between cycles and requests is still one database file.
-  - **Conflict call-out:** Slice 3's KTD9 stated "no `-wal` during the sleep". A hot backup can now overlap a panel write as well as a cycle; both windows are short, and the risk is recorded in the Risks table.
+- KTD12. **Each request opens its own database connection with `store.connect`, writes in one short transaction, and closes it before the response is sent.** WAL and the 5-second busy timeout already serialize the panel with a cycle. Closing the last open connection checkpoints and removes the `-wal` file, so Slice 3's KTD9 guarantee holds: while the app sleeps and no request is in flight, the database is one file with no `-wal`. If a cycle still holds a connection, the cycle's close removes it. (lfg assumption 2026-12-17, user may revert) A U5 test and a smoke check prove it after panel writes. A hot backup can still meet a `-wal` during a request, a window of milliseconds, as it can during a cycle.
 - KTD13. **`config.yaml` gains `ingress: true`, `ingress_port: 8099`, `panel_icon: mdi:shield-account`, `panel_admin: false` and `homeassistant: "2026.12.0"`, and the version becomes `0.2.0`.** The rating is 5 + 1 (own AppArmor profile) + 2 (Ingress) = 8. The AppArmor child profile needs no new rule: `network inet stream` covers bind and listen, and `style.css` sits under `/opt/databroker_shield`. The packaging contract test drops `ingress` from its forbidden keys and pins the new keys. Implements R1, R2.
 - KTD14. **The Docker smoke run proves Ingress with fake proxy clients on a network that contains `172.30.32.2`.** The internal network gets subnet `172.30.32.0/24` with `--ip-range 172.30.32.128/25`, so every unpinned container (fakes, run-to-exit apps, the foreign-address client) draws from .128–.255 and none can take `172.30.32.2`. The app container runs at a fixed address below .128, and a client sidecar pinned to `172.30.32.2` runs `scripts/smoke_ingress.py` (stdlib `http.client`), sending the `X-Remote-User-Id` the Supervisor would set. A second client on another address must be refused. Implements R2, R4, R12, R15, R16, R17 and AE1–AE4.
 
@@ -175,11 +181,11 @@ flowchart TB
   SUP -->|sets X-Remote-User-Id| SRV[ingress.py server thread :8099]
   SRV -->|connection per request| DB[(/data/databroker-shield.sqlite3)]
   SRV -->|connection test, read-only| MB[Work mailbox]
-  SRV -->|hash only| OPT[/data/options.json/]
   LOOP[serve loop, main thread] -->|connection per cycle| DB
   LOOP --> GH[GitHub upstream]
   LOOP --> MB
-  ADMIN[HA admin] -->|Configuration tab| OPT
+  ADMIN[HA admin] -->|Configuration tab| OPT[/data/options.json/]
+  OPT -->|read once at start| LOOP
 ```
 
 One request through the shell:
@@ -195,8 +201,7 @@ flowchart TB
   D -->|POST| E{size, type, UTF-8 ok?}
   E -->|no| R3[400 or 413]
   E -->|yes| F{CSRF token valid?}
-  F -->|stale key| R4[form re-rendered with input]
-  F -->|invalid| R5[403 fixed page]
+  F -->|no| R5[403 fixed page: reload and send again]
   F -->|yes| H{command parses?}
   H -->|field error| R6[400 form re-rendered]
   H -->|yes| I[owner-scoped write]
@@ -259,7 +264,7 @@ docs/installation.md, docs/konzept.md, docs/glossar.md, README.md (modified)
 - HA Core refuses an Ingress session to a non-admin unless `panel_admin` is `false`, and answers `401` for a deleted or deactivated user before the app sees a request. Both come from a summarised read of the Core and Supervisor sources and are checked in AE5.
 - The Supervisor buffers POST bodies when `ingress_stream` is off, so a POST arrives with `Content-Length`. The smoke run cannot prove this; AE5 does.
 - The Ingress page runs on the HA origin, so a script injected into the panel could act in HA. KTD8's escaping and no-script policy are therefore requirements, not hardening.
-- The Supervisor rewrites `/data/options.json` when an admin saves options. If it only writes at start, the "changed since start" notice never shows, which is harmless.
+- Upstream's `laws.py` keeps its `US_PLACES` tuple, which names the US places of the first build-out. If it disappears, only `eu` counts as built out and the sync reports a warning.
 - Gmail accepts a connection test while the cycle holds its own IMAP session.
 - An HA user ID never exceeds 64 characters of letters, digits, `-` and `_`.
 - The UI is German only; the panel follows the device's light or dark setting, not the HA theme.
@@ -274,15 +279,16 @@ U1 first. U2 needs U1. U4 needs nothing but the existing mailbox code and is bui
 
 ### U1. Owner in the data model and owner-scoped person functions
 
-- **Goal:** persons belong to an HA user, and every panel read or write is scoped to that owner in SQL (KTD2, KTD3).
+- **Goal:** persons belong to an HA user, every panel read or write is scoped to that owner in SQL (KTD2, KTD3), and each place records whether it lies inside the first build-out (R9).
 - **Requirements:** R3, R4, R5, R6, R7, R8, R9, R10; KTD2, KTD3.
 - **Dependencies:** none.
-- **Files:** modify `databroker_shield/src/databroker_shield/store.py`, `databroker_shield/src/databroker_shield/people.py` and `databroker_shield/src/databroker_shield/cli.py`; modify `databroker_shield/tests/test_store.py`, `databroker_shield/tests/test_people.py` and `databroker_shield/tests/test_cli.py`.
+- **Files:** modify `databroker_shield/src/databroker_shield/store.py`, `databroker_shield/src/databroker_shield/people.py`, `databroker_shield/src/databroker_shield/lawtable.py`, `databroker_shield/src/databroker_shield/upstream.py` and `databroker_shield/src/databroker_shield/cli.py`; modify `databroker_shield/tests/test_store.py`, `databroker_shield/tests/test_people.py`, `databroker_shield/tests/test_lawtable.py`, `databroker_shield/tests/test_upstream.py` and `databroker_shield/tests/test_cli.py`.
 - **Approach:**
   1. Add migration 4 to `_MIGRATIONS` per KTD2.
   2. Add `HaUser` and its parse to `people.py`, and the `NotFound` error.
   3. Add the owner-scoped functions listed in KTD3, each taking an `HaUser`.
   4. Show the owner in `cli`'s `person list`.
+  5. `lawtable` reads upstream's optional `US_PLACES` tuple; every code in it must be listed in `PLACES`. Each place record gains `first_buildout`: true for `eu` and every code in `US_PLACES`. A missing tuple marks only `eu` and adds a warning. The changed record shape shows the places as changed once in the first sync after the update.
 - **Execution note:** write the cross-owner scenarios first, against a database holding two owners and one owner-less person.
 - **Patterns to follow:** `people.add_identity`'s transaction and idempotent return; `_require_one`; `store._MIGRATIONS` as history, never edited in place.
 - **Test scenarios:**
@@ -293,7 +299,8 @@ U1 first. U2 needs U1. U4 needs nothing but the existing mailbox code and is bui
   - Retiring or deleting A's only current email raises the last-email error; with a second current email both succeed.
   - Adding a former postal address stores status `former` in one step.
   - Removing a region the person does not hold succeeds without a change.
-  - The shared-address warning counts A's other persons with the same address and ignores B's.
+  - The panel's add functions return no shared-address warning; the CLI's `identity add` still prints its global warning.
+  - A `laws.py` with `US_PLACES` marks `eu`, `california` and `us_other` as first build-out and `uk` not; a code in `US_PLACES` that `PLACES` lacks is a parse error; without the tuple only `eu` is marked and a warning names `US_PLACES`.
   - The header parse accepts a 32-character hex ID and refuses empty, 65 characters, a space, `/` and a non-ASCII letter.
   - Two `X-Remote-User-Id` values, even identical ones, are refused.
   - `person list` prints "no HA user" for an owner-less person and the ID for an owned one.
@@ -322,7 +329,7 @@ U1 first. U2 needs U1. U4 needs nothing but the existing mailbox code and is bui
   - A token minted for user A and form "add person" checks for that pair and fails for user B, for form "delete person" and under another key.
   - Token comparison uses constant-time comparison.
   - User `a-b` with form `c` and user `a` with form `b-c` get different tokens.
-  - A well-formed token with another key ID is classed stale; a malformed token or a wrong HMAC under the current key ID is classed invalid.
+  - A malformed token, a token from another key, and a missing token are all refused alike.
 - **Verification:** both runners green; mutation testing on `ui_forms.py` leaves no unjustified survivors.
 
 ### U3. Pages, texts and style
@@ -332,7 +339,7 @@ U1 first. U2 needs U1. U4 needs nothing but the existing mailbox code and is bui
 - **Dependencies:** U1, U2, U4.
 - **Files:** create `databroker_shield/src/databroker_shield/ui_pages.py`, `databroker_shield/src/databroker_shield/ui_text.py`, `databroker_shield/src/databroker_shield/style.css` and `databroker_shield/tests/test_ui_pages.py`.
 - **Approach:**
-  1. Views are plain dataclasses: overview, person, mailbox, no user, not found, expired form, error. The person view carries an optional refusal banner for actions without an input field (retire or delete identity, remove region); it renders at the top of the page with the hint text from `ui_text.py`. Every fixed page (no user, forbidden, not found, error, retry) carries a relative link back to `./`.
+  1. Views are plain dataclasses: overview, person, mailbox, no user, forbidden (with the reload hint), not found, error, retry. The person view carries an optional refusal banner for actions without an input field (retire or delete identity, remove region); it renders at the top of the page with the hint text from `ui_text.py`. Every fixed page (no user, forbidden, not found, error, retry) carries a relative link back to `./`.
   2. One helper builds escaped markup; no page string is built any other way.
   3. Every form gets its token from the view.
 - **Patterns to follow:** `report.py` as the single owner of output wording.
@@ -342,7 +349,11 @@ U1 first. U2 needs U1. U4 needs nothing but the existing mailbox code and is bui
   - A place label from upstream with `<b>` renders escaped in the region picker.
   - A field error message containing the posted value renders escaped next to its field.
   - A mail identity shows "unbestätigt – noch nicht geschützt"; a former identity shows as former.
-  - The region picker is a select whose first option is a disabled placeholder "Region wählen", the only selected option; it lists only listed places, sorted by label; with no places it shows the "after the first sync" text instead.
+  - The region picker is a select whose first option is a disabled placeholder "Region wählen", the only selected option; it lists every listed place, sorted by label; with no places it shows the "after the first sync" text instead.
+  - A place outside the first build-out shows "noch keine Anträge (Erstausbau EU/USA)" in the picker and in the person's region list; `eu` and a US state show no hint.
+  - The forbidden page asks to reload the page and send again and shows no posted value.
+  - The mailbox page says that status and test use the settings from the last app start.
+  - Every text, link and button-label colour pair declared in `style.css` reaches 4.5:1 in light and dark, computed in the test with the WCAG formula.
   - A region upstream no longer lists shows as "nicht mehr gelistet" with a remove button.
   - The mailbox page for no mailbox shows "nicht eingerichtet" and the Configuration tab hint; for a mailbox it shows server and port, and the invented user and address appear nowhere in the bytes.
   - The delete confirmation says earlier backups keep the data.
@@ -377,7 +388,7 @@ U1 first. U2 needs U1. U4 needs nothing but the existing mailbox code and is bui
 - **Dependencies:** U1, U2, U3, U4.
 - **Files:** create `databroker_shield/src/databroker_shield/ingress.py` and `databroker_shield/tests/test_ingress.py`; modify `databroker_shield/src/databroker_shield/cli.py`, `databroker_shield/src/databroker_shield/service.py` if the loop needs a hook, and `databroker_shield/tests/test_cli.py`.
 - **Approach:**
-  1. A handler class per KTD4 and the request flow in the High-Level Technical Design, with trusted peer, database path, options, options hash, key and clock injected.
+  1. A handler class per KTD4 and the request flow in the High-Level Technical Design, with trusted peer, database path, options, key and clock injected.
   2. `style.css` is read once from the package with `importlib.resources`.
   3. `cli._serve` binds and starts the server after the start checks and before `service.serve`; `OSError` from the bind joins the start-time errors.
 - **Execution note:** test through a real `ThreadingHTTPServer` on `127.0.0.1` with port 0 and `http.client`, the trusted peer set to `127.0.0.1`; one scenario sets it to another address to prove refusal.
@@ -387,7 +398,7 @@ U1 first. U2 needs U1. U4 needs nothing but the existing mailbox code and is bui
   - Covers AE2. A request without `X-Remote-User-Id`, or with `bad id`, gets the no-user page; an owner-less CLI person is not in it.
   - Covers AE1. User A adds a person through the add form and is redirected with `303` and a relative `Location`; user B's overview is empty, and B's GET and every POST naming A's IDs get bytes identical to a missing ID.
   - Covers AE4. The owner retires or deletes the only current mail address through the panel; the answer is `400` with the refusal banner, and the address still shows as current and "unbestätigt".
-  - A POST without a token gets the fixed `403` page; a token from a server started with another key gets the form back with the posted name filled in, and a stale delete form comes back without its confirmation.
+  - A POST without a token, and one with a token from a server started with another key, both get the fixed `403` page with the reload hint and none of the posted values.
   - An oversize POST whose body holds a second request with user B's header gets exactly one response, and the connection closes.
   - A silent connection from the trusted peer is closed after the socket timeout.
   - A garbage request line from a foreign peer gets zero bytes; from the trusted peer it gets the fixed page with the KTD8 headers and no `Python` in a `Server` header, and so does a `HEAD` request.
@@ -397,12 +408,12 @@ U1 first. U2 needs U1. U4 needs nothing but the existing mailbox code and is bui
   - A handler error inside a view writes one `ui: unexpected <Class>` line to stderr, no traceback, and answers `500`.
   - No request writes an access log line.
   - Every response carries the KTD8 headers.
-  - The mailbox page shows "geändert – gilt nach Neustart" after the options file bytes change, and not before.
   - The test POST answers `303` to `mailbox`; the following GET shows the stored result, and reloading it opens no new connection.
   - Covers AE3. The connection test against the fake IMAP server with the sentinel password: no response body or header, stderr line or database file holds the sentinel.
   - `serve` with a port already taken stops at start with one `error:` line and exit 1, and runs no cycle.
   - `serve` with valid options answers a GET on the panel while the first cycle's fake opener is still blocked.
-  - After a request and with no cycle running, the database has no `-wal` file.
+  - After each kind of panel write (add person, add identity, add region, delete person) and with no cycle running, the database directory holds no `-wal` file.
+  - A panel write while a cycle's connection is open leaves no `-wal` file once that connection closes.
 - **Verification:** both runners green; branch coverage at the Verification Contract bar.
 
 ### U6. App configuration for Ingress
@@ -440,6 +451,7 @@ U1 first. U2 needs U1. U4 needs nothing but the existing mailbox code and is bui
   - Covers AE4. Deleting A's only mail address is refused.
   - Every `href`, `action` and `Location` seen is relative, and no request URL the client sent carries a form value.
   - The app log holds no request line and no traceback, and the status blocks are intact.
+  - After the panel checks, while the app sleeps, `/data` holds no `-wal` file.
   - `docker stop` with an idle open connection still ends the container within 10 seconds.
 - **Verification:** `docker_smoke.sh` exits 0 and leaves no container, network or scratch file behind.
 
@@ -450,12 +462,13 @@ U1 first. U2 needs U1. U4 needs nothing but the existing mailbox code and is bui
 - **Dependencies:** U7.
 - **Files:** modify `databroker_shield/DOCS.md`, `docs/installation.md`, `docs/konzept.md`, `docs/glossar.md` and `README.md`.
 - **Approach:**
-  1. `DOCS.md`: a panel section with what each user sees, why mailbox settings live in the Configuration tab, every connection test result with its cause, the "unbestätigt" label, the `ui: unexpected` log line, and that per-user visibility holds inside the panel but not against HA admins, backups or other Ingress apps.
+  1. `DOCS.md`: a panel section with what each user sees, why mailbox settings live in the Configuration tab, every connection test result with its cause, the "unbestätigt" label, the `ui: unexpected` log line, the "noch keine Anträge (Erstausbau EU/USA)" hint, that persons of a deleted HA user stay stored, leave the panel and are removed by an admin with `person list` and `person delete`, and that per-user visibility holds inside the panel but not against HA admins, backups or any script on the HA origin, such as another Ingress app or a custom card.
   2. `docs/installation.md`: rebuild after the update, turn on "In Seitenleiste anzeigen", run the connection test, check with a second, non-admin HA user that each sees only their own person, and check rating 8.
   3. Concept:
      - mark Slice 4 as built, with the narrowed "Postfach einrichten";
      - note under Vorgaben that rating 8 now comes from Ingress;
-     - record that confirmation codes arrive with Slice 6 and until then mail addresses are unconfirmed;
+     - record that confirmation codes arrive with Slice 6 and until then a person may hold only unconfirmed mail addresses;
+     - record the lfg assumptions of this plan as decisions the user may revert;
      - add the Slice 5 note that sensors must respect per-user visibility.
   4. Glossary: add HA-Nutzer (`HaUser`, owner), Oberfläche (Ingress panel) and Verbindungstest (`mailbox_check`).
 - **Test expectation:** none -- documentation only.
@@ -512,7 +525,7 @@ All commands run from `databroker_shield/` with the pinned Python 3.14, except t
   - Supervisor apps API: `POST /addons/self/options` exists, and options apply at the next start: https://contributors.home-assistant.io/apps/supervisor-api/apps/.
 - HA design docs: Roboto, 4 px spacing scale, radius tokens (`lg` 12 px), primary `#009ac7`/`#18bcf2`, danger `#dc3146`, pill buttons 40 px, visible labels and `*` for required fields: https://contributors.home-assistant.io/design/. Theme variables are applied by HA's root element and do not reach a separate document: https://contributors.home-assistant.io/frontend/architecture/theming/.
 - Repository facts: `people.set_identity_status`, `delete_identity` and `list_persons` are owner-blind, and `_shared_email_warnings` counts across all persons; `identity.verified_at` exists with a CHECK that only mail may carry it; `store._MIGRATIONS` holds three migrations; `imap_client.open_mailbox` drops its connection reference after use; `tests/test_app_package.py` forbids an `ingress` key; `scripts/docker_smoke.sh` expects schema version 3.
-- Upstream fixture `tests/fixtures/upstream/old/laws.py` defines `US_PLACES`, which `lawtable` does not parse.
+- Upstream fixture `tests/fixtures/upstream/old/laws.py` defines `US_PLACES`, which `lawtable` does not parse yet; U1 adds it.
 - Slice 3 plan: `docs/plans/2026-12-17-0303-feat-home-assistant-app-plan.md` (KTD3 process model, KTD9 backups, KTD11 smoke topology).
 
 ### Risks
@@ -524,8 +537,9 @@ All commands run from `databroker_shield/` with the pinned Python 3.14, except t
 | Any panel user triggers repeated logins with a wrong password and gets the Gmail account locked | single-flight, 60-second cooldown and a latch after "login refused" (KTD11) |
 | A family member sees the work mailbox address, which is the canary | the page never shows user or address (R11) |
 | Anyone with HA access can store someone else's address, and later slices act on it | addresses stay unconfirmed and unprotected (R8); Slice 6 gates sending on confirmation (Deferred) |
+| A deleted HA user's persons stay stored and nobody sees them in the panel | DOCS names the CLI cleanup (R18, U8); Slice 6 sends nothing for them (Deferred) |
 | AppArmor in HA blocks the listen socket | `network inet stream` already allows it; complain-mode steps in the install guide |
-| A hot backup overlaps a panel write or a cycle | short write windows; connections close after each request and cycle (KTD12) |
+| A hot backup overlaps a panel write or a cycle | short write transactions; connections close after each request and cycle, so no `-wal` remains while idle (KTD12); checked in U5 and U7 |
 | The real proxies behave differently from the smoke clients (headers, body framing) | AE5 in Home Assistant; assumptions listed |
 | An unread body is parsed as a second request with a forged user header | HTTP/1.0 with one request per connection, `Transfer-Encoding` refused (KTD7) |
-| "Visible only to their HA user" is read as stronger than it is | accepted: it holds inside the panel, not against HA admins (backups, a terminal with the CLI) or another Ingress app's script on the same origin; DOCS.md and the concept say so (U8) |
+| "Visible only to their HA user" is read as stronger than it is | accepted: it holds inside the panel, not against HA admins (backups, a terminal with the CLI) or any script on the HA origin, such as another Ingress app or a custom card; DOCS.md and the concept say so (U8) |
