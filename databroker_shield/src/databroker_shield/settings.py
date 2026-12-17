@@ -9,6 +9,7 @@ or a chained exception that does.
 import dataclasses
 import json
 import os
+import re
 from collections.abc import Mapping
 
 from databroker_shield import fetch, people
@@ -19,6 +20,11 @@ MAILBOX_KEYS = ("mailbox_host", "mailbox_user", "mailbox_password", "mailbox_add
 """Setting any one of these configures the mailbox; ``mailbox_port`` alone does not."""
 
 _NOT_JSON = object()
+_NOTIFY_ENTITY = re.compile(r"notify\.[a-z0-9_]+")
+# Worded without "notify." so the message can never contain a refused value.
+_NOTIFY_RULE = (
+    "must be empty or a notify entity with only lowercase letters, digits and _ after the dot"
+)
 _PASSWORD_RULE = (
     "may contain only printable ASCII characters without spaces;"
     " enter a Gmail app password without the spaces Google displays"
@@ -65,6 +71,13 @@ class Upstream:
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class NotifyEntity:
+    """The household's notify entity: ``notify.`` and an object ID of ``a-z``, ``0-9`` and ``_``."""
+
+    entity_id: str
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class AppOptions:
     """Everything the unattended app reads from its options, once at start."""
 
@@ -72,6 +85,8 @@ class AppOptions:
     upstream: Upstream
     mailbox: MailboxSettings | None
     """None when no mailbox key is set: the scan is then skipped."""
+    notify_entity: NotifyEntity | None = None
+    """None when the option is empty or absent: no notification is sent."""
 
 
 def load_options(path: str | os.PathLike) -> MailboxSettings:
@@ -94,7 +109,15 @@ def parse_app_options(body: bytes, *, label: str) -> AppOptions:
         interval_hours=reader.interval("interval_hours"),
         upstream=Upstream(repo=reader.repo("upstream_repo"), ref=reader.ref("upstream_ref")),
         mailbox=_mailbox(reader) if any(map(reader.is_set, MAILBOX_KEYS)) else None,
+        notify_entity=reader.notify_entity("notify_entity"),
     )
+
+
+def parse_supervisor_token(value: str | None) -> Secret | None:
+    """The ``SUPERVISOR_TOKEN`` environment value; missing or blank means no token."""
+    if value is None or not value.strip():
+        return None
+    return Secret(value)
 
 
 def _read(path: str | os.PathLike) -> bytes:
@@ -201,6 +224,14 @@ class _Reader:
         if not fetch.is_valid_ref(ref):
             raise self.error(key, "may contain only letters, digits, '.', '_', '-' and '/'")
         return ref
+
+    def notify_entity(self, key: str) -> NotifyEntity | None:
+        entity_id = self.optional_text(key)
+        if entity_id is None:
+            return None
+        if _NOTIFY_ENTITY.fullmatch(entity_id) is None:
+            raise self.error(key, _NOTIFY_RULE)
+        return NotifyEntity(entity_id=entity_id)
 
     def password(self, key: str) -> Secret:
         value = self.options.get(key)

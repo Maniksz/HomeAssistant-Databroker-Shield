@@ -8,6 +8,7 @@ from pathlib import Path
 from databroker_shield.settings import (
     AppOptions,
     MailboxSettings,
+    NotifyEntity,
     Secret,
     SettingsError,
     Upstream,
@@ -15,6 +16,7 @@ from databroker_shield.settings import (
     load_options,
     parse_app_options,
     parse_options,
+    parse_supervisor_token,
 )
 
 # Invented values only: no real mailbox or password belongs in the repository.
@@ -286,6 +288,7 @@ class ParseAppOptionsTest(unittest.TestCase):
                 interval_hours=24,
                 upstream=Upstream(repo="gary23w/f-ck_data_brokers", ref="main"),
                 mailbox=None,
+                notify_entity=None,
             ),
         )
 
@@ -381,6 +384,82 @@ class ParseAppOptionsTest(unittest.TestCase):
             str(caught.exception),
             f"cannot read options file {Path(folder) / 'absent.json'}: No such file or directory",
         )
+
+
+NOTIFY_RULE = (
+    "options file test.json: notify_entity must be empty or a notify entity with only"
+    " lowercase letters, digits and _ after the dot"
+)
+
+
+class NotifyEntityTest(SecretLeakTest):
+    def test_absent_empty_or_null_notify_entity_means_none(self) -> None:
+        for changes in (
+            {},
+            {"notify_entity": ""},
+            {"notify_entity": "  "},
+            {"notify_entity": None},
+        ):
+            with self.subTest(changes=changes):
+                self.assertIsNone(_app(**changes).notify_entity)
+
+    def test_notify_entity_is_kept(self) -> None:
+        for value, entity_id in (
+            ("notify.pixel_7", "notify.pixel_7"),
+            (" notify.pixel_7 ", "notify.pixel_7"),
+            ("notify.a", "notify.a"),
+            ("notify._", "notify._"),
+            ("notify.0", "notify.0"),
+            ("notify.z9", "notify.z9"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    _app(notify_entity=value).notify_entity, NotifyEntity(entity_id=entity_id)
+                )
+
+    def test_malformed_notify_entity_names_the_key_and_hides_the_value(self) -> None:
+        for value in (
+            "notify.",
+            "light.kitchen",
+            "notify.Pixel",
+            "notify.pixel 7",
+            "xnotify.a",
+            "notifyxa",
+            "notify.a.b",
+            "notify.a-b",
+            "notify.ab\nxyz",
+            "notify.pix\u00e9l",
+            "notify.\uff41",
+        ):
+            with self.subTest(value=value), self.assertRaises(SettingsError) as caught:
+                _app(notify_entity=value)
+            self.assertEqual(str(caught.exception), NOTIFY_RULE)
+            self.assert_error_hides(caught.exception, value)
+
+    def test_notify_entity_must_be_text(self) -> None:
+        with self.assertRaises(SettingsError) as caught:
+            _app(notify_entity=42)
+
+        self.assertEqual(
+            str(caught.exception), "options file test.json: notify_entity must be text"
+        )
+
+
+TOKEN_SENTINEL = "Sentinel-Token-c41e"
+
+
+class SupervisorTokenTest(unittest.TestCase):
+    def test_missing_or_empty_token_means_none(self) -> None:
+        for value in (None, "", "   "):
+            with self.subTest(value=value):
+                self.assertIsNone(parse_supervisor_token(value))
+
+    def test_token_becomes_a_secret(self) -> None:
+        token = parse_supervisor_token(TOKEN_SENTINEL)
+
+        self.assertIsInstance(token, Secret)
+        self.assertEqual(token.reveal(), TOKEN_SENTINEL)
+        self.assertNotIn(TOKEN_SENTINEL, f"{token} {token!r}")
 
 
 class LoadOptionsTest(unittest.TestCase):
