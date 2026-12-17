@@ -672,6 +672,8 @@ class ServeCommandTest(CliTestCase):
         code, out, err = result
         self.assertEqual((code, out, err), (1, "", f"error: {message}\n"))
         for path in self.tmp.glob("test.sqlite3*"):
+            if not path.is_file():
+                continue
             with self.subTest(path=path.name):
                 self.assertNotIn(secret.encode(), path.read_bytes())
         for part in secret.split():
@@ -708,6 +710,12 @@ class ServeCommandTest(CliTestCase):
             self.serve(self.options()),
             "database schema version 99 is newer than this app supports (3); update the app",
         )
+
+    def test_database_that_cannot_be_opened_stops_the_app(self) -> None:
+        """Covers R10: an sqlite error at the first open is a start error, not an unexpected one."""
+        Path(self.db).mkdir()
+
+        self.assert_stops(self.serve(self.options()), "unable to open database file")
 
     def test_missing_options_file_names_only_the_file(self) -> None:
         path = self.tmp / "absent.json"
