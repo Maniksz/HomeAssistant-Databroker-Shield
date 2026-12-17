@@ -11,6 +11,13 @@
 # SSL_CERT_FILE; TLS checks stay on. Every container, the network and the
 # scratch directory are removed on exit, also after a failed check or Ctrl-C.
 #
+# The sidecar also plays Home Assistant Core behind the Supervisor's proxy: it
+# answers as http://supervisor/core/api, checks the sentinel token and records
+# every request. The last section runs the app with that token and checks the
+# sensors, drafts, notification, recovery and secret hygiene against it
+# (scripts/smoke_core.py); the sections before it run without a token, as Slices
+# 3 and 4 did.
+#
 # Usage: scripts/docker_smoke.sh   (exits 0 when every check passed)
 
 set -euo pipefail
@@ -36,6 +43,9 @@ CLI_NAME="Otto Normalverbraucher"
 SENTINEL=Smoke-Sentinel-Pw-4b8e
 USER_NAME=scan.worker@mail.example.org
 ADDRESS=shield@mail.example.org
+TOKEN=Smoke-Sentinel-Token-7c1d
+CONTROL=supervisor:8081
+NOTIFY_ENTITY=notify.smoke_phone
 SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/dbs-smoke.XXXXXX")
 
 cleanup() {
@@ -116,16 +126,21 @@ start_fakes() {
         --network-alias imap.test \
         --network-alias api.github.com \
         --network-alias raw.githubusercontent.com \
+        --network-alias supervisor \
         -v "$APP_DIR/tests:/smoke/tests:ro" \
         -v "$APP_DIR/scripts:/smoke/scripts:ro" \
         -v "$SCRATCH/server:/smoke/certs:ro" \
         -e PYTHONPATH=/smoke \
+        -e SMOKE_TOKEN="$TOKEN" \
         --entrypoint /usr/local/bin/python3 \
         "$IMAGE" /smoke/scripts/smoke_fakes.py --certs /smoke/certs --github "$1" >/dev/null
     wait_for_log "$FAKES" "fakes ready" 1 120
 }
 
+# Start the app on a data directory; a second argument "core" gives it the token.
 start_app() {
+    local token=()
+    [[ ${2:-} == core ]] && token=(-e SUPERVISOR_TOKEN="$TOKEN")
     "$DOCKER" rm -f "$APP" >/dev/null 2>&1 || true
     "$DOCKER" run -d --name "$APP" --platform "$PLATFORM" --log-opt max-size=1m \
         --network "$NETWORK" --ip "$APP_IP" \
@@ -133,6 +148,7 @@ start_app() {
         -v "$SCRATCH/trust:/trust:ro" \
         -e SSL_CERT_FILE=/trust/ca.pem \
         -e SSL_CERT_DIR=/trust/empty \
+        ${token[@]+"${token[@]}"} \
         "$IMAGE" >/dev/null
 }
 
@@ -152,8 +168,30 @@ panel_client() {
         --network "$NETWORK" ${pin[@]+"${pin[@]}"} ${options[@]+"${options[@]}"} \
         -v "$APP_DIR/scripts:/smoke/scripts:ro" \
         -e SMOKE_SENTINEL="$SENTINEL" \
+        -e SMOKE_TOKEN="$TOKEN" \
         --entrypoint /usr/local/bin/python3 \
         "$IMAGE" /smoke/scripts/smoke_ingress.py --host "$APP_IP" "$@"
+}
+
+# Run scripts/smoke_core.py against the fake Core's control port.
+core_check() {
+    "$DOCKER" run --rm --name "$CLIENT" --platform "$PLATFORM" --log-opt max-size=1m \
+        --network "$NETWORK" \
+        -v "$APP_DIR/scripts:/smoke/scripts:ro" \
+        -e SMOKE_SENTINEL="$SENTINEL" \
+        -e SMOKE_TOKEN="$TOKEN" \
+        --entrypoint /usr/local/bin/python3 \
+        "$IMAGE" /smoke/scripts/smoke_core.py --control "$CONTROL" "$@"
+}
+
+# Run the CLI on a data directory while no app container uses it.
+cli_on() {
+    local data=$1
+    shift
+    "$DOCKER" run --rm --name "$CLIENT" --platform "$PLATFORM" --log-opt max-size=1m \
+        -v "$SCRATCH/$data:/data" \
+        --entrypoint /usr/local/bin/python3 \
+        "$IMAGE" -m databroker_shield --db /data/databroker-shield.sqlite3 "$@"
 }
 
 # Run the app in the foreground until it exits; prints its output.
@@ -179,6 +217,7 @@ expect_stop() {
 
 no_sentinel() {
     if grep -qF -- "$SENTINEL" <<<"$1"; then fail "sentinel in $2"; fi
+    if grep -qF -- "$TOKEN" <<<"$1"; then fail "token in $2"; fi
     if grep -qF -- "$USER_NAME" <<<"$1"; then fail "mailbox user in $2"; fi
     if grep -qF -- "$ADDRESS" <<<"$1"; then fail "mailbox address in $2"; fi
     pass "no secret in $2"
@@ -225,6 +264,7 @@ make_data ae3-password mailbox ', "mailbox_password": "qzxv wkpj"'
 make_data ae3-schema none
 # Port 1993 of the fake mail server refuses every login.
 make_data panel mailbox ', "mailbox_port": 1993'
+make_data ha mailbox ", \"notify_entity\": \"$NOTIFY_ENTITY\""
 pass "certificates and options in $SCRATCH"
 
 "$DOCKER" network create --internal --subnet "$SUBNET" --ip-range "$UNPINNED" "$NETWORK" >/dev/null
@@ -321,7 +361,7 @@ if grep -qaF "qzxv" "$SCRATCH/ae3-password"/*.sqlite3 2>/dev/null; then fail "pa
     --entrypoint /usr/local/bin/python3 "$IMAGE" -c \
     'import sqlite3; sqlite3.connect("/data/databroker-shield.sqlite3").execute("PRAGMA user_version = 99")'
 expect_stop ae3-schema \
-    "database schema version 99 is newer than this app supports (4); update the app"
+    "database schema version 99 is newer than this app supports (6); update the app"
 
 step "Panel: answers within 10 s of the start while the fake GitHub holds the sync"
 start_fakes slow
@@ -377,11 +417,102 @@ if grep -nE 'GET |POST |HTTP/|Traceback|ui: unexpected' <<<"$panel_log"; then
     fail "request line, traceback or unexpected error in the app log"
 fi
 pass "no request line, traceback or unexpected error"
+[[ $(grep -cxF "ha: no SUPERVISOR_TOKEN; sensors and notifications are off" <<<"$panel_log") == 1 ]] ||
+    fail "not one line saying that sensors and notifications are off"
+pass "without a token the log says once that sensors and notifications are off"
 [[ $(grep -c '^Cycle started ' <<<"$panel_log") == 1 ]] || fail "not one cycle start"
 [[ $(grep -c '^Next cycle: ' <<<"$panel_log") == 1 ]] || fail "not one cycle end"
 [[ $(block "$APP" 1) == "$panel_block" ]] || fail "status block changed"
 pass "one intact status block"
 no_sentinel "$panel_log" "app log"
+"$DOCKER" rm -f "$APP" >/dev/null
+
+step "HA: the first cycle publishes the sensors and sends one notification (AE4)"
+start_fakes on
+start_app ha core
+wait_for_log "$APP" "^Next cycle: "
+ha_first=$(block "$APP" 1)
+printf '%s\n' "$ha_first"
+expect_line "$ha_first" "Scan: done"
+expect_prefix "$ha_first" 'new  ca-1461  "33 Mile Radius LLC"  strong  mail.33mileradius.com  main'
+# Both mails in the fake mailbox come from one broker, ca-1461.
+core_check notify --message "Arbeits-Postfach: 1 neuer Broker" --brokers 1
+
+step "HA: panel steps show on the sensors (AE1, AE2)"
+seeded=$("$DOCKER" exec "$APP" /usr/local/bin/python3 -m databroker_shield \
+    --db /data/databroker-shield.sqlite3 person add "$CLI_NAME")
+[[ $seeded =~ ^Added\ person\ ([0-9]+):\  ]] || fail "CLI person not added: $seeded"
+ha_cli_person=${BASH_REMATCH[1]}
+panel_client ingress ha --user-a "$USER_A" --cli-name "$CLI_NAME" --control "$CONTROL"
+
+step "HA: Core restarts and loses every state (AE3)"
+core_check restart
+
+step "HA: no secret in the log or /data, no -wal while idle (AE6)"
+ha_log=$("$DOCKER" logs "$APP" 2>&1)
+no_sentinel "$ha_log" "app log"
+if grep -n '^ha: ' <<<"$ha_log"; then fail "a publisher line while Core answered"; fi
+pass "no publisher line while Core answered"
+for file in "$SCRATCH/ha"/*; do
+    if grep -qaF -- "$TOKEN" "$file"; then fail "token in $(basename "$file")"; fi
+    [[ $(basename "$file") == options.json ]] && continue
+    if grep -qaF -- "$SENTINEL" "$file"; then fail "sentinel in $(basename "$file")"; fi
+done
+pass "no token in /data; no sentinel besides options.json"
+waited=0
+until [[ $(cd "$SCRATCH/ha" && ls -A | tr '\n' ' ') == "databroker-shield.sqlite3 options.json " ]]; do
+    ((waited < 10)) || fail "/data while idle: $(cd "$SCRATCH/ha" && ls -A | tr '\n' ' ')"
+    sleep 1
+    waited=$((waited + 1))
+done
+pass "/data while idle: databroker-shield.sqlite3 options.json"
+
+step "HA: stop within 10 s; a person is deleted while the app is stopped"
+gone=$(core_check entity --name "$CLI_NAME")
+started=$(date +%s)
+"$DOCKER" stop -t 10 "$APP" >/dev/null
+stopped=$(($(date +%s) - started))
+((stopped < 10)) || fail "stop took $stopped s"
+pass "stopped after $stopped s"
+cli_on ha person delete "$ha_cli_person" >/dev/null
+pass "CLI person $ha_cli_person deleted; its sensor $gone stays in Core"
+
+step "HA: the second start falls into 60 s of 502 (AE2, AE3, AE4)"
+mark=$(core_check mark)
+core_check down --seconds 60
+"$DOCKER" start "$APP" >/dev/null
+wait_for_log "$APP" "^Next cycle: " 2
+ha_second=$(block "$APP" 2)
+printf '%s\n' "$ha_second"
+expect_line "$ha_second" "Sync: up to date with github:gary23w/f-ck_data_brokers@main (commit e75fc42)"
+expect_line "$ha_second" "Scan: done"
+if "$DOCKER" logs "$APP" 2>&1 | grep -q '^ha: Home Assistant answers again'; then
+    fail "Core answered before the second cycle ended"
+fi
+pass "the status block came while Core answered 502"
+wait_for_log "$APP" "^ha: Home Assistant answers again$" 1 150
+ha_log=$("$DOCKER" logs "$APP" 2>&1)
+down_line="ha: Home Assistant does not answer (unavailable HTTP 502); sensors follow when it does"
+[[ $(grep -cxF "$down_line" <<<"$ha_log") == 1 ]] || fail "not one line: $down_line"
+pass "$down_line"
+[[ $(grep -cxF "ha: Home Assistant answers again" <<<"$ha_log") == 1 ]] ||
+    fail "not one line: ha: Home Assistant answers again"
+pass "ha: Home Assistant answers again"
+other=$(grep '^ha: ' <<<"$ha_log" | grep -vxF -e "$down_line" -e "ha: Home Assistant answers again" || true)
+[[ -z $other ]] || fail "other publisher lines: $other"
+pass "no other publisher line"
+core_check recovery --since "$mark" --gone "$gone"
+started=$(date +%s)
+"$DOCKER" stop -t 10 "$APP" >/dev/null
+stopped=$(($(date +%s) - started))
+((stopped < 10)) || fail "stop took $stopped s"
+pass "stopped after $stopped s"
+
+step "HA: every request the fake Core recorded (AE4, AE6)"
+core_check final --since "$mark" \
+    --absent "$ADDRESS" --absent "$USER_NAME" --absent "$USER_A" --absent "$USER_B" \
+    --absent example.org --absent ca-1461 --absent "33 Mile Radius"
+no_sentinel "$("$DOCKER" logs "$APP" 2>&1)" "app log"
 "$DOCKER" rm -f "$APP" >/dev/null
 
 printf '\nSmoke run passed.\n'

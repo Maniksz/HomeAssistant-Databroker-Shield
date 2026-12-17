@@ -13,9 +13,12 @@ Modes:
   checks   AE1, AE3 and AE4 for two users, with leak and relative-URL checks on every reply
   foreign  from another address: the connection is closed without a byte
   hold     open one idle connection and keep it until the app closes it
+  ha       AE1 and AE2 against the fake Core: a person's sensor through region,
+           draft presses and discard, and a deleted person's sensor removed
 
 Prints one ``ok`` line per check; the first violation prints ``FAIL`` and exits 1.
-The sentinel password comes in ``SMOKE_SENTINEL``. Only invented data is sent.
+The sentinel password comes in ``SMOKE_SENTINEL``, the sentinel token in
+``SMOKE_TOKEN``; neither may show in a reply. Only invented data is sent.
 """
 
 import argparse
@@ -29,6 +32,7 @@ import time
 import urllib.parse
 from html.parser import HTMLParser
 
+import smoke_core
 from databroker_shield import ui_text
 from databroker_shield.imap_client import MailboxFailure
 from databroker_shield.ui_forms import Field, Form
@@ -54,6 +58,9 @@ ERIKA_PHONE = "+49 30 1234567"
 MAX_NAME = "Max Beispiel"
 MAX_MAIL = "max@example.org"
 B_PHONE = "+49 30 7654321"
+REGION = "eu"
+SENSOR_SECONDS = 5
+"""R6: a panel change shows in HA within seconds; AE2's bound for a deleted person's sensor."""
 
 
 class Failure(Exception):
@@ -140,9 +147,10 @@ def forward(base: str, reference: str) -> str:
 class Proxy:
     """Sends requests as the Ingress proxy would and checks every reply it gets."""
 
-    def __init__(self, host: str, sentinel: str) -> None:
+    def __init__(self, host: str, sentinel: str, token: str) -> None:
         self.host = host
         self.sentinel = sentinel
+        self.secrets = (sentinel, token)
         self.targets: list[str] = []
         self.replies = 0
         self.urls = 0
@@ -185,8 +193,9 @@ class Proxy:
     def _inspect(self, reply: Reply) -> None:
         """No sentinel anywhere, and every href, action and Location relative."""
         raw = [str(reply.status), *(f"{name}: {value}" for name, value in reply.headers)]
-        check(self.sentinel.encode() not in reply.body, f"sentinel in the body of {reply.target}")
-        check(self.sentinel not in "\n".join(raw), f"sentinel in a header of {reply.target}")
+        for secret in self.secrets:
+            check(secret.encode() not in reply.body, f"sentinel in the body of {reply.target}")
+            check(secret not in "\n".join(raw), f"sentinel in a header of {reply.target}")
         base = PREFIX + reply.target.removeprefix("/")
         location = reply.location()
         links = [] if location is None else [location]
@@ -389,6 +398,99 @@ def checks(proxy: Proxy, args: argparse.Namespace) -> None:
     ok(f"no sentinel in {proxy.replies} replies; {proxy.urls} links and Locations are relative")
 
 
+def press(proxy: Proxy, user: str, person: int, form: Form, notice: Notice) -> Page:
+    """Post the one ``form`` on the person's page; the redirect carries ``notice``."""
+    fields = proxy.get(user, f"person?id={person}").page().hidden(form)
+    pressed = proxy.post(user, form, fields)
+    expected = f"person?id={person}&done={notice}"
+    check(pressed.location() == expected, f"{form} went to {pressed.location()}")
+    return proxy.follow(user, pressed).page()
+
+
+def sensor_shows(control: smoke_core.Control, name: str, state: str | None, drafts: int) -> dict:
+    """Wait until the person's sensor shows ``state`` (None: any but 0) and ``drafts``."""
+
+    def shows(dump: smoke_core.Dump) -> bool:
+        sensor = dump.person(name)
+        if sensor is None or sensor["attributes"]["drafts"] != drafts:
+            return False
+        return sensor["state"] != "0" if state is None else sensor["state"] == state
+
+    wanted = "a count above 0" if state is None else state
+    what = f"{name}'s sensor with {wanted} and drafts {drafts}"
+    dump = control.wait(shows, SENSOR_SECONDS, what)
+    return dump.person(name)
+
+
+def ae1_sensor_and_drafts(proxy: Proxy, control: smoke_core.Control, user: str) -> None:
+    """A person in ``eu`` only: drafts 0, then equal to the count, unchanged, 0, equal again."""
+    person, page = add_person(proxy, user, ERIKA_NAME, ERIKA_MAIL)
+    sensor_shows(control, ERIKA_NAME, "0", 0)
+    ok("AE1: a new person's sensor shows 0 brokers and 0 drafts")
+    check(REGION in page.page().options, f"region {REGION} is not offered")
+    fields = page.page().hidden(Form.ADD_REGION)
+    added = proxy.post(user, Form.ADD_REGION, {**fields, Field.REGION: REGION})
+    check(added.location() == f"person?id={person}&done={Notice.ADDED}", "region not added")
+    sensor = sensor_shows(control, ERIKA_NAME, None, 0)
+    applicable = int(sensor["state"])
+    entity_id = sensor["entity_id"]
+    ok(f"AE1: with region {REGION} the sensor shows {applicable} brokers, drafts 0")
+    # A press drafts one request per applicable broker and law (KTD9), so in general drafts
+    # are the sum of the laws over the applicable brokers. Every broker that applies to eu
+    # cites one law there, so for a person in eu only the drafts equal the sensor's count.
+    shown = press(proxy, user, person, Form.CREATE_DRAFTS, Notice.DRAFTED)
+    check(ui_text.draft_count(applicable) in shown.text, "the page shows another draft count")
+    sensor_shows(control, ERIKA_NAME, str(applicable), applicable)
+    ok(f"AE1: the first press makes drafts {applicable}, on the page and the sensor")
+    mark = len(control.dump().requests)
+    press(proxy, user, person, Form.CREATE_DRAFTS, Notice.UNCHANGED)
+    time.sleep(2)
+    sensor_shows(control, ERIKA_NAME, str(applicable), applicable)
+    posts = [
+        request
+        for request in control.dump().since(mark)
+        if request["method"] == "POST" and request["path"].endswith(entity_id)
+    ]
+    check(not posts, f"{len(posts)} posts of the sensor after the second press")
+    ok("AE1: the second press changes nothing; the sensor is not posted again")
+    press(proxy, user, person, Form.DISCARD_DRAFTS, Notice.DISCARDED)
+    sensor_shows(control, ERIKA_NAME, str(applicable), 0)
+    ok("AE1: discarding sets drafts to 0")
+    press(proxy, user, person, Form.CREATE_DRAFTS, Notice.DRAFTED)
+    sensor_shows(control, ERIKA_NAME, str(applicable), applicable)
+    ok(f"AE1: pressing again makes drafts {applicable}")
+
+
+def ae2_deleted_person(proxy: Proxy, control: smoke_core.Control, user: str) -> None:
+    """The sensor of a person deleted in the panel gets a DELETE within 5 seconds."""
+    person, _ = add_person(proxy, user, MAX_NAME, MAX_MAIL)
+    entity_id = sensor_shows(control, MAX_NAME, "0", 0)["entity_id"]
+    fields = proxy.get(user, f"person?id={person}").page().hidden(Form.DELETE_PERSON)
+    deleted = proxy.post(user, Form.DELETE_PERSON, {**fields, Field.CONFIRM: "yes"})
+    check(deleted.location() == f"./?done={Notice.DELETED}", "the person was not deleted")
+    started = time.monotonic()
+    path = f"{smoke_core.CORE_PATH}/states/{entity_id}"
+    control.wait(
+        lambda dump: any(
+            (request["method"], request["path"], request["status"]) == ("DELETE", path, 200)
+            for request in dump.requests
+        ),
+        SENSOR_SECONDS,
+        f"a DELETE of {entity_id}",
+    )
+    ok(f"AE2: the deleted person's sensor got a DELETE after {time.monotonic() - started:.1f} s")
+
+
+def ha(proxy: Proxy, args: argparse.Namespace) -> None:
+    control = smoke_core.Control(args.control)
+    ae1_sensor_and_drafts(proxy, control, args.user_a)
+    ae2_deleted_person(proxy, control, args.user_a)
+    expected = {args.cli_name, ERIKA_NAME}
+    names = control.wait(lambda dump: dump.person_names() == expected, SENSOR_SECONDS, "sensors")
+    ok(f"R1: one sensor per person: {len(names.person_names())}, the CLI person's included")
+    ok(f"no sentinel in {proxy.replies} replies")
+
+
 def foreign(host: str, user: str) -> None:
     with socket.create_connection((host, PORT), timeout=10) as sock:
         address = sock.getsockname()[0]
@@ -430,8 +532,11 @@ def main() -> int:
     for name in ("--user-a", "--user-b", "--cli-name"):
         checks_parser.add_argument(name, required=True)
     checks_parser.add_argument("--cli-person", type=int, required=True)
+    ha_parser = modes.add_parser("ha")
+    for name in ("--user-a", "--cli-name", "--control"):
+        ha_parser.add_argument(name, required=True)
     args = parser.parse_args()
-    proxy = Proxy(args.host, os.environ["SMOKE_SENTINEL"])
+    proxy = Proxy(args.host, os.environ["SMOKE_SENTINEL"], os.environ["SMOKE_TOKEN"])
     try:
         match args.mode:
             case "ready":
@@ -442,6 +547,8 @@ def main() -> int:
                 foreign(args.host, args.user)
             case "hold":
                 hold(args.host)
+            case "ha":
+                ha(proxy, args)
     except Failure as failure:
         print(f"FAIL {failure}", file=sys.stderr, flush=True)
         return 1
