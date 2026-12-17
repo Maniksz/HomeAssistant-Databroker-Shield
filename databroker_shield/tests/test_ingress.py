@@ -656,6 +656,19 @@ class ErrorTest(PanelTestCase):
         self.assert_fixed(reply, 500, FixedPage.ERROR)
         self.assertEqual(self.err.getvalue(), "ui: unexpected OperationalError\n")
 
+    def test_database_error_without_an_sqlite_code_is_unexpected(self) -> None:
+        """Not every OperationalError carries ``sqlite_errorcode``; one built in Python lacks it."""
+
+        def broken():
+            raise sqlite3.OperationalError(SENTINEL)
+
+        self.start(open_database=broken)
+
+        reply = self.get("/")
+
+        self.assert_fixed(reply, 500, FixedPage.ERROR)
+        self.assertEqual(self.err.getvalue(), "ui: unexpected OperationalError\n")
+
     def test_error_outside_an_answer_logs_one_line_without_a_traceback(self) -> None:
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):

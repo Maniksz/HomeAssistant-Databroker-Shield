@@ -409,7 +409,8 @@ def _failure(error: Exception, err: TextIO) -> Answer:
 
 def _is_busy(error: sqlite3.OperationalError) -> bool:
     """The database is locked by another connection past the busy timeout."""
-    return error.sqlite_errorcode & 0xFF == sqlite3.SQLITE_BUSY
+    # Only errors raised by SQLite carry the code; one raised in Python has none.
+    return getattr(error, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_BUSY
 
 
 def _log_unexpected(err: TextIO, error: BaseException | None) -> None:
