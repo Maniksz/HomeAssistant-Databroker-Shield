@@ -175,6 +175,16 @@ class ParseOptionsTest(unittest.TestCase):
                 _parse(**{key: 42})
             self.assertEqual(str(caught.exception), f"options file test.json: {key} must be text")
 
+    def test_user_that_imap_cannot_send_is_rejected(self) -> None:
+        for user in ("jürgen@mail.example.org", "scan worker", "a\nb@mail.example.org"):
+            with self.subTest(user=user), self.assertRaises(SettingsError) as caught:
+                _parse(mailbox_user=user, mailbox_address=USER)
+            self.assertEqual(
+                str(caught.exception),
+                "options file test.json: mailbox_user may contain only printable ASCII"
+                " characters without spaces",
+            )
+
     def test_host_with_a_space_is_rejected(self) -> None:
         with self.assertRaises(SettingsError) as caught:
             _parse(mailbox_host="imap mail.example.org")

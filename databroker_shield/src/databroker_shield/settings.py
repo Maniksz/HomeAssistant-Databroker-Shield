@@ -72,7 +72,7 @@ def parse_options(body: bytes, *, label: str) -> MailboxSettings:
     if not isinstance(options, dict):
         raise SettingsError(f"options file {label} must hold a JSON object")
     reader = _Reader(options, label)
-    user = reader.text("mailbox_user")
+    user = reader.user("mailbox_user")
     return MailboxSettings(
         host=reader.host("mailbox_host"),
         port=reader.port("mailbox_port"),
@@ -111,6 +111,13 @@ class _Reader:
             raise self.error(key, "is required")
         return value
 
+    def user(self, key: str) -> str:
+        user = self.text(key)
+        # imaplib sends the user name as ASCII and refuses CR, LF and NUL.
+        if not _printable_ascii(user):
+            raise self.error(key, "may contain only printable ASCII characters without spaces")
+        return user
+
     def host(self, key: str) -> str:
         host = self.text(key)
         if not all(char.isprintable() and not char.isspace() for char in host):
@@ -132,7 +139,7 @@ class _Reader:
         if not isinstance(value, str):
             raise self.error(key, "must be text")
         # imaplib sends the password as ASCII; anything else would raise with its value.
-        if not all("!" <= char <= "~" for char in value):
+        if not _printable_ascii(value):
             raise self.error(key, _PASSWORD_RULE)
         return Secret(value)
 
@@ -144,6 +151,10 @@ class _Reader:
         if given is None:
             raise self.error(key, "is required when mailbox_user is no email address")
         raise self.error(key, "must be an email address")
+
+
+def _printable_ascii(text: str) -> bool:
+    return all("!" <= char <= "~" for char in text)
 
 
 def _email_or_none(text: str) -> people.Email | None:
