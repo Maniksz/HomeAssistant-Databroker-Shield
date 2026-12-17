@@ -415,10 +415,14 @@ class OverviewPageTest(unittest.TestCase):
         persons = (person(), person(id=8, regions=(eu,)), person(id=9, regions=(eu, us)))
         parsed = Parsed(overview(persons=persons))
 
-        rows = [(e.text, e.attrs.get("class")) for e in parsed.by_class("secondary")]
+        rows = [(e.text, e.attrs.get("class")) for e in parsed.by_class("supporting")]
         self.assertEqual(
             rows,
-            [("Region fehlt", "secondary"), ("1 Region", "secondary"), ("2 Regionen", "secondary")],
+            [
+                ("Region fehlt", "supporting"),
+                ("1 Region", "supporting"),
+                ("2 Regionen", "supporting"),
+            ],
         )
         (missing,) = parsed.by_class("warn")
         self.assertEqual(missing.text, "Region fehlt")
@@ -1359,6 +1363,18 @@ class PageSafetyTest(unittest.TestCase):
             with self.subTest(cls=name):
                 self.assertRegex(STYLE, rf"\.{re.escape(name)}(?![\w-])")
 
+    def test_a_button_class_styles_nothing_but_buttons(self) -> None:
+        """A class shared by a button and a text line lets the line's margin move the
+        button: in a row, "Als früher markieren" sat 4px below "Löschen"."""
+        on_buttons: set[str] = set()
+        on_others: set[str] = set()
+        for page in every_page().values():
+            for element in Parsed(page).elements:
+                names = set((element.attrs.get("class") or "").split())
+                (on_buttons if "button" in names else on_others).update(names)
+        self.assertGreater(len(on_buttons), 3)
+        self.assertEqual(on_buttons & on_others, set())
+
 
 STYLE = (importlib.resources.files("databroker_shield") / "style.css").read_text("utf-8")
 _DARK_BLOCK = re.compile(
@@ -1552,7 +1568,7 @@ class OutlineTest(unittest.TestCase):
                 "li.item.person",
                 "a.row-link",
                 "span.value",
-                "span.secondary",
+                "span.supporting",
                 "span.badge.warn",
                 "details.add",
                 "summary",
@@ -1623,7 +1639,7 @@ class OutlineTest(unittest.TestCase):
                 "li.item.identity",
                 "div.item-text",
                 "span.value",
-                "span.secondary",
+                "span.supporting",
                 "span",
                 "span.badge",
                 "span.badge.warn",
@@ -1658,7 +1674,7 @@ class OutlineTest(unittest.TestCase):
                 "li.item.region",
                 "div.item-text",
                 "span.value",
-                "span.secondary",
+                "span.supporting",
                 "span.badge",
                 "div.actions",
                 "form",

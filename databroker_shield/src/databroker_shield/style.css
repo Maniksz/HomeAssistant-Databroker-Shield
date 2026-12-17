@@ -283,7 +283,7 @@ h2 {
   overflow-wrap: anywhere;
 }
 
-.secondary {
+.supporting {
   display: flex;
   flex-wrap: wrap;
   align-items: center;

@@ -242,7 +242,7 @@ def _person_list(persons: tuple[Person, ...]) -> Markup:
             _el(
                 "a",
                 _el("span", person.display_name, class_="value"),
-                _el("span", _region_summary(person), class_="secondary"),
+                _el("span", _region_summary(person), class_="supporting"),
                 class_="row-link",
                 href=f"person?id={person.id}",
             ),
@@ -492,7 +492,7 @@ def _identity_item(view: PersonView, identity: StoredIdentity) -> Markup:
                 _el("span", ui_text.KIND_LABELS[identity.value.kind]),
                 _el("span", ui_text.STATUSES[identity.status], class_="badge"),
                 _el("span", ui_text.UNCONFIRMED, class_="badge warn") if unconfirmed else None,
-                class_="secondary",
+                class_="supporting",
             ),
             class_="item-text",
         ),
@@ -622,7 +622,7 @@ def _region_item(view: PersonView, region: PersonRegion, labels: Mapping[str, st
         _el(
             "div",
             _el("span", _region_name(region, labels), class_="value"),
-            None if hint is None else _el("span", hint, class_="secondary"),
+            None if hint is None else _el("span", hint, class_="supporting"),
             class_="item-text",
         ),
         _el(
