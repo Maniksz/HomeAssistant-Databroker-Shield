@@ -20,7 +20,6 @@ from databroker_shield.ui_forms import (
     FormErrors,
     Problem,
     RemoveRegion,
-    RunMailboxTest,
     SetIdentityStatus,
 )
 
@@ -470,8 +469,12 @@ class DeletePersonTest(unittest.TestCase):
 
 
 class MailboxTestFormTest(unittest.TestCase):
-    def test_mailbox_test_needs_no_field(self) -> None:
-        self.assertEqual(parse(Form.MAILBOX_TEST, csrf="t"), RunMailboxTest())
+    def test_mailbox_test_has_no_command_to_parse(self) -> None:
+        """The shell runs the test itself; a mailbox test reaching the parser is refused."""
+        with self.assertRaises(BadForm) as caught:
+            parse(Form.MAILBOX_TEST, csrf="t")
+
+        self.assertEqual(str(caught.exception), "form mailbox-test carries no command")
 
 
 class FormPathTest(unittest.TestCase):

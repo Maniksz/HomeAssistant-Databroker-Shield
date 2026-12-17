@@ -139,11 +139,6 @@ class DeletePerson:
     person_id: int
 
 
-@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
-class RunMailboxTest:
-    pass
-
-
 type Command = (
     AddPerson
     | AddIdentity
@@ -152,7 +147,6 @@ type Command = (
     | AddRegion
     | RemoveRegion
     | DeletePerson
-    | RunMailboxTest
 )
 
 
@@ -221,10 +215,14 @@ def parse_command(
 ) -> Command | FormErrors:
     """Turn the decoded fields of ``form`` into its command, or the errors of its fields.
 
-    ``listed`` holds the region codes upstream lists.
+    ``listed`` holds the region codes upstream lists. The mailbox test carries no
+    command: the shell runs it without parsing, and here it raises ``BadForm``.
     """
+    parser = _PARSERS.get(form)
+    if parser is None:
+        raise BadForm(f"form {form.value} carries no command")
     reader = _Reader(fields, listed)
-    command = _PARSERS[form](reader)
+    command = parser(reader)
     if command is None:
         return FormErrors(
             form=form,
@@ -372,11 +370,8 @@ def _delete_person(reader: _Reader) -> DeletePerson | None:
     return None if confirmed is None else DeletePerson(person_id=person_id)
 
 
-def _run_mailbox_test(_reader: _Reader) -> RunMailboxTest:
-    return RunMailboxTest()
-
-
 _PARSERS: Mapping[Form, Callable[[_Reader], Command | None]] = {
+    # Every form but the mailbox test, which the shell runs before parsing.
     Form.ADD_PERSON: _add_person,
     Form.ADD_IDENTITY: _add_identity,
     Form.SET_IDENTITY_STATUS: _set_identity_status,
@@ -384,7 +379,6 @@ _PARSERS: Mapping[Form, Callable[[_Reader], Command | None]] = {
     Form.ADD_REGION: _add_region,
     Form.REMOVE_REGION: _remove_region,
     Form.DELETE_PERSON: _delete_person,
-    Form.MAILBOX_TEST: _run_mailbox_test,
 }
 
 
