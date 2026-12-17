@@ -63,7 +63,7 @@ class GradedEvidence:
     """False when upstream no longer lists the key as a broker."""
 
 
-type _RowKey = tuple[str, FolderRole, str, MatchKind]
+type RowKey = tuple[str, FolderRole, str, MatchKind]
 
 
 def merge(
@@ -74,7 +74,7 @@ def merge(
     Returns each affected row once, in key order, with whether it is new, widened
     or unchanged.
     """
-    ranges: dict[_RowKey, tuple[str, str]] = {}
+    ranges: dict[RowKey, tuple[str, str]] = {}
     for seen in observations:
         row_key = (seen.broker_key, seen.role, seen.sender_domain, seen.kind)
         received = utc_iso(seen.received)
@@ -116,7 +116,7 @@ def grade(
 
 
 def _merge_row(
-    conn: sqlite3.Connection, mailbox: str, row_key: _RowKey, first: str, last: str
+    conn: sqlite3.Connection, mailbox: str, row_key: RowKey, first: str, last: str
 ) -> Merged:
     broker_key, role, sender_domain, kind = row_key
     where = (mailbox, broker_key, role.value, sender_domain, kind.value)

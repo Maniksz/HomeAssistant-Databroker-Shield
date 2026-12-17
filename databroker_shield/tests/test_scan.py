@@ -76,9 +76,9 @@ class ScanTestCase(unittest.TestCase):
         self.conn = store.connect(self.db)
         self.addCleanup(self.conn.close)
 
-    def sync(self, folder: Path) -> None:
+    def sync(self, folder: Path, *, conn=None) -> None:
         store.sync_upstream(
-            self.conn,
+            conn or self.conn,
             brokers_body=(folder / "brokers.json").read_bytes(),
             more_body=(folder / "more_brokers.json").read_bytes(),
             laws_body=(folder / "laws.py").read_bytes(),
@@ -208,7 +208,7 @@ class FixtureScanTest(ScanTestCase):
         self.scan(healthy)
         self.assertEqual(healthy.fetches, 2)
         with closing(store.connect(self.tmp / "fresh.sqlite3")) as fresh:
-            self.sync_into(fresh)
+            self.sync(FIXTURES / "new", conn=fresh)
             uninterrupted = self.scan(healthy, conn=fresh)
             self.assertEqual(self.stored(), self.stored(fresh))
         self.assertEqual([row[1] for row in self.stored()], ["ca-1276", "ca-1461"])
@@ -237,18 +237,6 @@ class FixtureScanTest(ScanTestCase):
         result = self.scan(server)
 
         self.assertEqual(self.summary(result), [("ca-1490", MAIN, Strength.STRONG, Outcome.NEW)])
-
-    def sync_into(self, conn) -> None:
-        folder = FIXTURES / "new"
-        store.sync_upstream(
-            conn,
-            brokers_body=(folder / "brokers.json").read_bytes(),
-            more_body=(folder / "more_brokers.json").read_bytes(),
-            laws_body=(folder / "laws.py").read_bytes(),
-            source=f"dir:{folder}",
-            commit_sha=None,
-            now=NOW,
-        )
 
     def test_unreadable_mails_are_skipped_and_the_rest_of_the_batch_is_stored(self) -> None:
         all_mail = [

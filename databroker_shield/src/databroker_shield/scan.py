@@ -12,7 +12,7 @@ import sqlite3
 from collections.abc import Callable, Mapping
 
 from databroker_shield import evidence
-from databroker_shield.evidence import Evidence, GradedEvidence, Observation, Outcome
+from databroker_shield.evidence import Evidence, GradedEvidence, Observation, Outcome, RowKey
 from databroker_shield.imap_client import Factory, Mailbox, open_mailbox, tls_connection
 from databroker_shield.imap_wire import Folder, choose_folders
 from databroker_shield.matching import DomainIndex, FolderRole, build_index
@@ -48,9 +48,6 @@ class ScanResult:
     rows: tuple[Reported, ...]
 
 
-type _RowKey = tuple[str, FolderRole, str, str]
-
-
 def run(
     conn: sqlite3.Connection,
     load_settings: Callable[[], MailboxSettings],
@@ -63,11 +60,13 @@ def run(
         raise LookupError(NO_BROKERS)
     index = build_index(records)
     settings = load_settings()
-    changed: dict[_RowKey, tuple[Evidence, Outcome]] = {}
+    changed: dict[RowKey, tuple[Evidence, Outcome]] = {}
     counts = {}
     with open_mailbox(settings, factory) as mailbox:
         for role, folder in choose_folders(mailbox.folders()).items():
-            counts[role] = _scan_folder(conn, mailbox, folder, role, index, settings, changed)
+            counts[role] = _scan_folder(
+                conn, mailbox, folder, role, index, settings.address, changed
+            )
     rows = [row for row, _ in changed.values()]
     outcomes = [outcome for _, outcome in changed.values()]
     graded = evidence.grade(rows, records)
@@ -86,8 +85,8 @@ def _scan_folder(
     folder: Folder,
     role: FolderRole,
     index: DomainIndex,
-    settings: MailboxSettings,
-    changed: dict[_RowKey, tuple[Evidence, Outcome]],
+    mailbox_address: str,
+    changed: dict[RowKey, tuple[Evidence, Outcome]],
 ) -> RoleCounts:
     read = matched = skipped = 0
     for uids in itertools.batched(mailbox.uids(folder), BATCH_SIZE, strict=False):
@@ -106,16 +105,17 @@ def _scan_folder(
                 )
                 for match in matches
             ]
-        with transaction(conn):
-            merged = evidence.merge(conn, settings.address, observations)
-        _remember(changed, merged)
+        if observations:
+            with transaction(conn):
+                merged = evidence.merge(conn, mailbox_address, observations)
+            _remember(changed, merged)
         read += len(batch.mails) + batch.skipped
         skipped += batch.skipped
     return RoleCounts(read=read, matched=matched, skipped=skipped)
 
 
 def _remember(
-    changed: dict[_RowKey, tuple[Evidence, Outcome]], merged: tuple[evidence.Merged, ...]
+    changed: dict[RowKey, tuple[Evidence, Outcome]], merged: tuple[evidence.Merged, ...]
 ) -> None:
     """Keep the latest state of each row this scan changed; a row new in any batch stays new."""
     for item in merged:

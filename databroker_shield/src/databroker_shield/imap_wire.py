@@ -26,11 +26,10 @@ _DATE = re.compile(rb"([ \d]\d)-([A-Za-z]{3})-(\d{4}) (\d\d):(\d\d):(\d\d) ([+-]
 _MONTHS = {
     name: number
     for number, name in enumerate(
-        (b"jan", b"feb", b"mar", b"apr", b"may", b"jun")
-        + (b"jul", b"aug", b"sep", b"oct", b"nov", b"dec"),
-        start=1,
+        b"jan feb mar apr may jun jul aug sep oct nov dec".split(), start=1
     )
 }
+_FROM_PARSER = email.parser.HeaderParser(policy=email.policy.compat32)
 _INBOX = frozenset({b"INBOX", b'"INBOX"'})
 
 
@@ -128,9 +127,7 @@ def parse_internaldate(text: bytes) -> datetime | None:
 def parse_from(header: bytes) -> Sender | None:
     """Read the one address in a ``From`` header block, or ``None``."""
     text = header.decode("utf-8", "replace")
-    values = (
-        email.parser.HeaderParser(policy=email.policy.compat32).parsestr(text).get_all("From", [])
-    )
+    values = _FROM_PARSER.parsestr(text).get_all("From", [])
     if len(values) != 1:
         return None
     addresses = email.utils.getaddresses([str(values[0])], strict=True)

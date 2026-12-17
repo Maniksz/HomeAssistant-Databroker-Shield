@@ -70,7 +70,7 @@ class DomainIndex:
         claimants = self.claimants(sender.domain)
         if claimants:
             return _matches(claimants - self.platforms, MatchKind.WEBSITE_DOMAIN)
-        return _matches(self.contacts.get(sender.address, ()), MatchKind.CONTACT_ADDRESS)
+        return _matches(self.contacts.get(sender.address, frozenset()), MatchKind.CONTACT_ADDRESS)
 
     def strength(
         self, broker_key: str, kind: MatchKind, sender_domain: str, role: FolderRole
@@ -141,7 +141,7 @@ def _add_contact(
         contacts.setdefault(sender.address, set()).add(owner)
 
 
-def _matches(keys: frozenset[str] | tuple[()], kind: MatchKind) -> tuple[Match, ...]:
+def _matches(keys: frozenset[str], kind: MatchKind) -> tuple[Match, ...]:
     return tuple(Match(broker_key=key, kind=kind) for key in sorted(keys))
 
 
