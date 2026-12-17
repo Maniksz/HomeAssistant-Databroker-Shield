@@ -10,7 +10,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from unittest import mock
 
-from databroker_shield import people, store
+from databroker_shield import ha_store, people, store
+from databroker_shield.ha_state import Notices, PersonScope
 from databroker_shield.sync import ChangeType, Totals
 from databroker_shield.upstream import ParseError, RecordKind
 
@@ -392,6 +393,21 @@ class UpgradeFromFiveTest(unittest.TestCase):
         for *_, notified_at in rows:
             self.assertRegex(notified_at, r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00$")
             self.assertTrue(before <= datetime.fromisoformat(notified_at) <= after)
+
+    def test_a_confirmed_persons_old_evidence_is_still_pending_after_the_upgrade(self) -> None:
+        """Pins today's behaviour: the upgrade baselines the work mailbox only.
+
+        Erika's address was confirmed before the upgrade and old evidence (ca-1001) lies
+        under it, so her first digest would announce it. This version has no evidence per
+        person, so nothing reaches a phone yet. Slice 6 must baseline a person's scope when
+        the address is confirmed (review RR3); this test then changes with it.
+        """
+        with closing(store.connect(self.path)) as conn:
+            (ha_key,) = conn.execute("SELECT ha_key FROM person WHERE id = 1").fetchone()
+            pending = ha_store.pending_notices(conn, mailbox_address="work@example.org")
+
+        erika = PersonScope(ha_key=ha_key, name="Erika Muster")
+        self.assertEqual(pending, (Notices(scope=erika, broker_keys=("ca-1001",)),))
 
 
 class HaKeyColumnTest(StoreTestCase):
