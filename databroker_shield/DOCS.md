@@ -1,35 +1,35 @@
 # Databroker Shield
 
-Die App hält die Liste der Datenbroker aktuell und durchsucht ein Arbeitspostfach nur lesend nach Post von Brokern. Beim Start und danach alle `interval_hours` Stunden führt sie einen **Zyklus** aus und schreibt dazu einen kurzen **Statusblock** in den Log-Tab. Daneben hat sie eine eigene **Seite in der Seitenleiste**, auf der jeder HA-Nutzer seine Personen pflegt und Antrags-Entwürfe anlegt, zeigt ihre Ergebnisse als **Sensoren** in Home Assistant und meldet neue Funde als **Benachrichtigung**, etwa aufs Telefon (siehe unten).
+The app keeps the list of data brokers up to date and searches a work mailbox, read-only, for mail from brokers. At start and then every `interval_hours` hours it runs a **cycle** and writes a short **status block** to the Log tab. It also has its own **sidebar panel** where every HA user manages their people and creates request drafts. It shows its results as **sensors** in Home Assistant and reports new findings as a **notification**, for example to a phone (see below).
 
-Ein Zyklus besteht aus zwei Schritten:
+A cycle has two steps:
 
-1. **Sync:** Die Brokerliste wird aus dem Upstream-Repository auf GitHub abgeglichen (`upstream_repo`, `upstream_ref`). Gleiche Dateien wie beim letzten Mal ändern nichts.
-2. **Scan:** Ist ein Postfach eingerichtet, liest die App Absender und Datum aller Mails im Hauptordner und im Spam-Ordner und speichert Nachweise. Sie verschickt nichts und ändert im Postfach nichts.
+1. **Sync:** The broker list is synced from the upstream repository on GitHub (`upstream_repo`, `upstream_ref`). Files that are the same as last time change nothing.
+2. **Scan:** If a mailbox is set up, the app reads the sender and date of all mails in the main folder and the spam folder and stores evidence. It sends nothing and changes nothing in the mailbox.
 
-Alles, was die App behält, liegt in `/data/databroker-shield.sqlite3`. Zwischen zwei Zyklen ist die Datenbank geschlossen; die Seite öffnet sie nur für die Dauer einer Anfrage.
+Everything the app keeps is in `/data/databroker-shield.sqlite3`. Between two cycles the database is closed. The panel opens it only for the duration of one request.
 
-## Optionen
+## Options
 
-| Option | Bedeutung |
+| Option | Meaning |
 |---|---|
-| `interval_hours` | Stunden vom Ende eines Zyklus bis zum nächsten, 1 bis 168. Höchstens wöchentlich, weil Gmail Spam nach 30 Tagen löscht und der Scan ihn vorher sehen muss. Standard 24. |
-| `upstream_repo` | GitHub-Repository der Brokerliste als `besitzer/name`. Standard `gary23w/f-ck_data_brokers`. |
-| `upstream_ref` | Branch, Tag oder Commit des Repositorys. Standard `main`. |
-| `mailbox_host` | IMAP-Server des Arbeitspostfachs, z. B. `imap.gmail.com`. |
-| `mailbox_port` | IMAPS-Port, Standard 993. |
-| `mailbox_user` | Benutzername für die Anmeldung, bei Gmail die Mailadresse. |
-| `mailbox_password` | Das App-Passwort. Ein Gmail-App-Passwort **ohne die Leerzeichen** eingeben, die Google anzeigt. |
-| `mailbox_address` | Adresse, unter der Nachweise gespeichert werden. Nur nötig, wenn `mailbox_user` keine Mailadresse ist. |
-| `notify_entity` | Notify-Entität, an die die App neue Funde meldet, z. B. `notify.mobile_app_` und der Name des Telefons. Leer lassen, um ohne Benachrichtigung zu laufen. Siehe „Benachrichtigungen“ unten. |
+| `interval_hours` | Hours from the end of one cycle to the next, 1 to 168. At most weekly, because Gmail deletes spam after 30 days and the scan has to see it before then. Default 24. |
+| `upstream_repo` | GitHub repository of the broker list as `owner/name`. Default `gary23w/f-ck_data_brokers`. |
+| `upstream_ref` | Branch, tag or commit of the repository. Default `main`. |
+| `mailbox_host` | IMAP server of the work mailbox, for example `imap.gmail.com`. |
+| `mailbox_port` | IMAPS port, default 993. |
+| `mailbox_user` | User name for the login. For Gmail, the mail address. |
+| `mailbox_password` | The app password. Enter a Gmail app password **without the spaces** that Google shows. |
+| `mailbox_address` | Address under which evidence is stored. Needed only if `mailbox_user` is not a mail address. |
+| `notify_entity` | Notify entity to which the app reports new findings, for example `notify.mobile_app_` followed by the name of the phone. Leave empty to run without notifications. See "Notifications" below. |
 
-Bleiben `mailbox_host`, `mailbox_user`, `mailbox_password` und `mailbox_address` alle leer, läuft die App ohne Scan. Ist eines davon gesetzt, müssen Server, Benutzer und Passwort stimmen, sonst startet die App nicht.
+If `mailbox_host`, `mailbox_user`, `mailbox_password` and `mailbox_address` are all empty, the app runs without a scan. If any of them is set, server, user and password must be correct, or the app does not start.
 
-Wer `upstream_repo` auf ein anderes Repository umstellt, bekommt dessen Liste: Broker, die dort fehlen, gelten als entfernt, bis wieder zurückgestellt wird. Die Nachweise bleiben erhalten.
+If you switch `upstream_repo` to a different repository, you get that repository's list. Brokers missing there count as removed until you switch back. The evidence is kept.
 
-## Der Statusblock
+## The status block
 
-Ein erster Zyklus mit eingerichtetem Postfach sieht so aus:
+A first cycle with a mailbox set up looks like this:
 
 ```text
 Cycle started 2026-12-17T09:00:00+00:00
@@ -50,58 +50,58 @@ new  ca-1461  "33 Mile Radius LLC"  weak  mail.33mileradius.com  junk  2026-12-0
 Next cycle: 2026-12-18T09:00:05+00:00
 ```
 
-Die Zeilen bedeuten:
+The lines mean:
 
-- **`Cycle started …`** und **`Next cycle: …`:** Beginn dieses Zyklus und geplanter Beginn des nächsten, in UTC. Der nächste beginnt `interval_hours` nach dem Ende dieses Zyklus.
-- **`Sync: applied from …`:** Upstream hatte neue Dateien; sie sind übernommen. Darunter eine Zeile pro Art von Eintrag mit der Zahl der Änderungen (`added`, `removed`, `readded`, `changed`), nie eine Zeile pro Eintrag.
-- **`Sync: up to date with …`:** Dieselben Dateien wie beim letzten Abgleich; nichts geändert.
-- **`Active: …`:** Aktive Broker, Plattformen und Aliase nach dem Abgleich.
-- **`Upstream: … invalid entries kept as stored, … warnings`:** Wie viele Upstream-Einträge ungültig waren (sie bleiben im alten Stand) und wie viele Warnungen der Abgleich hatte. Nur wenn der Sync etwas übernommen hat, folgen die Warnungen selbst als `warning: …`, höchstens 20, dann `... and N more warnings`. Eine Warnung `warning: person 3 holds region 'xx', which upstream no longer lists` nennt Personen nur mit ihrer Nummer.
-- **`Scan: done`:** Der Scan lief. Darunter pro Ordner `gelesen, mit Treffer, übersprungen` (`main` ist der Hauptordner, `junk` der Spam-Ordner) und eine Zeile pro neuem (`new`) oder zeitlich erweitertem (`widened`) Nachweis: Broker, Name, Stärke, Absender-Domain, Ordner, erster und letzter Eingang.
-- **`Scan skipped: no mailbox is configured`:** Kein Postfach eingerichtet.
-- **`Scan waiting: no broker list yet; it runs after the first sync`:** Es gab noch nie einen erfolgreichen Sync, also nichts zum Abgleichen. Der Scan läuft im nächsten Zyklus nach einem erfolgreichen Sync. Wer nicht warten will, startet die App neu.
-- **`Sync failed: …`** / **`Scan failed: …`:** Der Schritt ist gescheitert; die Zeile nennt den Grund (siehe unten). Die App läuft weiter und versucht es im nächsten Zyklus wieder. Scheitert der Sync, scannt sie gegen die zuletzt gespeicherte Brokerliste.
+- **`Cycle started …`** and **`Next cycle: …`:** Start of this cycle and planned start of the next one, in UTC. The next one starts `interval_hours` after this cycle ends.
+- **`Sync: applied from …`:** Upstream had new files, and they were applied. Below it is one line per kind of entry with the number of changes (`added`, `removed`, `readded`, `changed`), never one line per entry.
+- **`Sync: up to date with …`:** The same files as at the last sync. Nothing changed.
+- **`Active: …`:** Active brokers, platforms and aliases after the sync.
+- **`Upstream: … invalid entries kept as stored, … warnings`:** How many upstream entries were invalid (they stay at their old state) and how many warnings the sync had. Only if the sync applied something, the warnings themselves follow as `warning: …`, at most 20, then `... and N more warnings`. A warning `warning: person 3 holds region 'xx', which upstream no longer lists` names people only by their number.
+- **`Scan: done`:** The scan ran. Below it, per folder, `read, matched, skipped` (`main` is the main folder, `junk` the spam folder) and one line per new (`new`) or time-widened (`widened`) piece of evidence: broker, name, strength, sender domain, folder, first and last arrival.
+- **`Scan skipped: no mailbox is configured`:** No mailbox is set up.
+- **`Scan waiting: no broker list yet; it runs after the first sync`:** There has never been a successful sync, so there is nothing to match against. The scan runs in the first cycle after a successful sync. To avoid waiting, restart the app.
+- **`Sync failed: …`** / **`Scan failed: …`:** The step failed. The line gives the reason (see below). The app keeps running and tries again in the next cycle. If the sync fails, it scans against the last stored broker list.
 
-Die Mailadresse, der Benutzer und das Passwort des Postfachs stehen nie im Log. Steuerzeichen aus Upstream- oder Servertexten werden maskiert ausgegeben, z. B. `\x1b`.
+The mail address, user and password of the mailbox never appear in the log. Control characters from upstream or server texts are escaped, for example `\x1b`.
 
-## Die Seite in der Seitenleiste
+## The sidebar panel
 
-Über Ingress zeigt die App eine eigene Seite in der Seitenleiste von Home Assistant, sobald im Tab **Info** der Schalter **In Seitenleiste anzeigen** an ist. Jeder HA-Nutzer sieht sie, auch wer kein Administrator ist. Die Seite ist deutsch, kommt ohne JavaScript und ohne Inhalte aus dem Internet aus und folgt der hellen oder dunklen Einstellung des Geräts, nicht dem Design von Home Assistant.
+Through Ingress the app shows its own panel in the Home Assistant sidebar, as soon as the **Show in sidebar** switch on the **Info** tab is on. Every HA user sees it, including users who are not administrators. The panel is in German, needs no JavaScript and no content from the internet, and follows the light or dark setting of the device, not the Home Assistant theme.
 
-### Was jeder Nutzer sieht
+### What every user sees
 
-- **Personen:** die Personen, die dieser HA-Nutzer angelegt hat, und das Formular **Person hinzufügen** mit Name und einer ersten Mail-Adresse. Auf der Seite sieht niemand die Personen anderer Nutzer, auch ein Administrator nicht. Eine Person, die über die Kommandozeile angelegt wurde, gehört keinem HA-Nutzer und erscheint auf der Seite bei niemandem. Name und Zahlen jeder Person zeigen dagegen die Sensoren allen HA-Nutzern (siehe „Sensoren in Home Assistant“ unten).
-- **Eine Person:** ihre Mail-Adressen, Telefonnummern und Postanschriften, jede `aktuell` oder `früher`, mit Knöpfen zum Umstellen und Löschen und je einem Formular zum Hinzufügen; darunter ihre Regionen mit einer Auswahl, die **Antrags-Entwürfe** (siehe unten) und am Ende **Person löschen**. Löschen verlangt das Häkchen „Ja, diese Person endgültig löschen“ und löscht auch die Entwürfe der Person. Frühere Backups enthalten die Daten weiterhin.
-- **Postfach:** ob ein Arbeitspostfach eingerichtet ist, und der Verbindungstest (siehe unten).
+- **Personen** (people): the people this HA user created, and the form **Person hinzufügen** (add person) with a name and a first mail address. Nobody sees other users' people on the panel, not even an administrator. A person created through the command line belongs to no HA user and appears on the panel for nobody. The name and numbers of every person, however, are shown by the sensors to all HA users (see "Sensors in Home Assistant" below).
+- **One person:** their mail addresses, phone numbers and postal addresses, each `aktuell` (current) or `früher` (former), with buttons to switch and delete and one form each to add. Below that are their regions with a selection, the **Antrags-Entwürfe** (request drafts, see below) and, at the end, **Person löschen** (delete person). Deleting requires the checkbox "Ja, diese Person endgültig löschen" (yes, delete this person permanently) and also deletes the person's drafts. Earlier backups still contain the data.
+- **Postfach** (mailbox): whether a work mailbox is set up, and the connection test (see below).
 
-Hinweise auf der Seite:
+Notes on the panel:
 
-- **`unbestätigt – noch nicht geschützt`** steht an jeder Mail-Adresse. Die Bestätigung per Code kommt erst mit dem Versand von Mails in einer späteren Version. Bis dahin ist keine Adresse bestätigt, und eine Person hat nur unbestätigte Mail-Adressen.
-- Eine Person behält immer mindestens eine aktuelle Mail-Adresse. Wer die letzte auf `früher` stellt oder löscht, bekommt stattdessen den Hinweis „Eine Person behält mindestens eine aktuelle Mail-Adresse. Füge erst eine weitere hinzu oder lösche die ganze Person.“
-- **`noch keine Anträge (Erstausbau EU/USA)`** steht in der Auswahl und in der Liste der Regionen an jedem Ort außer `eu`, den US-Bundesstaaten und `us_other`. Solche Regionen lassen sich wählen; Anträge gibt es zuerst nur für EU und USA.
-- **`nicht mehr gelistet`** steht an einer Region, die Upstream nicht mehr führt. Sie bleibt bei der Person, bis sie entfernt wird.
-- Vor dem ersten erfolgreichen Sync steht statt der Auswahl: „Regionen stehen nach der ersten erfolgreichen Synchronisierung der Broker-Liste zur Wahl.“
+- **`unbestätigt – noch nicht geschützt`** (unconfirmed, not protected yet) is shown on every mail address. Confirmation by code comes only with the sending of mail in a later version. Until then no address is confirmed, and a person has only unconfirmed mail addresses.
+- A person always keeps at least one current mail address. If you set the last one to `früher` or delete it, you get this notice instead: "Eine Person behält mindestens eine aktuelle Mail-Adresse. Füge erst eine weitere hinzu oder lösche die ganze Person." (A person keeps at least one current mail address. Add another first or delete the whole person.)
+- **`noch keine Anträge (Erstausbau EU/USA)`** (no requests yet, first rollout EU/US) is shown in the selection and in the list of regions on every place except `eu`, the US states and `us_other`. You can choose such regions. Requests exist only for the EU and the USA at first.
+- **`nicht mehr gelistet`** (no longer listed) is shown on a region that upstream no longer carries. It stays with the person until it is removed.
+- Before the first successful sync, the selection is replaced by: "Regionen stehen nach der ersten erfolgreichen Synchronisierung der Broker-Liste zur Wahl." (Regions can be chosen after the first successful sync of the broker list.)
 
-### Antrags-Entwürfe
+### Request drafts
 
-Auf der Seite einer Person zeigt der Abschnitt **Antrags-Entwürfe** die Zahl der Entwürfe (`Entwürfe: <Zahl>`) und den Hinweis `Entwürfe werden noch nicht gesendet.`
+On a person's page, the **Antrags-Entwürfe** section shows the number of drafts (`Entwürfe: <Zahl>`, drafts: <number>) and the note `Entwürfe werden noch nicht gesendet.` (Drafts are not sent yet.)
 
-- **Entwürfe anlegen** legt mit einem Druck einen Entwurf für jeden Broker der Broker-Liste an, der für eine Region der Person im Erstausbau (EU und USA) gilt, einen pro Broker und Gesetz. Das können Hunderte sein: Für eine Person in `eu` waren es im Test 807. Plattformen und Firmendaten bekommen keinen Entwurf. Danach steht oben `Entwürfe angelegt; nichts wurde gesendet.`
-- Ein zweiter Druck legt nur an, was noch fehlt. Fehlt nichts, steht `War schon vorhanden; nichts geändert.` Doppelte Entwürfe gibt es nicht.
-- **Alle Entwürfe verwerfen** löscht alle Entwürfe der Person, danach steht `Alle Entwürfe verworfen.` Der Knopf erscheint nur, wenn es Entwürfe gibt.
-- Ein Entwurf ist nur ein Merkposten: Broker, Gesetz und Regionen, ohne Brieftext. Die App sendet in dieser Version keinen Entwurf und keine andere Mail. Versand mit Freigabe kommt in einer späteren Version. Auch eine Person mit nur unbestätigten Mail-Adressen bekommt Entwürfe; was gesendet werden darf, entscheidet erst der Versand.
+- **Entwürfe anlegen** (create drafts) creates with one press a draft for every broker on the broker list that applies to a region of the person in the first rollout (EU and USA), one per broker and law. That can be hundreds: for a person in `eu` it was 807 in testing. Platforms and company data get no draft. Afterwards the top shows `Entwürfe angelegt; nichts wurde gesendet.` (Drafts created; nothing was sent.)
+- A second press creates only what is still missing. If nothing is missing, it shows `War schon vorhanden; nichts geändert.` (Already there; nothing changed.) There are no duplicate drafts.
+- **Alle Entwürfe verwerfen** (discard all drafts) deletes all drafts of the person, after which it shows `Alle Entwürfe verworfen.` (All drafts discarded.) The button appears only if there are drafts.
+- A draft is only a placeholder: broker, law and regions, without letter text. In this version the app sends no draft and no other mail. Sending with approval comes in a later version. A person with only unconfirmed mail addresses also gets drafts. What may be sent is decided only by the sending.
 
-Kann ein Druck nichts anlegen, fehlt der Knopf, und an seiner Stelle steht der Grund:
+If a press cannot create anything, the button is missing and the reason is shown in its place:
 
-| Hinweis | Ursache |
+| Note | Cause |
 |---|---|
-| `Wähle zuerst eine Region; dann lassen sich Entwürfe anlegen.` | Die Person hat keine Region. |
-| `noch keine Anträge (Erstausbau EU/USA)` | Keine Region der Person liegt in der EU oder den USA. |
-| `Regionen stehen nach der ersten erfolgreichen Synchronisierung der Broker-Liste zur Wahl.` | Es gab noch keinen erfolgreichen Sync, also noch keine Broker-Liste. |
+| `Wähle zuerst eine Region; dann lassen sich Entwürfe anlegen.` (Choose a region first; then drafts can be created.) | The person has no region. |
+| `noch keine Anträge (Erstausbau EU/USA)` | No region of the person is in the EU or the USA. |
+| `Regionen stehen nach der ersten erfolgreichen Synchronisierung der Broker-Liste zur Wahl.` | There has been no successful sync yet, so no broker list yet. |
 
-### Die Seite vom Dashboard aus öffnen
+### Opening the panel from the dashboard
 
-Einen Knopf für Entwürfe direkt im Dashboard gibt es nicht, weil nur die Seite weiß, welcher HA-Nutzer drückt, und nur dessen eigene Personen ändert. Eine Schaltflächen-Karte kann aber die Seite öffnen. Dazu die Seite über die Seitenleiste öffnen und den Pfad aus der Adresszeile des Browsers kopieren, also alles nach Host und Port. Nicht die Adresse mit `/api/hassio_ingress/` verwenden; sie gilt nur für eine Sitzung. Dann eine Karte mit diesem YAML anlegen und `<Pfad>` durch den kopierten Pfad ersetzen:
+There is no button for drafts directly in the dashboard, because only the panel knows which HA user is pressing and changes only that user's own people. A button card can open the panel, though. To do that, open the panel through the sidebar and copy the path from the browser's address bar, that is, everything after host and port. Do not use the address with `/api/hassio_ingress/`. It is valid for one session only. Then create a card with this YAML and replace `<path>` with the copied path:
 
 ```yaml
 type: button
@@ -109,113 +109,113 @@ name: Databroker Shield
 icon: mdi:shield-account
 tap_action:
   action: navigate
-  navigation_path: <Pfad>
+  navigation_path: <path>
 ```
 
-Seiten, die keine Daten zeigen:
+Pages that show no data:
 
-| Überschrift | Ursache |
+| Heading | Cause |
 |---|---|
-| `Kein Home-Assistant-Nutzer` | Die Anfrage kam nicht über die Seitenleiste, also ohne HA-Nutzer. |
-| `Formular abgelaufen` | Das Formular ist ungültig oder stammt von vor einem Neustart der App. Seite neu laden und das Formular erneut ausfüllen; die Eingaben gehen dabei verloren. |
-| `Nicht gefunden` | Die Person oder der Eintrag existiert nicht oder gehört einem anderen HA-Nutzer; beides sieht gleich aus. |
-| `Gerade beschäftigt, bitte erneut senden` | Ein Zyklus schreibt gerade in die Datenbank. Seite neu laden oder erneut senden. |
-| `Ungültige Anfrage` | Die Anfrage war für die App nicht lesbar, etwa zu groß. |
-| `Unerwarteter Fehler` | Siehe `ui: unexpected <Klasse>` unten. |
+| `Kein Home-Assistant-Nutzer` (no Home Assistant user) | The request did not come through the sidebar, so it came without an HA user. |
+| `Formular abgelaufen` (form expired) | The form is invalid or dates from before a restart of the app. Reload the page and fill in the form again. The entries are lost. |
+| `Nicht gefunden` (not found) | The person or the entry does not exist or belongs to another HA user. Both look the same. |
+| `Gerade beschäftigt, bitte erneut senden` (busy right now, please send again) | A cycle is writing to the database at the moment. Reload the page or send again. |
+| `Ungültige Anfrage` (invalid request) | The app could not read the request, for example because it was too large. |
+| `Unerwarteter Fehler` (unexpected error) | See `ui: unexpected <class>` below. |
 
-### Warum das Postfach im Tab Konfiguration steht
+### Why the mailbox is in the Configuration tab
 
-Server, Benutzer und App-Passwort werden nur im Tab **Konfiguration** der App eingetragen, den nur HA-Administratoren öffnen können. Die Seite bekommt das Passwort nie und kann es deshalb auch nicht verraten. Sie zeigt nur, ob ein Postfach eingerichtet ist: `Postfach: nicht eingerichtet` oder Server und Port. Benutzer und Mailadresse zeigt sie nie, auch kein Sensor und keine Benachrichtigung: Sie gehören zur Anmeldung am Postfach und bleiben deshalb im Tab **Konfiguration**, den nur Administratoren öffnen. Das Arbeitspostfach ist ein gemeinsames Postfach für alle; Anträge sollen später von dort ausgehen, damit niemand von seiner eigenen Adresse senden muss. Es gehört keiner Person.
+Server, user and app password are entered only in the **Configuration** tab of the app, which only HA administrators can open. The panel never receives the password and therefore cannot reveal it. It shows only whether a mailbox is set up: `Postfach: nicht eingerichtet` (mailbox: not set up) or server and port. It never shows the user or the mail address, and neither does any sensor or notification. They belong to the login to the mailbox and therefore stay in the **Configuration** tab, which only administrators open. The work mailbox is a shared mailbox for everyone. Requests are meant to go out from it later, so that nobody has to send from their own address. It belongs to no person.
 
-Status und Test nutzen die Einstellungen vom letzten Start der App. Nach dem Speichern neuer Optionen die App neu starten.
+Status and test use the settings from the last start of the app. After saving new options, restart the app.
 
-### Verbindungstest
+### Connection test
 
-**Verbindung testen** auf der Postfach-Seite verbindet sich per TLS mit dem Mailserver, meldet sich an, listet die Ordner und meldet sich ab. Der Test liest und sendet keine Mail. Jeder Nutzer der Seite kann ihn starten und sieht das Ergebnis des letzten Tests mit seiner Zeit in UTC (`Letzter Test: …`), vor dem ersten Test `Letzter Test: noch kein Test`. Neu laden wiederholt den Test nicht. Ohne eingerichtetes Postfach fehlt der Knopf, ebenso nach `Anmeldung vom Mailserver abgelehnt.` bis zum Neustart.
+**Verbindung testen** (test connection) on the mailbox page connects to the mail server over TLS, logs in, lists the folders and logs out. The test reads and sends no mail. Every user of the panel can start it and sees the result of the last test with its time in UTC (`Letzter Test: …`, last test), before the first test `Letzter Test: noch kein Test` (last test: no test yet). Reloading does not repeat the test. Without a mailbox set up, the button is missing, and so it is after `Anmeldung vom Mailserver abgelehnt.` until a restart.
 
-| Ergebnis | Ursache |
+| Result | Cause |
 |---|---|
-| `Verbindung erfolgreich. Gefundene Ordner: Hauptordner, Spam-Ordner.` | Alles in Ordnung; der Scan liest beide Ordner. |
-| `Verbindung erfolgreich. Gefundene Ordner: Hauptordner.` | Das Postfach hat keinen Ordner mit dem Merkmal `\Junk`; der Scan liest nur den Hauptordner. |
-| `Verbindung erfolgreich. Gefundene Ordner: Spam-Ordner.` | Weder ein Ordner mit `\All` noch `INBOX`, nur einer mit `\Junk`; der Scan liest nur den Spam-Ordner. |
-| `Verbindung erfolgreich. Gefundene Ordner: keine.` | Weder ein Ordner mit `\All` noch `INBOX` noch einer mit `\Junk`; der Scan findet nichts zu lesen. |
-| `Keine Verbindung zum Mailserver möglich.` | Server oder Port falsch, oder keine Verbindung. |
-| `TLS-Prüfung des Mailservers fehlgeschlagen.` | Das Zertifikat des Servers passt nicht zum Hostnamen oder ist nicht vertrauenswürdig. |
-| `Anmeldung vom Mailserver abgelehnt.` | Benutzer oder App-Passwort falsch oder widerrufen. Bis zum nächsten Start der App läuft dann kein Test mehr, damit der Mailserver das Konto nicht sperrt; die Seite sagt das unter dem Ergebnis. Der Scan im Zyklus ist davon nicht betroffen und versucht es weiter (siehe `Scan failed: login refused by the mail server`). |
-| `Verbindung zum Mailserver abgebrochen.` | Die Verbindung brach während des Tests ab. |
-| `Unerwartete Antwort vom Mailserver.` | Der Server antwortete anders als erwartet. |
-| `Unerwarteter Fehler: <Klasse>.` | Ein Fehler, den der Code nicht erwartet. Gezeigt wird nur der Typ, weil sein Text ein Geheimnis enthalten könnte. Bitte mit der Zeile melden. |
+| `Verbindung erfolgreich. Gefundene Ordner: Hauptordner, Spam-Ordner.` (Connection successful. Folders found: main folder, spam folder.) | All fine. The scan reads both folders. |
+| `Verbindung erfolgreich. Gefundene Ordner: Hauptordner.` | The mailbox has no folder with the attribute `\Junk`. The scan reads only the main folder. |
+| `Verbindung erfolgreich. Gefundene Ordner: Spam-Ordner.` | Neither a folder with `\All` nor `INBOX`, only one with `\Junk`. The scan reads only the spam folder. |
+| `Verbindung erfolgreich. Gefundene Ordner: keine.` (none) | Neither a folder with `\All` nor `INBOX` nor one with `\Junk`. The scan finds nothing to read. |
+| `Keine Verbindung zum Mailserver möglich.` (No connection to the mail server possible.) | Server or port wrong, or no connection. |
+| `TLS-Prüfung des Mailservers fehlgeschlagen.` (TLS check of the mail server failed.) | The server's certificate does not match the host name or is not trusted. |
+| `Anmeldung vom Mailserver abgelehnt.` (Login refused by the mail server.) | User or app password wrong or revoked. Until the next start of the app, no further test runs, so that the mail server does not lock the account. The page says so under the result. The scan in the cycle is not affected and keeps trying (see `Scan failed: login refused by the mail server`). |
+| `Verbindung zum Mailserver abgebrochen.` (Connection to the mail server lost.) | The connection dropped during the test. |
+| `Unerwartete Antwort vom Mailserver.` (Unexpected answer from the mail server.) | The server answered differently than expected. |
+| `Unerwarteter Fehler: <Klasse>.` (Unexpected error: <class>.) | An error the code does not expect. Only the type is shown, because its text could contain a secret. Please report it with the line. |
 
-Läuft der Test nicht, steht oben auf der Seite einer dieser Hinweise, und das letzte Ergebnis bleibt stehen:
+If the test does not run, one of these notes is shown at the top of the page, and the last result stays in place:
 
-| Hinweis | Ursache |
+| Note | Cause |
 |---|---|
-| `Gerade läuft schon ein Test. Bitte lade die Seite gleich neu.` | Ein anderer Nutzer testet gerade; es läuft immer nur ein Test. |
-| `Der letzte Test ist weniger als 60 Sekunden her. Bitte warte kurz und teste erneut.` | Zwischen dem Beginn zweier Tests liegen mindestens 60 Sekunden. Darunter steht `Nächster Test frühestens um …` mit der Zeit in UTC. |
-| `Kein weiterer Test bis zum Neustart der App.` | Der letzte Test endete mit `Anmeldung vom Mailserver abgelehnt.` App-Passwort im Tab **Konfiguration** prüfen und die App neu starten. |
+| `Gerade läuft schon ein Test. Bitte lade die Seite gleich neu.` (A test is already running. Please reload the page shortly.) | Another user is testing right now. Only one test runs at a time. |
+| `Der letzte Test ist weniger als 60 Sekunden her. Bitte warte kurz und teste erneut.` (The last test was less than 60 seconds ago. Please wait a moment and test again.) | There are at least 60 seconds between the starts of two tests. Below it is `Nächster Test frühestens um …` (next test at the earliest at …) with the time in UTC. |
+| `Kein weiterer Test bis zum Neustart der App.` (No further test until the app is restarted.) | The last test ended with `Anmeldung vom Mailserver abgelehnt.` Check the app password in the **Configuration** tab and restart the app. |
 
-### Im Log
+### In the log
 
-Die Seite schreibt keine Zeile pro Anfrage ins Log. Die einzige Zeile von ihr ist:
+The panel writes no line per request to the log. The only line from it is:
 
-- **`ui: unexpected <Klasse>`:** Eine Anfrage an die Seite scheiterte an einem Fehler, den der Code nicht erwartet, oder eine Verbindung brach beim Antworten ab. Gezeigt wird nur der Typ, weil sein Text Personendaten oder ein Geheimnis enthalten könnte; die Seite zeigt `Unerwarteter Fehler`. App und Seite laufen weiter. Bitte mit der Zeile melden.
+- **`ui: unexpected <Klasse>`:** A request to the panel failed with an error the code does not expect, or a connection dropped while answering. Only the type is shown, because its text could contain personal data or a secret. The panel shows `Unerwarteter Fehler`. App and panel keep running. Please report it with the line.
 
-### Personen eines gelöschten HA-Nutzers
+### People of a deleted HA user
 
-Wird ein HA-Nutzer gelöscht, bleiben seine Personen mit allen Angaben in der Datenbank, erscheinen aber bei niemandem mehr auf der Seite. Ihre Sensoren bleiben für alle HA-Nutzer sichtbar, bis die Person gelöscht ist. Auch ein neu angelegter Nutzer mit demselben Namen sieht sie nicht, weil er eine neue ID bekommt. Entfernen kann sie nur ein Administrator über die Kommandozeile im Container (siehe auch „Von Hand im Container“ weiter unten):
+If an HA user is deleted, their people stay in the database with all their data, but appear on the panel for nobody. Their sensors stay visible to all HA users until the person is deleted. Even a newly created user with the same name does not see them, because the new user gets a new ID. Only an administrator can remove them, through the command line in the container (see also "By hand in the container" further below):
 
 ```sh
 python3 -m databroker_shield --db /data/databroker-shield.sqlite3 person list
 python3 -m databroker_shield --db /data/databroker-shield.sqlite3 person delete 3
 ```
 
-`person list` zeigt unter jeder Person `HA user <ID>` oder `no HA user`. Jede Person, deren ID zu keinem bestehenden HA-Nutzer mehr gehört, mit `person delete` und ihrer Nummer löschen. Ihr Sensor verschwindet nach dem nächsten Zyklus oder beim nächsten Start der App, weil die Kommandozeile die laufende App nicht weckt. Frühere Backups enthalten sie weiterhin.
+`person list` shows `HA user <ID>` or `no HA user` under each person. Delete every person whose ID no longer belongs to an existing HA user with `person delete` and their number. Their sensor disappears after the next cycle or at the next start of the app, because the command line does not wake the running app. Earlier backups still contain them.
 
-### Wie weit „nur für den eigenen HA-Nutzer sichtbar“ reicht
+### How far "visible only to the own HA user" goes
 
-Innerhalb der Seite sieht und ändert jeder HA-Nutzer nur seine eigenen Personen; eine fremde Person verhält sich wie eine, die es nicht gibt. Darüber hinaus schützt das nicht:
+Inside the panel, every HA user sees and changes only their own people. A person of someone else behaves like one that does not exist. Beyond that, this gives no protection:
 
-- **Sensoren** sieht jeder HA-Nutzer. Jede Person hat einen Sensor mit ihrem Namen und ihren Zahlen, auch die Personen anderer Nutzer und Personen ohne HA-Nutzer. So ist es gewollt: Im Haushalt soll jeder den Stand jeder Person sehen. Mail-Adressen, Regionen, Broker-Namen und HA-Nutzer zeigt kein Sensor.
+- **Sensors** are visible to every HA user. Every person has a sensor with their name and their numbers, including other users' people and people without an HA user. This is intended: in the household, everyone should see the status of every person. No sensor shows mail addresses, regions, broker names or HA users.
 
-- **HA-Administratoren** kommen über ein Terminal mit der Kommandozeile und über Backups an alle Personen.
-- **Backups** enthalten die Datenbank mit allen Personen aller Nutzer.
-- **Jedes Skript auf dem Origin von Home Assistant**, etwa eine andere Ingress-App oder eine eigene Karte (Custom Card) im Dashboard, kann die Seite im Namen des gerade angemeldeten Nutzers aufrufen und dessen Personen lesen und ändern.
+- **HA administrators** reach all people through a terminal with the command line and through backups.
+- **Backups** contain the database with all people of all users.
+- **Any script on the origin of Home Assistant**, such as another Ingress app or a custom card on the dashboard, can call the panel in the name of the currently logged-in user and read and change that user's people.
 
-## Sensoren in Home Assistant
+## Sensors in Home Assistant
 
-Die App legt in Home Assistant zwei Arten von Sensoren an und hält sie aktuell. Jeder HA-Nutzer sieht alle davon.
+The app creates two kinds of sensors in Home Assistant and keeps them up to date. Every HA user sees all of them.
 
-### Ein Sensor pro Person
+### One sensor per person
 
-- **Entität:** `sensor.databroker_shield_person_<Schlüssel>`. Der Schlüssel ist eine zufällige Folge aus 12 Zeichen pro Person. Er bleibt beim Umbenennen gleich, und keine spätere Person bekommt den Schlüssel einer gelöschten.
-- **Name:** `<Name>: zutreffende Broker`, etwa „Erika Muster: zutreffende Broker“. Steuerzeichen fallen weg, der Name wird nach 120 Zeichen abgeschnitten.
-- **Zustand:** die Zahl der Broker auf der Broker-Liste, die für die Regionen der Person im Erstausbau (EU und USA) gelten, Einheit `Broker`. Ohne solche Region oder vor dem ersten Sync ist sie 0. Die Zahl sagt, welche Broker in Frage kommen, **nicht**, dass sie Daten der Person haben. Einen Nachweis pro Person gibt es in dieser Version nicht. Eine spätere Version ergänzt den Stand der Anträge (angeschrieben, geantwortet, gelöscht).
-- **Attribut `drafts`:** die Zahl der Antrags-Entwürfe der Person. Weil es einen Entwurf pro Broker und Gesetz gibt, kann sie größer sein als der Zustand, etwa bei einer Person in der EU und in einem US-Bundesstaat.
+- **Entity:** `sensor.databroker_shield_person_<key>`. The key is a random sequence of 12 characters per person. It stays the same when the person is renamed, and no later person gets the key of a deleted one.
+- **Name:** `<Name>: zutreffende Broker` (applicable brokers), for example "Erika Muster: zutreffende Broker". Control characters are dropped, and the name is cut off after 120 characters.
+- **State:** the number of brokers on the broker list that apply to the person's regions in the first rollout (EU and USA), unit `Broker` (brokers). Without such a region, or before the first sync, it is 0. The number says which brokers come into question, **not** that they hold the person's data. There is no per-person evidence in this version. A later version adds the status of the requests (written to, answered, deleted).
+- **Attribute `drafts`:** the number of request drafts of the person. Because there is one draft per broker and law, it can be larger than the state, for example for a person in the EU and in a US state.
 
-### Der Sensor des Arbeitspostfachs
+### The work mailbox sensor
 
-- **Entität:** `sensor.databroker_shield_work_mailbox`, Name `Arbeits-Postfach: Broker mit Nachweis`.
-- **Zustand:** die Zahl der Broker mit Nachweis für die Adresse des Arbeitspostfachs, Einheit `Broker`, auch Broker, die Upstream nicht mehr führt. `unknown`, solange kein Postfach eingerichtet ist oder seit dem Start der App noch kein Scan fertig ist. Nach einem Neustart der App steht er also auf `unknown`, bis der erste Scan dieses Laufs fertig ist. Scheitert ein späterer Scan, bleibt die Zahl stehen. Der Sensor hat Langzeitstatistiken (`state_class: measurement`), die Personen-Sensoren nicht, damit von einer gelöschten Person keine Statistik übrig bleibt.
-- **Attribute** nach dem ersten Zyklus seit dem Start der App, vorher fehlen sie:
-  - `last_cycle`: Beginn des letzten Zyklus in UTC;
-  - `sync`: `ok` oder `failed`;
-  - `scan`: `done` (Scan lief), `skipped` (kein Postfach eingerichtet), `waiting` (noch keine Broker-Liste) oder `failed`.
+- **Entity:** `sensor.databroker_shield_work_mailbox`, name `Arbeits-Postfach: Broker mit Nachweis` (work mailbox: brokers with evidence).
+- **State:** the number of brokers with evidence for the address of the work mailbox, unit `Broker` (brokers), including brokers that upstream no longer carries. `unknown` as long as no mailbox is set up or no scan has finished since the app started. After a restart of the app it is therefore `unknown` until the first scan of this run is finished. If a later scan fails, the number stays. The sensor has long-term statistics (`state_class: measurement`), the person sensors do not, so that no statistics are left over from a deleted person.
+- **Attributes** after the first cycle since the app started, missing before that:
+  - `last_cycle`: start of the last cycle in UTC;
+  - `sync`: `ok` or `failed`;
+  - `scan`: `done` (scan ran), `skipped` (no mailbox set up), `waiting` (no broker list yet) or `failed`.
 
-  Den Grund eines Fehlers zeigt der Statusblock im Log, nie der Sensor.
+  The reason for a failure is shown by the status block in the log, never by the sensor.
 
-### Wann sich die Sensoren ändern
+### When the sensors change
 
-- Eine Änderung auf der Seite, etwa eine neue Region oder neue Entwürfe, steht nach wenigen Sekunden im Sensor; das Ergebnis eines Zyklus direkt nach dem Zyklus.
-- Wird eine Person auf der Seite gelöscht, verschwindet ihr Sensor nach wenigen Sekunden. Nach `person delete` auf der Kommandozeile verschwindet er nach dem nächsten Zyklus, nach einem Löschen bei gestoppter App beim nächsten Start.
-- Lehnt Home Assistant das Löschen ab (`rejected HTTP <Status>`, etwa 405, wenn der Supervisor das Löschen nicht weiterreicht), setzt die App den Sensor stattdessen auf `unavailable` und seinen Namen auf „Databroker Shield: entfernte Person“. Der Sensor einer gelöschten Person zeigt dann bis zum nächsten HA-Neustart „Nicht verfügbar“, ihr Name steht aber nicht mehr darin. Nach dem Neustart ist er weg.
-- Nimmt Home Assistant einen einzelnen Sensor nicht an oder lässt sich ein Sensor nicht löschen, laufen die anderen Sensoren und die Benachrichtigungen trotzdem weiter. Die App versucht es alle 30 Sekunden wieder und schreibt dazu eine Zeile ins Log (siehe unten).
-- Wird eine Person umbenannt, bekommt ihr Sensor sofort den neuen Namen. Den Verlauf mit dem alten Namen behält Home Assistant trotzdem, sichtbar für alle HA-Nutzer, bis er nach der Aufbewahrungszeit des Recorders gelöscht wird. Das gilt auch für den Verlauf einer gelöschten Person. Ein Administrator kann ihn früher mit der Aktion `recorder.purge_entities` und der Entität des Sensors entfernen.
-- Nach einem Neustart von Home Assistant sind die Sensoren zunächst weg und spätestens eine Minute, nachdem Home Assistant wieder antwortet, wieder da. Die App prüft das alle 30 Sekunden.
-- Die Sensoren sind reine Zustände ohne eindeutige ID. Name, Symbol und Bereich lassen sich deshalb in Home Assistant nicht bearbeiten.
+- A change on the panel, such as a new region or new drafts, shows in the sensor after a few seconds. The result of a cycle shows right after the cycle.
+- If a person is deleted on the panel, their sensor disappears after a few seconds. After `person delete` on the command line it disappears after the next cycle, and after a deletion while the app is stopped, at the next start.
+- If Home Assistant rejects the deletion (`rejected HTTP <status>`, for example 405 when the Supervisor does not pass the deletion on), the app instead sets the sensor to `unavailable` and its name to "Databroker Shield: entfernte Person" (removed person). The sensor of a deleted person then shows "Nicht verfügbar" (unavailable) until the next HA restart, but their name is no longer in it. After the restart it is gone.
+- If Home Assistant does not accept a single sensor or a sensor cannot be deleted, the other sensors and the notifications keep working. The app tries again every 30 seconds and writes a line to the log for it (see below).
+- If a person is renamed, their sensor gets the new name immediately. Home Assistant still keeps the history under the old name, visible to all HA users, until it is deleted after the recorder's retention time. This also applies to the history of a deleted person. An administrator can remove it earlier with the action `recorder.purge_entities` and the sensor's entity.
+- After a restart of Home Assistant the sensors are gone at first and are back at the latest one minute after Home Assistant answers again. The app checks this every 30 seconds.
+- The sensors are plain states without a unique ID. Name, icon and area therefore cannot be edited in Home Assistant.
 
-### Sensoren im Dashboard
+### Sensors on the dashboard
 
-Standard-Karten zeigen nur den Zustand. Eine Kachel-Karte zeigt mit `state_content` auch die Entwürfe. Pro Person eine Karte mit diesem YAML anlegen und die Entität ersetzen; im Karten-Editor findet die Suche den Sensor über den Namen der Person:
+Standard cards show only the state. A tile card also shows the drafts with `state_content`. Create one card per person with this YAML and replace the entity. In the card editor, the search finds the sensor by the person's name:
 
 ```yaml
 type: tile
@@ -225,7 +225,7 @@ state_content:
   - drafts
 ```
 
-Für das Arbeitspostfach:
+For the work mailbox:
 
 ```yaml
 type: tile
@@ -236,125 +236,125 @@ state_content:
   - last_cycle
 ```
 
-Eine Karte, die die Seite der App öffnet, steht oben unter „Die Seite vom Dashboard aus öffnen“.
+A card that opens the app's panel is above, under "Opening the panel from the dashboard".
 
-## Benachrichtigungen
+## Notifications
 
-Mit der Option `notify_entity` meldet die App, wenn ein Zyklus einen Nachweis für einen Broker findet, der für das Arbeitspostfach oder für eine Person noch nie gemeldet wurde.
+With the option `notify_entity`, the app reports when a cycle finds evidence for a broker that has never been reported for the work mailbox or for a person.
 
-**Die Notify-Entität finden:** Die Companion-App legt für jedes Telefon eine Notify-Entität an. Unter **Entwicklerwerkzeuge > Zustände** nach `notify.` filtern und die Entität des Telefons kopieren, etwa `notify.mobile_app_` und der Name des Telefons. Sie muss dort als Zustand stehen; eine Aktion gleichen Namens reicht nicht. Die Option im Tab **Konfiguration** eintragen, speichern und die App neu starten. Erlaubt sind nur `notify.` und danach Kleinbuchstaben, Ziffern und `_`.
+**Finding the notify entity:** The Companion app creates a notify entity for every phone. Under **Developer tools > States**, filter for `notify.` and copy the phone's entity, for example `notify.mobile_app_` followed by the name of the phone. It must be listed there as a state. An action of the same name is not enough. Enter the option in the **Configuration** tab, save it and restart the app. Only `notify.` followed by lowercase letters, digits and `_` is allowed.
 
-**Was gemeldet wird:** höchstens eine Benachrichtigung pro Zyklus, mit dem Titel `Databroker Shield` und einer Zeile für das Arbeitspostfach und je Person mit der Zahl der neuen Broker, etwa:
+**What is reported:** at most one notification per cycle, with the title `Databroker Shield` and one line for the work mailbox and one per person with the number of new brokers, for example:
 
 ```text
 Arbeits-Postfach: 2 neue Broker
 ```
 
-Eine Person stünde mit ihrem Namen da, etwa „Erika Muster: 1 neuer Broker“. Broker-Namen, Mail-Adressen und Regionen stehen nie in einer Benachrichtigung. In dieser Version betrifft jede Benachrichtigung das Arbeitspostfach und ist nur zur Information; es ist nichts zu tun. Zeilen für Personen kommen erst, wenn es Nachweise pro Person gibt; diese Version sammelt Nachweise nur für das Arbeitspostfach.
+(Work mailbox: 2 new brokers.) A person would appear with their name, for example "Erika Muster: 1 neuer Broker" (1 new broker). Broker names, mail addresses and regions never appear in a notification. In this version every notification concerns the work mailbox and is for information only. There is nothing to do. Lines for people come only once there is evidence per person. This version collects evidence only for the work mailbox.
 
-**Nie doppelt:**
+**Never twice:**
 
-- Was gemeldet wurde, wird nie wieder gemeldet, auch nicht nach einem Neustart der App.
-- Nachweise aus der Zeit vor Version 0.3.0 gelten als gemeldet; das Update meldet nichts.
-- Ohne `notify_entity` meldet die App nichts, und die Sensoren arbeiten wie gewohnt. Wird die Option später gesetzt, fasst die erste Benachrichtigung alles zusammen, was seit dem Update gefunden wurde.
+- What has been reported is never reported again, not even after a restart of the app.
+- Evidence from before version 0.3.0 counts as reported. The update reports nothing.
+- Without `notify_entity`, the app reports nothing, and the sensors work as usual. If the option is set later, the first notification summarises everything found since the update.
 
-**Wenn es nicht klappt:**
+**If it does not work:**
 
-- Scheitert eine Benachrichtigung, schreibt die App `ha: notification failed (<Ergebnis>); it is tried again after the next cycle` ins Log. Sie geht nicht verloren: Die App versucht es nach dem nächsten Zyklus wieder, oder sobald Home Assistant nach einem Ausfall wieder antwortet.
-- Gibt es die Entität nicht oder ist sie `unavailable`, wartet die Benachrichtigung, und im Log steht `ha: notify entity not found or unavailable; notifications wait`. Die Zeile erscheint nur, wenn etwas zu melden ist. Die App prüft die Entität erst nach dem nächsten Zyklus oder wenn Home Assistant wieder antwortet. Nach dem Korrigieren der Option die App neu starten: Der Neustart führt einen Zyklus aus, und mit ihm kommt die wartende Benachrichtigung.
-- Eine Benachrichtigung, die Home Assistant angenommen hat, gilt als gesendet, auch wenn das Telefon sie über das WLAN zu Hause nicht anzeigt.
+- If a notification fails, the app writes `ha: notification failed (<result>); it is tried again after the next cycle` to the log. It is not lost. The app tries again after the next cycle, or as soon as Home Assistant answers again after an outage.
+- If the entity does not exist or is `unavailable`, the notification waits, and the log shows `ha: notify entity not found or unavailable; notifications wait`. The line appears only if there is something to report. The app checks the entity only after the next cycle or when Home Assistant answers again. After correcting the option, restart the app. The restart runs a cycle, and the waiting notification comes with it.
+- A notification that Home Assistant has accepted counts as sent, even if the phone does not show it because of the home Wi-Fi.
 
-## Zugriff auf Home Assistant
+## Access to Home Assistant
 
-Für Sensoren und Benachrichtigungen hat die App in `config.yaml` die Berechtigung `homeassistant_api`. **Diese Berechtigung gibt der App Administrator-Zugriff auf Home Assistant.** Die App nutzt ihn nur, um ihre eigenen Sensoren zu schreiben, zu lesen und zu löschen, beim Start einmal die Liste aller Zustände zu lesen (um Sensoren gelöschter Personen zu entfernen), den Zustand der Notify-Entität zu lesen und `notify.send_message` aufzurufen. Die Seite in der Seitenleiste spricht nie mit Home Assistant und kennt den Zugangsschlüssel nicht. Die Sicherheitsstufe bleibt 8.
+For sensors and notifications, the app has the permission `homeassistant_api` in `config.yaml`. **This permission gives the app administrator access to Home Assistant.** The app uses it only to write, read and delete its own sensors, to read the list of all states once at start (to remove sensors of deleted people), to read the state of the notify entity and to call `notify.send_message`. The sidebar panel never talks to Home Assistant and does not know the access token. The security rating stays at 8.
 
-Den Zugangsschlüssel (`SUPERVISOR_TOKEN`) gibt der Supervisor der App beim Start. Die App liest ihn einmal und schreibt ihn nie ins Log, in die Datenbank, in einen Sensor, eine Benachrichtigung oder eine Seite. Auch das App-Passwort des Postfachs geht nie an Home Assistant.
+The Supervisor gives the app the access token (`SUPERVISOR_TOKEN`) at start. The app reads it once and never writes it to the log, the database, a sensor, a notification or a page. The mailbox app password also never goes to Home Assistant.
 
-### Zeilen im Log
+### Lines in the log
 
-Diese Zeilen schreibt die App nur, wenn sich etwas ändert, nie eine pro Versuch. Keine nennt eine Person, einen Broker, einen Sensor oder das Postfach.
+The app writes these lines only when something changes, never one per attempt. None of them names a person, a broker, a sensor or the mailbox.
 
-| Zeile | Bedeutung |
+| Line | Meaning |
 |---|---|
-| `ha: no SUPERVISOR_TOKEN; sensors and notifications are off` | Der Supervisor hat keinen Zugangsschlüssel gegeben, etwa beim Start außerhalb von Home Assistant. Ohne ihn gibt es keine Sensoren und keine Benachrichtigungen; Zyklen und Seite laufen weiter. |
-| `ha: Home Assistant does not answer (<Ergebnis>); sensors follow when it does` | Home Assistant antwortet nicht, etwa während eines Neustarts. Die App versucht es weiter und bringt die Sensoren zurück, sobald es wieder antwortet. |
-| `ha: Home Assistant answers again` | Home Assistant antwortet wieder. Wartende Benachrichtigungen gehen jetzt raus. |
-| `ha: token refused (HTTP <Status>)` | Home Assistant lehnt den Zugangsschlüssel der App ab (401 oder 403). Die App neu starten; bleibt die Zeile, bitte melden. |
-| `ha: could not update a sensor (<Ergebnis>)` | Home Assistant hat den Zustand eines Sensors nicht angenommen. Die anderen Sensoren und die Benachrichtigungen laufen weiter; die App versucht es alle 30 Sekunden wieder. |
-| `ha: could not remove a sensor (<Ergebnis>)` | Home Assistant hat den Sensor einer gelöschten Person nicht gelöscht. Bei `rejected HTTP <Status>` setzt die App ihn stattdessen auf `unavailable` ohne Namen; er verschwindet beim nächsten HA-Neustart (siehe „Wann sich die Sensoren ändern“). Sonst versucht sie es alle 30 Sekunden wieder. Der Rest läuft weiter. |
-| `ha: could not list the sensors (<Ergebnis>)` | Beim Start konnte die App die Liste der Zustände nicht lesen, etwa weil sie größer als 16 MiB ist. Sensoren von Personen, die bei gestoppter App gelöscht wurden, bleiben dann vorerst stehen; die App fragt bei der nächsten Änderung oder dem nächsten Zyklus wieder. Alles andere läuft weiter. |
-| `ha: notification failed (<Ergebnis>); it is tried again after the next cycle` | Siehe „Benachrichtigungen“ oben. |
-| `ha: notify entity not found or unavailable; notifications wait` | Siehe „Benachrichtigungen“ oben; `notify_entity` prüfen. |
-| `ha: unexpected <Klasse>` | Ein Fehler, den der Code nicht erwartet. Gezeigt wird nur der Typ. Die App versucht es beim nächsten Durchgang wieder. Bitte mit der Zeile melden. |
+| `ha: no SUPERVISOR_TOKEN; sensors and notifications are off` | The Supervisor gave no access token, for example when started outside Home Assistant. Without it there are no sensors and no notifications. Cycles and panel keep running. |
+| `ha: Home Assistant does not answer (<result>); sensors follow when it does` | Home Assistant does not answer, for example during a restart. The app keeps trying and brings the sensors back as soon as it answers again. |
+| `ha: Home Assistant answers again` | Home Assistant answers again. Waiting notifications go out now. |
+| `ha: token refused (HTTP <status>)` | Home Assistant refuses the app's access token (401 or 403). Restart the app. If the line stays, please report it. |
+| `ha: could not update a sensor (<result>)` | Home Assistant did not accept the state of a sensor. The other sensors and the notifications keep working. The app tries again every 30 seconds. |
+| `ha: could not remove a sensor (<result>)` | Home Assistant did not delete the sensor of a deleted person. On `rejected HTTP <status>`, the app instead sets it to `unavailable` without a name. It disappears at the next HA restart (see "When the sensors change"). Otherwise it tries again every 30 seconds. The rest keeps running. |
+| `ha: could not list the sensors (<result>)` | At start, the app could not read the list of states, for example because it is larger than 16 MiB. Sensors of people deleted while the app was stopped then stay for now. The app asks again at the next change or the next cycle. Everything else keeps running. |
+| `ha: notification failed (<result>); it is tried again after the next cycle` | See "Notifications" above. |
+| `ha: notify entity not found or unavailable; notifications wait` | See "Notifications" above. Check `notify_entity`. |
+| `ha: unexpected <class>` | An error the code does not expect. Only the type is shown. The app tries again on the next pass. Please report it with the line. |
 
-`<Ergebnis>` ist eine feste Angabe ohne Inhalt der Antwort: `unavailable` (keine Verbindung), `unavailable HTTP 502` oder `unavailable HTTP 503` (Home Assistant startet gerade), `refused HTTP <Status>` (Zugangsschlüssel abgelehnt), `rejected HTTP <Status>` (Anfrage abgelehnt), `failed HTTP <Status>` (Fehler in Home Assistant), `not found` oder `unexpected <Klasse>`.
+`<result>` is a fixed value without any content of the answer: `unavailable` (no connection), `unavailable HTTP 502` or `unavailable HTTP 503` (Home Assistant is starting), `refused HTTP <status>` (access token refused), `rejected HTTP <status>` (request rejected), `failed HTTP <status>` (error in Home Assistant), `not found` or `unexpected <class>`.
 
-## Fehlermeldungen
+## Error messages
 
-### Die App startet nicht
+### The app does not start
 
-Diese Fehler stoppen die App mit genau einer Zeile und einem Exit-Code ungleich 0; Home Assistant zeigt sie als gestoppt. Den Wert einer Option zeigt keine Meldung, nur ihren Namen und die Regel.
+These errors stop the app with exactly one line and an exit code other than 0. Home Assistant shows it as stopped. No message shows the value of an option, only its name and the rule.
 
-| Zeile | Ursache |
+| Line | Cause |
 |---|---|
-| `error: cannot read options file /data/options.json: …` | Die Optionsdatei fehlt oder ist nicht lesbar; die App neu installieren. |
-| `error: options file /data/options.json: interval_hours must be a whole number from 1 to 168` | Intervall außerhalb 1 bis 168. |
-| `error: options file /data/options.json: upstream_repo must have the form owner/name` | Repository nicht in der Form `besitzer/name`. |
-| `error: options file /data/options.json: upstream_ref may contain only letters, digits, '.', '_', '-' and '/'` | Branch, Tag oder Commit mit unzulässigen Zeichen. |
-| `error: options file /data/options.json: mailbox_user is required` (ebenso `mailbox_host`, `mailbox_password`) | Ein Postfach-Feld ist gesetzt, ein nötiges anderes fehlt. |
-| `error: options file /data/options.json: mailbox_host must be a host name without spaces` | Der Servername enthält ein Leerzeichen oder Steuerzeichen. |
-| `error: options file /data/options.json: mailbox_user may contain only printable ASCII characters without spaces` | Der Benutzername enthält Leerzeichen oder Umlaute. |
-| `error: options file /data/options.json: mailbox_password may contain only printable ASCII characters without spaces; enter a Gmail app password without the spaces Google displays` | Das Passwort enthält Leerzeichen oder Umlaute; meist das Gmail-App-Passwort mit Leerzeichen kopiert. |
-| `error: options file /data/options.json: mailbox_address is required when mailbox_user is no email address` | Benutzername ist keine Mailadresse; `mailbox_address` setzen. |
-| `error: options file /data/options.json: mailbox_address must be an email address` | `mailbox_address` ist keine Mailadresse. |
-| `error: options file /data/options.json: notify_entity must be empty or a notify entity with only lowercase letters, digits and _ after the dot` | `notify_entity` beginnt nicht mit `notify.` oder enthält danach Großbuchstaben, Leerzeichen oder andere Zeichen. |
-| `error: database schema version … is newer than this app supports (…); update the app` | Die Datenbank stammt von einer neueren Version der App, etwa nach dem Zurückspielen eines Backups in eine ältere Version. Die App aktualisieren. |
-| `error: the panel cannot listen on 0.0.0.0:8099: …` | Die Seite kann Port 8099 im Container nicht öffnen, etwa weil AppArmor es verbietet. Siehe den Abschnitt zu AppArmor in der Installationsanleitung. |
-| `error: unexpected <Klasse>; the app stops` | Ein Fehler, den der Code nicht erwartet. Gezeigt wird nur der Typ, weil sein Text ein Geheimnis enthalten könnte. Bitte mit der Zeile melden. |
+| `error: cannot read options file /data/options.json: …` | The options file is missing or unreadable. Reinstall the app. |
+| `error: options file /data/options.json: interval_hours must be a whole number from 1 to 168` | Interval outside 1 to 168. |
+| `error: options file /data/options.json: upstream_repo must have the form owner/name` | Repository not in the form `owner/name`. |
+| `error: options file /data/options.json: upstream_ref may contain only letters, digits, '.', '_', '-' and '/'` | Branch, tag or commit with invalid characters. |
+| `error: options file /data/options.json: mailbox_user is required` (likewise `mailbox_host`, `mailbox_password`) | One mailbox field is set, and another required one is missing. |
+| `error: options file /data/options.json: mailbox_host must be a host name without spaces` | The server name contains a space or control character. |
+| `error: options file /data/options.json: mailbox_user may contain only printable ASCII characters without spaces` | The user name contains spaces or umlauts. |
+| `error: options file /data/options.json: mailbox_password may contain only printable ASCII characters without spaces; enter a Gmail app password without the spaces Google displays` | The password contains spaces or umlauts. Usually the Gmail app password was copied with its spaces. |
+| `error: options file /data/options.json: mailbox_address is required when mailbox_user is no email address` | The user name is not a mail address. Set `mailbox_address`. |
+| `error: options file /data/options.json: mailbox_address must be an email address` | `mailbox_address` is not a mail address. |
+| `error: options file /data/options.json: notify_entity must be empty or a notify entity with only lowercase letters, digits and _ after the dot` | `notify_entity` does not start with `notify.` or contains uppercase letters, spaces or other characters after it. |
+| `error: database schema version … is newer than this app supports (…); update the app` | The database comes from a newer version of the app, for example after restoring a backup into an older version. Update the app. |
+| `error: the panel cannot listen on 0.0.0.0:8099: …` | The panel cannot open port 8099 in the container, for example because AppArmor forbids it. See the AppArmor section in the installation guide. |
+| `error: unexpected <class>; the app stops` | An error the code does not expect. Only the type is shown, because its text could contain a secret. Please report it with the line. |
 
-### Ein Schritt scheitert, die App läuft weiter
+### A step fails, the app keeps running
 
 Sync:
 
-| Zeile | Ursache |
+| Line | Cause |
 |---|---|
-| `Sync failed: request to https://api.github.com/… failed: …` | GitHub nicht erreichbar: kein Internet, DNS- oder TLS-Problem. |
-| `Sync failed: request to … failed: HTTP 403 (Retry-After: …)` oder `HTTP 429` | GitHub begrenzt die Anfragen; der nächste Zyklus versucht es wieder. |
-| `Sync failed: request to … failed: HTTP 404` | Repository, Branch oder Datei gibt es nicht; `upstream_repo` und `upstream_ref` prüfen. |
-| `Sync failed: GitHub did not return a commit SHA: …` | GitHub hat für `upstream_ref` keinen Commit geliefert. |
-| `Sync failed: response from … exceeds 10485760 bytes` | Eine Upstream-Datei ist größer als 10 MB und wird abgelehnt. |
-| `Sync failed: brokers.json is not valid JSON: …` (ebenso andere Dateien und `laws.py …`) | Upstream hat eine kaputte oder unerwartete Datei. Nichts wird übernommen; die gespeicherte Liste bleibt. |
+| `Sync failed: request to https://api.github.com/… failed: …` | GitHub not reachable: no internet, DNS or TLS problem. |
+| `Sync failed: request to … failed: HTTP 403 (Retry-After: …)` or `HTTP 429` | GitHub is rate-limiting requests. The next cycle tries again. |
+| `Sync failed: request to … failed: HTTP 404` | The repository, branch or file does not exist. Check `upstream_repo` and `upstream_ref`. |
+| `Sync failed: GitHub did not return a commit SHA: …` | GitHub returned no commit for `upstream_ref`. |
+| `Sync failed: response from … exceeds 10485760 bytes` | An upstream file is larger than 10 MB and is rejected. |
+| `Sync failed: brokers.json is not valid JSON: …` (likewise other files and `laws.py …`) | Upstream has a broken or unexpected file. Nothing is applied. The stored list stays. |
 
 Scan:
 
-| Zeile | Ursache |
+| Line | Cause |
 |---|---|
-| `Scan failed: could not connect to the mail server` | Server oder Port falsch, oder keine Verbindung. |
-| `Scan failed: TLS check of the mail server failed` | Das Zertifikat des Servers passt nicht zum Hostnamen oder ist nicht vertrauenswürdig. |
-| `Scan failed: login refused by the mail server` | Benutzer oder App-Passwort falsch oder widerrufen. Die App versucht es jeden Zyklus erneut, höchstens einmal pro Stunde. |
-| `Scan failed: connection to the mail server was lost` | Die Verbindung brach ab; was bis dahin gelesen war, ist gespeichert. |
-| `Scan failed: the mail server sent an unexpected answer` | Der Server antwortete anders als erwartet. |
+| `Scan failed: could not connect to the mail server` | Server or port wrong, or no connection. |
+| `Scan failed: TLS check of the mail server failed` | The server's certificate does not match the host name or is not trusted. |
+| `Scan failed: login refused by the mail server` | User or app password wrong or revoked. The app tries again every cycle, at most once per hour. |
+| `Scan failed: connection to the mail server was lost` | The connection dropped. What had been read until then is stored. |
+| `Scan failed: the mail server sent an unexpected answer` | The server answered differently than expected. |
 
-Beide Schritte:
+Both steps:
 
-| Zeile | Ursache |
+| Line | Cause |
 |---|---|
-| `Sync failed: unable to open database file` und `Scan failed: unable to open database file` (ebenso andere SQLite-Meldungen wie `database is locked`) | Die Datenbank in `/data` ist nicht nutzbar. |
-| `Sync failed: unexpected <Klasse>` oder `Scan failed: unexpected <Klasse>` | Ein unerwarteter Fehler in diesem Schritt; nur sein Typ wird gezeigt. Die App läuft weiter. Bitte mit der Zeile melden. |
+| `Sync failed: unable to open database file` and `Scan failed: unable to open database file` (likewise other SQLite messages such as `database is locked`) | The database in `/data` is not usable. |
+| `Sync failed: unexpected <class>` or `Scan failed: unexpected <class>` | An unexpected error in this step. Only its type is shown. The app keeps running. Please report it with the line. |
 
-## Von Hand im Container
+## By hand in the container
 
-Für Abfragen von Hand, etwa `evidence list`, braucht die Kommandozeile den Pfad der Datenbank, sonst legt sie eine neue an:
+For manual queries, such as `evidence list`, the command line needs the path of the database. Otherwise it creates a new one:
 
 ```sh
 python3 -m databroker_shield --db /data/databroker-shield.sqlite3 evidence list
 ```
 
-## Wo das App-Passwort sonst sichtbar ist
+## Where else the app password is visible
 
-Das Passwort steht nur in den App-Optionen, nie in der Datenbank oder im Log. Sichtbar ist es trotzdem:
+The password is only in the app options, never in the database or the log. It is visible anyway:
 
-- im Tab **Konfiguration**, wenn er im YAML-Modus geöffnet wird, und über die Supervisor-API, also für jeden HA-Administrator;
-- in jedem Backup, das die App enthält, im Klartext, wenn das Backup unverschlüsselt ist.
+- in the **Configuration** tab when it is opened in YAML mode, and through the Supervisor API, so for every HA administrator;
+- in plain text in every backup that contains the app, if the backup is unencrypted.
 
-Deshalb: ein eigenes Postfach nur für Broker-Post verwenden, ein App-Passwort statt des Hauptpassworts, Backups verschlüsselt anlegen und den Backup-Schlüssel im Passwortmanager ablegen. Verlässt ein Backup das Haus unverschlüsselt, das App-Passwort im Google-Konto widerrufen und ein neues eintragen.
+Therefore: use a dedicated mailbox only for broker mail, an app password instead of the main password, create backups encrypted and keep the backup key in a password manager. If a backup leaves the house unencrypted, revoke the app password in the Google account and enter a new one.

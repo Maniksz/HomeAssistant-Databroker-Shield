@@ -28,15 +28,15 @@
   </g>
   <g font-family="-apple-system, 'Helvetica Neue', Arial, sans-serif">
     <text x="420" y="168" font-size="64" font-weight="800" fill="#ffffff">Databroker Shield</text>
-    <text x="422" y="222" font-size="27" fill="#cfd8dc">Wer handelt mit deinen Daten? Finde es heraus –</text>
-    <text x="422" y="258" font-size="27" fill="#cfd8dc">und verlange Auskunft und Löschung. Direkt aus Home Assistant.</text>
+    <text x="422" y="222" font-size="27" fill="#cfd8dc">Who is trading your personal data? Find out –</text>
+    <text x="422" y="258" font-size="27" fill="#cfd8dc">then demand access and erasure. Right from Home Assistant.</text>
     <g font-size="18" font-weight="600">
       <rect x="422" y="292" width="196" height="38" rx="19" fill="#03a9f4" fill-opacity=".18" stroke="#29b6f6" stroke-opacity=".6"/>
       <text x="520" y="317" text-anchor="middle" fill="#81d4fa">Home Assistant App</text>
       <rect x="632" y="292" width="164" height="38" rx="19" fill="#03a9f4" fill-opacity=".18" stroke="#29b6f6" stroke-opacity=".6"/>
-      <text x="714" y="317" text-anchor="middle" fill="#81d4fa">DSGVO · CCPA</text>
+      <text x="714" y="317" text-anchor="middle" fill="#81d4fa">GDPR · CCPA</text>
       <rect x="810" y="292" width="284" height="38" rx="19" fill="#03a9f4" fill-opacity=".18" stroke="#29b6f6" stroke-opacity=".6"/>
-      <text x="952" y="317" text-anchor="middle" fill="#81d4fa">900+ Datenbroker · EU + US</text>
+      <text x="952" y="317" text-anchor="middle" fill="#81d4fa">900+ data brokers · EU + US</text>
     </g>
   </g>
 </svg>

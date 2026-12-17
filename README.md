@@ -1,49 +1,70 @@
 <p align="center">
-  <img src="docs/images/banner.png" alt="Databroker Shield: Wer handelt mit deinen Daten? Finde es heraus und verlange Auskunft und Löschung, direkt aus Home Assistant." width="100%">
+  <img src="docs/images/banner.png" alt="Databroker Shield: Who is trading your personal data? Find out, then demand access and erasure, right from Home Assistant." width="100%">
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Home%20Assistant-App-18BCF2?logo=homeassistant&logoColor=white" alt="Home Assistant App">
-  <img src="https://img.shields.io/badge/dynamic/yaml?url=https%3A%2F%2Fraw.githubusercontent.com%2FManiksz%2FHomeAssistant-Databroker-Shield%2Fmain%2Fdatabroker_shield%2Fconfig.yaml&query=%24.version&label=Version&color=0277bd" alt="Version">
-  <img src="https://img.shields.io/badge/Lizenz-MIT-blue" alt="Lizenz: MIT">
-  <img src="https://img.shields.io/badge/100%25-lokal-2e7d32" alt="100 % lokal">
+  <img src="https://img.shields.io/badge/dynamic/yaml?url=https%3A%2F%2Fraw.githubusercontent.com%2FManiksz%2FHomeAssistant-Databroker-Shield%2Fmain%2Fdatabroker_shield%2Fconfig.yaml&query=%24.version&label=version&color=0277bd" alt="Version">
+  <img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT">
+  <img src="https://img.shields.io/badge/100%25-local-2e7d32" alt="100% local">
   <img src="https://img.shields.io/badge/Python-3.14-3776AB?logo=python&logoColor=white" alt="Python 3.14">
 </p>
 
 <p align="center">
   <a href="https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2FManiksz%2FHomeAssistant-Databroker-Shield">
-    <img src="https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg" alt="Repository zu Home Assistant hinzufügen">
+    <img src="https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg" alt="Add repository to Home Assistant">
   </a>
 </p>
 
-Hunderte Datenbroker sammeln Namen, Mailadressen, Anschriften und Telefonnummern und verkaufen sie weiter. DSGVO und US-Gesetze wie der CCPA geben dir das Recht auf Auskunft und Löschung, aber nur Broker für Broker, Antrag für Antrag. **Databroker Shield** nimmt dir diese Arbeit ab: für dich, deine Familie und Freunde, lokal in deinem Home Assistant, ohne Cloud-Abo.
+Hundreds of data brokers collect names, email addresses, postal addresses and phone numbers, and sell them on. The GDPR and US laws such as the CCPA give you the right to access and erasure, but only one broker and one request at a time. **Databroker Shield** does that work for you, your family and your friends. It runs locally in your Home Assistant, with no cloud subscription.
 
-## Was die App kann
+## What it does
 
-- ✅ **Brokerliste immer aktuell:** Sie gleicht täglich über 900 aktive Datenbroker für die EU und die USA ab.
-- ✅ **Nachweise sammeln:** Sie liest ein eigenes Arbeitspostfach mit, aber nur Absender und Datum, nie den Inhalt.
-- ✅ **Personen verwalten:** Das geht in der HA-Seitenleiste. Jeder HA-Nutzer sieht nur seine eigenen Personen.
-- ✅ **Sensoren und Benachrichtigungen:** Pro Person gibt es einen Sensor, und neue Funde kommen als Meldung aufs Telefon.
-- 🚧 **Anträge versenden und Antworten verfolgen:** Daran wird gerade gearbeitet.
+<table>
+  <tr>
+    <td width="48" align="center"><img src="docs/images/icons/sync.svg" width="28" alt=""></td>
+    <td><b>Up-to-date broker list</b><br>Syncs more than 900 active data brokers for the EU and the US every day.</td>
+    <td><img src="https://img.shields.io/badge/ready-2e7d32" alt="ready"></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/images/icons/mail-search.svg" width="28" alt=""></td>
+    <td><b>Collects evidence</b><br>Reads a dedicated work mailbox, but only sender and date, never the content.</td>
+    <td><img src="https://img.shields.io/badge/ready-2e7d32" alt="ready"></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/images/icons/people.svg" width="28" alt=""></td>
+    <td><b>Manage people</b><br>Right in the Home Assistant sidebar. Each Home Assistant user sees only the people they added.</td>
+    <td><img src="https://img.shields.io/badge/ready-2e7d32" alt="ready"></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/images/icons/bell.svg" width="28" alt=""></td>
+    <td><b>Sensors and notifications</b><br>One sensor per person, and new findings arrive as a notification on your phone.</td>
+    <td><img src="https://img.shields.io/badge/ready-2e7d32" alt="ready"></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/images/icons/send.svg" width="28" alt=""></td>
+    <td><b>Send requests and track replies</b><br>Access and erasure requests by email, with every reply tracked.</td>
+    <td><img src="https://img.shields.io/badge/in%20progress-ef6c00" alt="in progress"></td>
+  </tr>
+</table>
 
-> **Datenschutz:** Alles bleibt auf deinem Home-Assistant-Server. Das Postfach-Passwort steht nur in den App-Optionen, nie in Datenbank, Log oder Sensor.
+> [!NOTE]
+> **Privacy:** everything stays on your Home Assistant server. The mailbox password lives only in the app options, never in the database, the log or a sensor.
 
 ## Installation
 
-1. Klicke oben auf **„Repository zu Home Assistant hinzufügen“**, oder trage `https://github.com/Maniksz/HomeAssistant-Databroker-Shield` unter **Einstellungen → Apps → App Store → ⋮ → Repositories** ein.
-2. Installiere **Databroker Shield** und starte die App.
-3. Trag in der **Konfiguration** dein Arbeitspostfach ein.
+1. Click **Add repository to Home Assistant** above, or add `https://github.com/Maniksz/HomeAssistant-Databroker-Shield` under **Settings → Apps → App Store → ⋮ → Repositories**.
+2. Install **Databroker Shield** and start it.
+3. Enter your work mailbox on the **Configuration** tab.
 
-Alle Schritte im Detail: [docs/installation.md](docs/installation.md).
+The app's **Documentation** tab explains every option. A step-by-step guide in German is in [docs/installation.md](docs/installation.md).
 
-## Stand
+## Status
 
-Home-Assistant-App, die für mich, Freunde und Familie DSGVO-Anträge an Datenbroker verwaltet: Nachweise sammeln, Auskunft und Löschung verlangen, Antworten verfolgen.
+The app keeps the broker list in sync and scans a work mailbox read-only for mail from brokers. As a Home Assistant app (folder [`databroker_shield/`](databroker_shield/)) it runs continuously and writes a status block to the log after each cycle. On its own page in the Home Assistant sidebar (Ingress), each Home Assistant user manages their people with email addresses, postal addresses, phone numbers and legal regions, and sees only their own; the same page tests the connection to the work mailbox. In Home Assistant the app shows one sensor per person with the number of brokers that apply to that person's regions, and one sensor with the number of brokers the shared work mailbox has evidence for; it reports new findings as a notification, for example to a phone. On a person's page, one button creates request drafts for every broker that applies. The command line inside the container remains for admins. The app does not send any requests yet, drafts included, and email addresses stay unconfirmed until then.
 
-Die App gleicht die Brokerliste ab und durchsucht ein Arbeitspostfach nur lesend nach Broker-Post. Als Home-Assistant-App (Ordner [`databroker_shield/`](databroker_shield/)) läuft sie im Dauerbetrieb und schreibt pro Zyklus einen Statusblock ins Log. Über eine eigene Seite in der HA-Seitenleiste (Ingress) pflegt jeder HA-Nutzer seine Personen mit Mailadressen, Postanschriften, Telefonnummern und Rechtsregionen und sieht dort nur seine eigenen; dieselbe Seite testet die Verbindung zum Arbeitspostfach. In Home Assistant zeigt die App pro Person einen Sensor mit der Zahl der Broker, die für die Regionen der Person gelten, und einen Sensor mit der Zahl der Broker, für die das gemeinsame Arbeitspostfach einen Nachweis hat; neue Funde meldet sie als Benachrichtigung, etwa aufs Telefon. Auf der Seite einer Person legt ein Knopf Antrags-Entwürfe für alle zutreffenden Broker an. Die Kommandozeile im Container bleibt für Admins. Die App verschickt noch keine Anträge, auch keine Entwürfe, und Mailadressen bleiben bis dahin unbestätigt.
+The design notes are in German: concept in [docs/konzept.md](docs/konzept.md), glossary in [docs/glossar.md](docs/glossar.md). The broker list comes from [gary23w/f-ck_data_brokers](https://github.com/gary23w/f-ck_data_brokers); see [NOTICE.md](NOTICE.md).
 
-Konzept: [docs/konzept.md](docs/konzept.md), Begriffe: [docs/glossar.md](docs/glossar.md). Die Brokerliste stammt aus [gary23w/f-ck_data_brokers](https://github.com/gary23w/f-ck_data_brokers), siehe [NOTICE.md](NOTICE.md).
-
-## Lizenz
+## License
 
 [MIT](LICENSE)

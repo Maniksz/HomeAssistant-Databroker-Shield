@@ -1,20 +1,20 @@
-# Änderungen
+# Changelog
 
 ## 0.3.0
 
-- Sensoren in Home Assistant: je geschützte Person ein Sensor „<Name>: zutreffende Broker“ mit der Zahl der Broker, die für die Regionen der Person gelten, und ein Sensor „Arbeits-Postfach: Broker mit Nachweis“ für die Funde im gemeinsamen Arbeitspostfach. Die App hält sie aktuell und legt sie nach einem Neustart von Home Assistant wieder an.
-- Neue Option `notify_entity`: Findet ein Scan einen bisher nicht gesehenen Broker, meldet die App das an diese Notify-Entität, etwa an die Companion-App auf dem Telefon. Ohne die Option wird nichts gemeldet; die Sensoren arbeiten wie gewohnt.
-- Auf der Seite einer Person legt der Knopf **Entwürfe anlegen** Antrags-Entwürfe für alle Broker an, die für die Person gelten; **Alle Entwürfe verwerfen** löscht sie wieder. Entwürfe werden noch nicht gesendet, und die App sendet keine Mail.
-- Die App bekommt `homeassistant_api` und spricht damit über den Supervisor mit Home Assistant. Diese Berechtigung gibt der App Administrator-Zugriff auf Home Assistant. Die Sicherheitsbewertung bleibt 8.
+- Sensors in Home Assistant: one sensor per protected person, "<Name>: zutreffende Broker", with the number of brokers that apply to that person's regions, and one sensor, "Arbeits-Postfach: Broker mit Nachweis", for the findings in the shared work mailbox. The app keeps them current and recreates them after Home Assistant restarts.
+- New option `notify_entity`: when a scan finds a broker not seen before, the app reports it to this notify entity, for example the Companion app on a phone. Without the option nothing is reported; the sensors work as usual.
+- On a person's page, the button **Entwürfe anlegen** (create drafts) creates request drafts for every broker that applies to the person; **Alle Entwürfe verwerfen** (discard all drafts) deletes them again. Drafts are not sent yet, and the app sends no mail.
+- The app gets `homeassistant_api` and uses it to talk to Home Assistant through the Supervisor. This permission gives the app administrator access to Home Assistant. The security rating stays at 8.
 
 ## 0.2.0
 
-- Eigene Seite in der Home-Assistant-Seitenleiste über Ingress (Port 8099, auch für Nicht-Admins): Jeder HA-Nutzer legt dort die Personen an, die er schützt, pflegt ihre Angaben und Regionen, löscht sie wieder und sieht nur seine eigenen Personen.
-- Verbindungstest für das Arbeitspostfach auf derselben Seite: meldet sich per IMAP an, listet die Ordner und meldet sich wieder ab; es wird nichts gelesen und keine Mail gesendet. Es läuft immer nur ein Test, danach folgt eine Pause von 60 Sekunden; nach einer abgelehnten Anmeldung bleibt der Test bis zum Neustart der App gesperrt.
-- Die Seiten sind serverseitig erzeugtes HTML ohne JavaScript und ohne Inhalte aus dem Internet; die Stile liegen in `style.css` im App-Paket.
-- Setzt Home Assistant 2026.12.0 oder neuer voraus.
+- Own page in the Home Assistant sidebar via Ingress (port 8099, also for non-admins): each Home Assistant user adds the people they protect, maintains their details and regions, deletes them again, and sees only their own people.
+- Connection test for the work mailbox on the same page: it logs in over IMAP, lists the folders and logs out again; nothing is read and no mail is sent. Only one test runs at a time, followed by a 60-second pause; after a refused login the test stays locked until the app restarts.
+- The pages are server-rendered HTML with no JavaScript and no content from the internet; the styles are in `style.css` inside the app package.
+- Requires Home Assistant 2026.12.0 or newer.
 
 ## 0.1.0
 
-- Erste Version als Home-Assistant-App: Broker-Sync und Posteingangs-Scan laufen beim Start und danach alle `interval_hours` Stunden; jeder Zyklus schreibt einen Statusblock ins Log.
-- Basis-Image `ghcr.io/home-assistant/base-python:3.14-alpine3.24-2026.11.1`, nur `amd64`.
+- First release as a Home Assistant app: broker sync and inbox scan run at start and then every `interval_hours` hours; each cycle writes a status block to the log.
+- Base image `ghcr.io/home-assistant/base-python:3.14-alpine3.24-2026.11.1`, `amd64` only.

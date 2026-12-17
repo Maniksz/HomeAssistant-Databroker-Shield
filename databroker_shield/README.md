@@ -1,5 +1,5 @@
 # Databroker Shield
 
-Home-Assistant-App, die die Liste der Datenbroker aktuell hält und ein Arbeitspostfach regelmäßig nur lesend nach Post von Brokern durchsucht. Was sie dabei tut, steht nach jedem Zyklus als kurzer Statusblock im Log-Tab.
+Home Assistant app that keeps the list of data brokers up to date and regularly scans a work mailbox, read-only, for mail from brokers. After each cycle it writes a short status block to the Log tab.
 
-Optionen, Statuszeilen und Fehlermeldungen erklärt der Dokumentations-Tab (`DOCS.md`).
+The Documentation tab (`DOCS.md`) explains the options, status lines and error messages.
