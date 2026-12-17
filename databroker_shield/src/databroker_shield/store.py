@@ -198,7 +198,7 @@ def sync_upstream(
     with transaction(conn):
         if _last_run_key(conn) == run_key:
             return _result(conn, snapshot, applied=False, changes=[])
-        changes = diff(_load_current(conn), snapshot)
+        changes = diff(load_current(conn), snapshot)
         run_id = conn.execute(
             "INSERT INTO sync_run (applied_at, source, commit_sha,"
             " brokers_sha256, more_sha256, laws_sha256, parser_version)"
@@ -277,7 +277,8 @@ def _last_run_key(conn: sqlite3.Connection) -> tuple[str, str, str | None, int] 
     ).fetchone()
 
 
-def _load_current(conn: sqlite3.Connection) -> dict[RecordKey, StoredRecord]:
+def load_current(conn: sqlite3.Connection) -> dict[RecordKey, StoredRecord]:
+    """Return every stored upstream record by kind and key, removed ones included."""
     rows = conn.execute("SELECT kind, key, fields, removed_run FROM upstream_record")
     return {
         (RecordKind(kind), key): StoredRecord(
@@ -288,7 +289,7 @@ def _load_current(conn: sqlite3.Connection) -> dict[RecordKey, StoredRecord]:
 
 
 def _totals(conn: sqlite3.Connection) -> Totals:
-    return count_totals(_load_current(conn))
+    return count_totals(load_current(conn))
 
 
 def _write_change(

@@ -230,14 +230,170 @@ class PeopleCommandTest(CliTestCase):
         self.assertEqual((code, err), (1, "error: person 5 does not exist\n"))
 
 
+EU_PLACE_LINE = (
+    b"    'eu': ('European Union, Norway, Iceland or Liechtenstein', 'gdpr'),"
+    b"  # the GDPR applies in all of the EEA\n"
+)
+EU_LIST_LINE = (
+    "eu  European Union, Norway, Iceland or Liechtenstein"
+    "  gdpr  GDPR Article 17 erasure and Article 21 objection"
+)
+
+
+class RegionCommandTest(CliTestCase):
+    def sync_with_laws(self, laws_body: bytes, brokers_from: str = "new") -> tuple[int, str, str]:
+        """Sync broker files from a fixture folder together with the given laws.py body."""
+        folder = self.tmp / f"laws-{len(list(self.tmp.iterdir()))}"
+        folder.mkdir()
+        for name in ("brokers.json", "more_brokers.json"):
+            shutil.copyfile(FIXTURES / brokers_from / name, folder / name)
+        (folder / "laws.py").write_bytes(laws_body)
+        return self.run_cli("sync", "--from-dir", str(folder))
+
+    def test_region_list_shows_code_label_and_law_sorted(self) -> None:
+        self.sync("new")
+
+        code, out, _ = self.run_cli("region", "list")
+
+        lines = out.splitlines()
+        self.assertEqual(code, 0)
+        self.assertIn(EU_LIST_LINE, lines)
+        self.assertEqual(lines[0].split("  ")[0], "albania")
+        self.assertEqual(lines, sorted(lines))
+
+    def test_region_list_before_sync_says_to_sync(self) -> None:
+        code, out, _ = self.run_cli("region", "list")
+
+        self.assertEqual((code, out), (0, "No legal regions yet; run sync first.\n"))
+
+    def test_region_add_and_remove_show_in_person_list(self) -> None:
+        self.sync("new")
+        self.run_cli("person", "add", "Test Person")
+        self.run_cli("person", "add", "Other Person")
+
+        added = self.run_cli("region", "add", "1", "EU")
+        again = self.run_cli("region", "add", "1", "eu")
+        _, listing, _ = self.run_cli("person", "list")
+        removed = self.run_cli("region", "remove", "1", "eu")
+        _, after, _ = self.run_cli("person", "list")
+
+        self.assertEqual(added, (0, "Added region eu to person 1\n", ""))
+        self.assertEqual(again, (0, "Person 1 already has region eu\n", ""))
+        self.assertEqual(
+            listing,
+            "1  Test Person\n"
+            "    region eu\n"
+            "2  Other Person\n"
+            "    no legal region: gets no requests\n",
+        )
+        self.assertEqual(removed, (0, "Removed region eu from person 1\n", ""))
+        self.assertIn("1  Test Person\n    no legal region: gets no requests\n", after)
+
+    def test_region_add_before_sync_exits_1(self) -> None:
+        self.run_cli("person", "add", "Test Person")
+
+        code, out, err = self.run_cli("region", "add", "1", "eu")
+
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("run sync first", err)
+
+    def test_person_brokers_lists_entries_with_bases_and_counts(self) -> None:
+        self.sync("new")
+        self.run_cli("person", "add", "Test Person")
+        self.run_cli("region", "add", "1", "eu")
+        self.run_cli("region", "add", "1", "california")
+
+        code, out, _ = self.run_cli("person", "brokers", "1")
+
+        lines = out.splitlines()
+        self.assertEqual(code, 0)
+        self.assertIn(
+            'ca-1175  "Acxiom LLC"  statutory ccpa for california; statutory gdpr for eu', lines
+        )
+        self.assertEqual(
+            (lines.index("Platform accounts:"), lines.index("Business data:")), (842, 904)
+        )
+        self.assertIn(
+            '    app-adobe  "Adobe"  statutory ccpa for california; statutory gdpr for eu', lines
+        )
+        self.assertEqual(
+            lines[-1], "Applies: 842 brokers, 61 platform accounts, 17 business-data entries"
+        )
+
+    def test_person_brokers_without_region_states_the_reason(self) -> None:
+        self.sync("new")
+        self.run_cli("person", "add", "Test Person")
+
+        result = self.run_cli("person", "brokers", "1")
+
+        self.assertEqual(
+            result,
+            (0, "Person 1 has no legal region and gets no requests; see 'region add'.\n", ""),
+        )
+
+    def test_person_brokers_for_unknown_person_exits_1(self) -> None:
+        self.sync("new")
+
+        result = self.run_cli("person", "brokers", "5")
+
+        self.assertEqual(result, (1, "", "error: person 5 does not exist\n"))
+
+    def test_new_law_table_adds_place_and_law_without_broker_changes(self) -> None:
+        """Covers AE1."""
+        self.sync("old")
+
+        code, out, _ = self.sync_with_laws(
+            (FIXTURES / "new" / "laws.py").read_bytes(), brokers_from="old"
+        )
+
+        lines = out.splitlines()
+        self.assertEqual(code, 0)
+        self.assertIn("added  place  philippines", lines)
+        self.assertTrue(any(line.startswith("added  law  ph_dpa  ") for line in lines))
+        self.assertTrue(any(line.startswith("changed  law  kr_pipa  ") for line in lines))
+        self.assertFalse(
+            [line for line in lines if "  broker  " in line or line.startswith("broker:")]
+        )
+
+    def test_sync_that_drops_a_held_place_warns_by_person_id(self) -> None:
+        """Covers AE5."""
+        self.sync("new")
+        self.run_cli("person", "add", "Test Person")
+        self.run_cli("region", "add", "1", "eu")
+        laws = (FIXTURES / "new" / "laws.py").read_bytes()
+        self.assertEqual(laws.count(EU_PLACE_LINE), 1)
+
+        code, out, err = self.sync_with_laws(laws.replace(EU_PLACE_LINE, b""))
+        _, listing, _ = self.run_cli("person", "list")
+        _, brokers, _ = self.run_cli("person", "brokers", "1")
+
+        self.assertEqual(code, 0)
+        self.assertIn("removed  place  eu", out.splitlines())
+        self.assertIn("warning: person 1 holds region 'eu', which upstream no longer lists\n", err)
+        self.assertNotIn("Test Person", out + err)
+        self.assertIn("    region eu (no longer listed upstream)\n", listing)
+        self.assertIn('ca-1175  "Acxiom LLC"  unknown_region for eu', brokers.splitlines())
+
+    def test_control_characters_in_place_labels_are_shown_escaped(self) -> None:
+        laws = (FIXTURES / "new" / "laws.py").read_bytes()
+        original = b"'california': ('California', 'ccpa')"
+        self.assertEqual(laws.count(original), 1)
+        self.sync_with_laws(laws.replace(original, b"'california': ('Cali\\x1b[2Kfornia', 'ccpa')"))
+
+        _, out, _ = self.run_cli("region", "list")
+
+        self.assertIn("california  Cali\\x1b[2Kfornia  ccpa  ", out)
+        self.assertNotIn("\x1b", out)
+
+
 class HelpTest(unittest.TestCase):
-    def test_help_lists_the_three_command_groups(self) -> None:
+    def test_help_lists_the_command_groups(self) -> None:
         out = io.StringIO()
         with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as exit_:
             main(["--help"])
 
         self.assertEqual(exit_.exception.code, 0)
-        for command in ("sync", "person", "identity"):
+        for command in ("sync", "person", "identity", "region"):
             self.assertIn(command, out.getvalue())
 
 

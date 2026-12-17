@@ -15,7 +15,7 @@ from contextlib import closing
 from datetime import UTC, datetime
 from typing import TextIO
 
-from databroker_shield import fetch, people, store
+from databroker_shield import applicability, fetch, people, store
 from databroker_shield.sync import Change, ChangeType, Totals
 from databroker_shield.upstream import ParseError, RecordKind
 
@@ -30,6 +30,13 @@ _EXPECTED_ERRORS = (
     sqlite3.Error,
 )
 _SHOWS_FIELDS = (ChangeType.CHANGED, ChangeType.READDED)
+_NO_PLACES = "No legal regions yet; run sync first."
+_REASONS = {
+    applicability.Reason.NO_REGIONS: (
+        "Person {person_id} has no legal region and gets no requests; see 'region add'."
+    ),
+    applicability.Reason.NO_PLACES: _NO_PLACES,
+}
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -77,19 +84,42 @@ def _parser() -> argparse.ArgumentParser:
     sync.add_argument("--ref", help=f"branch, tag or commit (default {fetch.DEFAULT_REF})")
     sync.set_defaults(handler=_sync)
 
-    person = commands.add_parser("person", help="add, list or delete persons")
+    person = commands.add_parser(
+        "person", help="add, list or delete persons, or show their brokers"
+    )
     person_commands = person.add_subparsers(dest="action", required=True)
     person_add = person_commands.add_parser("add", help="add a person by name")
     person_add.add_argument("name")
     person_add.set_defaults(handler=_person_add)
-    person_commands.add_parser("list", help="list persons with identities").set_defaults(
-        handler=_person_list
-    )
+    person_commands.add_parser(
+        "list", help="list persons with identities and regions"
+    ).set_defaults(handler=_person_list)
     person_delete = person_commands.add_parser(
         "delete", help="delete a person and their identities"
     )
     person_delete.add_argument("person_id", type=int)
     person_delete.set_defaults(handler=_person_delete)
+    person_brokers = person_commands.add_parser(
+        "brokers", help="list the entries a person's requests go to, with their legal bases"
+    )
+    person_brokers.add_argument("person_id", type=int)
+    person_brokers.set_defaults(handler=_person_brokers)
+
+    region = commands.add_parser(
+        "region", help="list legal regions, give or take them from persons"
+    )
+    region_commands = region.add_subparsers(dest="action", required=True)
+    region_commands.add_parser("list", help="list the legal regions upstream knows").set_defaults(
+        handler=_region_list
+    )
+    region_add = region_commands.add_parser("add", help="give a person a legal region")
+    region_add.add_argument("person_id", type=int)
+    region_add.add_argument("code", help="a code from 'region list', e.g. eu")
+    region_add.set_defaults(handler=_region_add)
+    region_remove = region_commands.add_parser("remove", help="take a legal region from a person")
+    region_remove.add_argument("person_id", type=int)
+    region_remove.add_argument("code")
+    region_remove.set_defaults(handler=_region_remove)
 
     identity = commands.add_parser("identity", help="add, retire or delete identities")
     identity_commands = identity.add_subparsers(dest="action", required=True)
@@ -142,6 +172,15 @@ def _sync(args: argparse.Namespace, conn: sqlite3.Connection, env: _Env) -> int:
     for line in _change_lines(result.changes):
         print(_shown(line), file=env.out)
     print(_totals_line(result.totals), file=env.out)
+    # By ID, not name: every Home Assistant admin can read the sync log.
+    for orphan in result.orphaned:
+        print(
+            _shown(
+                f"warning: person {orphan.person_id} holds region {orphan.code!r},"
+                " which upstream no longer lists"
+            ),
+            file=env.err,
+        )
     return 0
 
 
@@ -196,6 +235,11 @@ def _person_list(args: argparse.Namespace, conn: sqlite3.Connection, env: _Env) 
         print(f"{person.id}  {person.display_name}", file=env.out)
         for identity in person.identities:
             print(f"    identity {identity.id}  {_identity_text(identity)}", file=env.out)
+        for region in person.regions:
+            note = "" if region.listed else " (no longer listed upstream)"
+            print(_shown(f"    region {region.code}{note}"), file=env.out)
+        if not person.regions:
+            print("    no legal region: gets no requests", file=env.out)
     return 0
 
 
@@ -250,4 +294,74 @@ def _identity_status(args: argparse.Namespace, conn: sqlite3.Connection, env: _E
 def _identity_delete(args: argparse.Namespace, conn: sqlite3.Connection, env: _Env) -> int:
     people.delete_identity(conn, args.identity_id)
     print(f"Deleted identity {args.identity_id}", file=env.out)
+    return 0
+
+
+def _person_brokers(args: argparse.Namespace, conn: sqlite3.Connection, env: _Env) -> int:
+    person = next((p for p in people.list_persons(conn) if p.id == args.person_id), None)
+    if person is None:
+        raise LookupError(f"person {args.person_id} does not exist")
+    result = applicability.applicable_entries(
+        (region.code for region in person.regions), store.load_current(conn), env.clock()
+    )
+    if isinstance(result, applicability.Reason):
+        print(_REASONS[result].format(person_id=person.id), file=env.out)
+        return 0
+    for entry in result.brokers:
+        print(_shown(_entry_line(entry)), file=env.out)
+    for title, entries in (
+        ("Platform accounts:", result.platforms),
+        ("Business data:", result.business),
+    ):
+        print(title, file=env.out)
+        for entry in entries:
+            print(_shown(f"    {_entry_line(entry)}"), file=env.out)
+    print(
+        f"Applies: {len(result.brokers)} brokers, {len(result.platforms)} platform accounts,"
+        f" {len(result.business)} business-data entries",
+        file=env.out,
+    )
+    return 0
+
+
+def _entry_line(entry: applicability.Entry) -> str:
+    return f'{entry.key}  "{entry.name}"  {"; ".join(map(_basis_text, entry.bases))}'
+
+
+def _basis_text(basis: applicability.Basis) -> str:
+    regions = ", ".join(basis.regions)
+    if basis.law is None:
+        return f"{basis.kind.value} for {regions}"
+    return f"{basis.kind.value} {basis.law} for {regions}"
+
+
+def _region_list(args: argparse.Namespace, conn: sqlite3.Connection, env: _Env) -> int:
+    records = store.load_current(conn)
+    places = {
+        key: record.fields
+        for (kind, key), record in records.items()
+        if kind is RecordKind.PLACE and not record.removed
+    }
+    if not places:
+        print(_NO_PLACES, file=env.out)
+    for code in sorted(places):
+        law = places[code]["law"]
+        law_name = records[RecordKind.LAW, law].fields["name"]
+        print(_shown(f"{code}  {places[code]['label']}  {law}  {law_name}"), file=env.out)
+    return 0
+
+
+def _region_add(args: argparse.Namespace, conn: sqlite3.Connection, env: _Env) -> int:
+    code = people.parse_region_code(args.code).code
+    if people.add_region(conn, args.person_id, code, now=env.clock()):
+        print(f"Added region {code} to person {args.person_id}", file=env.out)
+    else:
+        print(f"Person {args.person_id} already has region {code}", file=env.out)
+    return 0
+
+
+def _region_remove(args: argparse.Namespace, conn: sqlite3.Connection, env: _Env) -> int:
+    code = people.parse_region_code(args.code).code
+    people.remove_region(conn, args.person_id, code)
+    print(f"Removed region {code} from person {args.person_id}", file=env.out)
     return 0
