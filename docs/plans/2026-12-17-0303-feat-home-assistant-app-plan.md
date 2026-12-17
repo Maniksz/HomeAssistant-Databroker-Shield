@@ -64,7 +64,7 @@ Slices 1, 1b and 2 work only as a command line run by hand on a developer machin
 
 - R8. The app runs a cycle at start and then `interval_hours` after each cycle ends. A cycle is a broker sync, then the inbox scan when the mailbox is configured.
 - R9. A failed step logs one line naming the failure and the loop continues. When the sync fails, the scan still runs against the stored broker list. When the mailbox is configured but no sync has ever succeeded, the scan is reported as waiting for the first sync; R7's "skipped" takes precedence when no mailbox is configured.
-- R10. A database written by a newer version, or an error the code does not expect, stops the app with one line and a non-zero exit, so Home Assistant shows it as stopped. No traceback is printed.
+- R10. A database written by a newer version, or an error the code does not expect at start, stops the app with one line and a non-zero exit, so Home Assistant shows it as stopped. An unexpected error inside a cycle marks that step failed as `unexpected <Class>` and the loop continues, so one odd mail or answer cannot halt the app on every restart. No traceback is printed. (Narrowed during the lfg run on 2026-12-17, following the plan review's recommendation; the user may revert it.)
 - R11. Each cycle prints one status block: its start time, the sync outcome as counts (never one line per change), the scan counts per folder role, one line per new or widened evidence row, and the time of the next cycle. Every line is escaped so upstream or server text cannot add lines or control codes, and a cycle prints at most 20 warning lines plus a count of the rest. The block never prints the mailbox address, user or password, and names persons only by ID.
 - R12. The password appears in no log line, database file or exception output on any `serve` path, extending Slice 2's R3. The container's start command never reads the options, so the password never becomes an argument or environment variable.
 - R13. Stopping the app at any moment leaves the database consistent, and the app stops within Home Assistant's stop timeout.
@@ -93,7 +93,7 @@ Slices 1, 1b and 2 work only as a command line run by hand on a developer machin
   - A persisted last-cycle time. Running a cycle at every start is idempotent and costs four GitHub requests and one mailbox read.
   - A `backup_pre` checkpoint or `backup: cold`. Cold backups restart the app every night; the per-cycle connection leaves no WAL file during the sleep (KTD9).
   - An environment default for `--db`, so that a `docker exec` CLI call reaches `/data`. Hand use inside the container is out of scope until Slice 4; DOCS.md names the `--db` flag instead.
-  - A watchdog. Without a port there is nothing to probe; a fatal error halts the container (R10), which Home Assistant shows.
+  - A watchdog. Without a port there is nothing to probe; a start-time fatal error halts the container (R10), which Home Assistant shows.
 
 #### Deferred to Follow-Up Work
 
