@@ -26,6 +26,7 @@ from databroker_shield.people import (
     PostalAddress,
     StoredIdentity,
 )
+from databroker_shield.requests import NothingToDraft
 from databroker_shield.settings import MailboxSettings
 from databroker_shield.ui_forms import FIELD_LIMITS, Field, FieldError, Form, FormErrors, mint_token
 from databroker_shield.ui_text import Banner, FixedPage, Notice
@@ -56,6 +57,10 @@ class PersonView:
     person: Person
     places: tuple[ListedPlace, ...]
     """Every place upstream lists; empty before the first sync."""
+    drafts: int
+    """How many drafts the person has."""
+    nothing_to_draft: NothingToDraft | None
+    """Why a press would draft nothing now; None when it can draft. Drafts may exist either way."""
     refill: FormErrors | None = None
     """One form of this page as posted, with its errors; empty errors only refill the values."""
     banner: Banner | None = None
@@ -306,6 +311,7 @@ def person_page(view: PersonView) -> bytes:
         _alerts(view.banner, view.notice),
         sections,
         _region_section(view),
+        _drafts_section(view),
         _delete_section(view),
     )
 
@@ -511,6 +517,37 @@ def _region_picker(view: PersonView) -> Markup:
     )
     return _form(
         Form.ADD_REGION, view.tokens, field, _button(ui_text.ADD_BUTTON), person=view.person.id
+    )
+
+
+def _drafts_section(view: PersonView) -> Markup:
+    """The count, that nothing is sent, then the create button or why there is none."""
+    person_id = view.person.id
+    if view.nothing_to_draft is None:
+        create = _form(
+            Form.CREATE_DRAFTS,
+            view.tokens,
+            _button(ui_text.CREATE_DRAFTS_BUTTON),
+            person=person_id,
+        )
+    else:
+        create = _empty(ui_text.NOTHING_TO_DRAFT[view.nothing_to_draft])
+    discard = (
+        _form(
+            Form.DISCARD_DRAFTS,
+            view.tokens,
+            _button(ui_text.DISCARD_DRAFTS_BUTTON, "danger"),
+            person=person_id,
+        )
+        if view.drafts
+        else None
+    )
+    return _card(
+        ui_text.DRAFTS_HEADING,
+        _el("p", ui_text.draft_count(view.drafts)),
+        _el("p", ui_text.DRAFTS_NOT_SENT, class_="hint"),
+        create,
+        discard,
     )
 
 

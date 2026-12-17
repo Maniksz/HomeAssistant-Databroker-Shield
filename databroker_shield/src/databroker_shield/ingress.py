@@ -1,7 +1,8 @@
 """The panel's HTTP shell behind Home Assistant Ingress.
 
 Thin I/O around the pure core: ``ui_forms`` parses a submission, the owned
-functions of ``people`` read and write, ``ui_pages`` renders. A connection
+functions of ``people`` and ``requests`` read and write, ``ui_pages`` renders.
+Each submission carried out calls ``on_change`` once. A connection
 from any peer but the trusted one is closed before a handler thread starts
 and before a byte is sent. Every answer, the stdlib's own refusals included,
 is one of the shell's pages with the policy headers; nothing is logged per
@@ -26,7 +27,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import BinaryIO, TextIO
 
-from databroker_shield import people, ui_pages
+from databroker_shield import people, requests, ui_pages
 from databroker_shield.imap_client import Factory
 from databroker_shield.mailbox_check import (
     BlockedUntilRestart,
@@ -37,7 +38,9 @@ from databroker_shield.mailbox_check import (
     NotConfigured,
 )
 from databroker_shield.people import HaUser
+from databroker_shield.requests import NothingToDraft
 from databroker_shield.settings import MailboxSettings
+from databroker_shield.store import load_current
 from databroker_shield.ui_forms import (
     MAX_BODY_BYTES,
     AddIdentity,
@@ -45,8 +48,10 @@ from databroker_shield.ui_forms import (
     AddRegion,
     BadForm,
     Command,
+    CreateDrafts,
     DeleteIdentity,
     DeletePerson,
+    DiscardDrafts,
     Field,
     FieldError,
     Form,
@@ -89,6 +94,10 @@ _TEST_NOTICES: Mapping[type, Notice | None] = {
 """The notice after a connection test that did not run; one that ran shows its result."""
 
 
+def _nothing() -> None:
+    """The default ``on_change``: nobody listens."""
+
+
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class Panel:
     """Everything the shell needs, injected; ``cli`` wires the production values."""
@@ -105,6 +114,12 @@ class Panel:
     err: TextIO
     timeout: float = 10.0
     """Seconds a connection may stay silent before it is closed."""
+    on_change: Callable[[], None] = _nothing
+    """Called once after each submission carried out, before its redirect is sent.
+
+    Also when it changed nothing, such as a second press; never after a refused,
+    forbidden, not-found or failed submission, a connection test or a page view.
+    """
 
 
 class BindError(Exception):
@@ -224,7 +239,7 @@ class _Handler(BaseHTTPRequestHandler):
             case _:
                 raise people.NotFound()
         with closing(panel.open_database()) as conn:
-            page = _form_page(conn, panel.key, user, person_id, notice=notice)
+            page = _form_page(conn, panel, user, person_id, notice=notice)
         return Answer(status=HTTPStatus.OK, body=page)
 
     def _post(self, user: HaUser) -> Answer:
@@ -289,14 +304,12 @@ def _submit(
     listed = people.listed_codes(conn)
     command = parse_command(form, fields, listed=listed)
     if isinstance(command, FormErrors):
-        page = _form_page(conn, panel.key, user, command.person_id, refill=command)
+        page = _form_page(conn, panel, user, command.person_id, refill=command)
         return Answer(status=HTTPStatus.BAD_REQUEST, body=page)
     try:
-        return _redirect(_execute(conn, user, command, panel.clock()))
+        location = _execute(conn, user, command, panel.clock())
     except people.LastCurrentEmail:
-        page = _form_page(
-            conn, panel.key, user, command.person_id, banner=Banner.LAST_CURRENT_EMAIL
-        )
+        page = _form_page(conn, panel, user, command.person_id, banner=Banner.LAST_CURRENT_EMAIL)
         return Answer(status=HTTPStatus.BAD_REQUEST, body=page)
     except people.UnlistedRegion:
         # A sync delisted the place after ``listed`` was read: the parser's own answer.
@@ -306,7 +319,7 @@ def _submit(
             values=posted_values(fields),
             errors={Field.REGION: FieldError(problem=Problem.NOT_LISTED)},
         )
-        page = _form_page(conn, panel.key, user, command.person_id, refill=refill)
+        page = _form_page(conn, panel, user, command.person_id, refill=refill)
         return Answer(status=HTTPStatus.BAD_REQUEST, body=page)
     except sqlite3.OperationalError as error:
         if not _is_busy(error):
@@ -317,10 +330,10 @@ def _submit(
             values=posted_values(fields),
             errors={},
         )
-        page = _form_page(
-            conn, panel.key, user, refill.person_id, refill=refill, banner=Banner.BUSY
-        )
+        page = _form_page(conn, panel, user, refill.person_id, refill=refill, banner=Banner.BUSY)
         return Answer(status=HTTPStatus.SERVICE_UNAVAILABLE, body=page)
+    panel.on_change()
+    return _redirect(location)
 
 
 def _execute(conn: sqlite3.Connection, user: HaUser, command: Command, now: datetime) -> str:
@@ -347,10 +360,27 @@ def _execute(conn: sqlite3.Connection, user: HaUser, command: Command, now: date
         case DeletePerson(person_id=person_id):
             people.delete_owned_person(conn, user, person_id)
             return f"./?done={Notice.DELETED}"
+        case CreateDrafts(person_id=person_id):
+            created = requests.create_owned_drafts(conn, user, person_id, now=now)
+            return _drafted_url(person_id, created)
+        case DiscardDrafts(person_id=person_id):
+            requests.discard_owned_drafts(conn, user, person_id)
+            return _person_url(person_id, Notice.DISCARDED)
 
 
 def _added(created: bool) -> Notice:
     return Notice.ADDED if created else Notice.UNCHANGED
+
+
+def _drafted_url(person_id: int, created: int | NothingToDraft) -> str:
+    match created:
+        case NothingToDraft():
+            # A page older than the reason; the page itself says why, so no notice.
+            return f"person?id={person_id}"
+        case 0:
+            return _person_url(person_id, Notice.UNCHANGED)
+        case _:
+            return _person_url(person_id, Notice.DRAFTED)
 
 
 def _person_url(person_id: int, notice: Notice) -> str:
@@ -364,7 +394,7 @@ def _mailbox_location(answer: CheckAnswer) -> str:
 
 def _form_page(
     conn: sqlite3.Connection,
-    key: bytes,
+    panel: Panel,
     user: HaUser,
     person_id: int | None,
     *,
@@ -373,7 +403,7 @@ def _form_page(
     notice: Notice | None = None,
 ) -> bytes:
     """The overview, or the page of a person ``user`` owns; NotFound for any other person."""
-    tokens = form_tokens(key, user)
+    tokens = form_tokens(panel.key, user)
     if person_id is None:
         persons = tuple(people.list_owned_persons(conn, user))
         view = OverviewView(
@@ -382,11 +412,14 @@ def _form_page(
         return ui_pages.overview_page(view)
     person = people.owned_person(conn, user, person_id)
     places = people.listed_places(conn)
+    applicable = requests.applicable_brokers(person.regions, load_current(conn), panel.clock())
     return ui_pages.person_page(
         PersonView(
             tokens=tokens,
             person=person,
             places=places,
+            drafts=requests.count_owned_drafts(conn, user, person_id),
+            nothing_to_draft=applicable if isinstance(applicable, NothingToDraft) else None,
             refill=refill,
             banner=banner,
             notice=notice,

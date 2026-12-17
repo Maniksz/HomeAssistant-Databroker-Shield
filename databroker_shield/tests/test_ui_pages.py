@@ -9,6 +9,7 @@ from html.parser import HTMLParser
 from databroker_shield import ui_pages
 from databroker_shield.imap_client import MailboxFailure
 from databroker_shield.mailbox_check import Failed, LastCheck, Ok, Unexpected
+from databroker_shield.requests import NothingToDraft
 from databroker_shield.matching import FolderRole
 from databroker_shield.people import (
     Email,
@@ -177,7 +178,13 @@ PLACES = (
 
 
 def person_page(**changes: object) -> bytes:
-    view = {"tokens": ui_pages.form_tokens(KEY, USER), "person": person(), "places": PLACES}
+    view = {
+        "tokens": ui_pages.form_tokens(KEY, USER),
+        "person": person(),
+        "places": PLACES,
+        "drafts": 0,
+        "nothing_to_draft": None,
+    }
     view.update(changes)
     return ui_pages.person_page(ui_pages.PersonView(**view))  # type: ignore[arg-type]
 
@@ -287,6 +294,8 @@ class ParseNoticeTest(unittest.TestCase):
                 "busy",
                 "cooling",
                 "blocked",
+                "drafted",
+                "discarded",
             ],
         )
 
@@ -444,7 +453,14 @@ class PersonPageTest(unittest.TestCase):
         headings = [h2.text for h2 in parsed.by_tag("h2")]
         self.assertEqual(
             headings,
-            ["Mail-Adressen", "Telefonnummern", "Postanschriften", "Regionen", "Person löschen"],
+            [
+                "Mail-Adressen",
+                "Telefonnummern",
+                "Postanschriften",
+                "Regionen",
+                "Antrags-Entwürfe",
+                "Person löschen",
+            ],
         )
 
     def test_confirmed_mail_shows_no_unconfirmed_hint(self) -> None:
@@ -775,6 +791,116 @@ class PersonPageTest(unittest.TestCase):
         self.assertEqual(notice.text, "War schon vorhanden; nichts geändert.")
 
 
+DRAFTS_HEADING = "Antrags-Entwürfe"
+
+
+def drafts_section(page: bytes) -> tuple[str, Parsed]:
+    """The drafts card's text, and the page parsed."""
+    parsed = Parsed(page)
+    (section,) = [
+        element for element in parsed.by_tag("section") if element.text.startswith(DRAFTS_HEADING)
+    ]
+    return section.text, parsed
+
+
+def draft_forms(parsed: Parsed) -> list[str]:
+    return [form.attrs["action"] for form in parsed.forms if "drafts" in form.attrs["action"]]
+
+
+class DraftsSectionTest(unittest.TestCase):
+    def test_without_drafts_it_shows_zero_the_hint_and_the_create_button_only(self) -> None:
+        text, parsed = drafts_section(person_page())
+
+        self.assertEqual(
+            text,
+            "Antrags-EntwürfeEntwürfe: 0Entwürfe werden noch nicht gesendet.Entwürfe anlegen",
+        )
+        self.assertEqual(draft_forms(parsed), ["create-drafts"])
+        form = parsed.form("create-drafts")
+        self.assertEqual(form.attrs["method"], "post")
+        self.assertEqual(form.value("person"), "7")
+        self.assertEqual(form.value("csrf"), TOKENS[Form.CREATE_DRAFTS])
+        (button,) = form.by_tag("button")
+        self.assertEqual((button.attrs, button.text), ({"class": "button"}, "Entwürfe anlegen"))
+
+    def test_with_drafts_it_shows_their_count_and_the_discard_button(self) -> None:
+        text, parsed = drafts_section(person_page(drafts=231))
+
+        self.assertEqual(
+            text,
+            "Antrags-EntwürfeEntwürfe: 231"
+            "Entwürfe werden noch nicht gesendet."
+            "Entwürfe anlegen"
+            "Alle Entwürfe verwerfen",
+        )
+        self.assertEqual(draft_forms(parsed), ["create-drafts", "discard-drafts"])
+        form = parsed.form("discard-drafts")
+        self.assertEqual(form.value("person"), "7")
+        self.assertEqual(form.value("csrf"), TOKENS[Form.DISCARD_DRAFTS])
+        (button,) = form.by_tag("button")
+        self.assertEqual(
+            (button.attrs, button.text), ({"class": "button danger"}, "Alle Entwürfe verwerfen")
+        )
+
+    def test_nothing_to_draft_shows_why_instead_of_the_create_button(self) -> None:
+        reasons = {
+            NothingToDraft.NO_BROKER_LIST: (
+                "Regionen stehen nach der ersten erfolgreichen Synchronisierung der"
+                " Broker-Liste zur Wahl."
+            ),
+            NothingToDraft.NO_REGION: (
+                "Wähle zuerst eine Region; dann lassen sich Entwürfe anlegen."
+            ),
+            NothingToDraft.OUTSIDE_FIRST_BUILDOUT: "noch keine Anträge (Erstausbau EU/USA)",
+        }
+        for reason, why in reasons.items():
+            with self.subTest(reason=reason):
+                text, parsed = drafts_section(person_page(nothing_to_draft=reason))
+
+                self.assertEqual(
+                    text,
+                    f"Antrags-EntwürfeEntwürfe: 0Entwürfe werden noch nicht gesendet.{why}",
+                )
+                self.assertEqual(draft_forms(parsed), [])
+                (shown,) = [e for e in parsed.by_class("empty") if e.text == why]
+                self.assertEqual(shown.tag, "p")
+
+    def test_drafts_left_after_the_reason_appeared_can_still_be_discarded(self) -> None:
+        reason = NothingToDraft.OUTSIDE_FIRST_BUILDOUT
+        text, parsed = drafts_section(person_page(drafts=3, nothing_to_draft=reason))
+
+        self.assertEqual(
+            text,
+            "Antrags-EntwürfeEntwürfe: 3"
+            "Entwürfe werden noch nicht gesendet."
+            "noch keine Anträge (Erstausbau EU/USA)"
+            "Alle Entwürfe verwerfen",
+        )
+        self.assertEqual(draft_forms(parsed), ["discard-drafts"])
+
+    def test_drafts_section_sits_between_regions_and_delete(self) -> None:
+        headings = texts(person_page(), "h2")
+
+        self.assertEqual(headings[-3:], ["Regionen", DRAFTS_HEADING, "Person löschen"])
+
+    def test_delete_says_it_deletes_the_drafts_too(self) -> None:
+        self.assertIn(
+            "Löscht die Person mit allen Mail-Adressen, Telefonnummern, Postanschriften,"
+            " Regionen und Antrags-Entwürfen.",
+            Parsed(person_page()).text,
+        )
+
+    def test_draft_notices_are_worded(self) -> None:
+        cases = {
+            Notice.DRAFTED: "Entwürfe angelegt; nichts wurde gesendet.",
+            Notice.DISCARDED: "Alle Entwürfe verworfen.",
+        }
+        for notice, text in cases.items():
+            with self.subTest(notice=notice):
+                (shown,) = Parsed(person_page(notice=notice)).by_class("notice")
+                self.assertEqual(shown.text, text)
+
+
 class MailboxPageTest(unittest.TestCase):
     def test_page_says_status_and_test_use_the_settings_from_the_last_start(self) -> None:
         for mailbox in (MAILBOX, None):
@@ -933,7 +1059,16 @@ def every_page() -> dict[str, bytes]:
             banner=Banner.LAST_CURRENT_EMAIL,
             notice=Notice.SAVED,
         ),
-        "person without places": person_page(places=()),
+        "person without places": person_page(
+            places=(), nothing_to_draft=NothingToDraft.NO_BROKER_LIST
+        ),
+        "person with drafts": person_page(drafts=12, notice=Notice.DRAFTED),
+        "person with drafts outside the first build-out": person_page(
+            drafts=2, nothing_to_draft=NothingToDraft.OUTSIDE_FIRST_BUILDOUT
+        ),
+        "person without region": person_page(
+            nothing_to_draft=NothingToDraft.NO_REGION, notice=Notice.DISCARDED
+        ),
         "mailbox": mailbox_page(last=LastCheck(outcome=Ok(roles=()), at=AT)),
         "mailbox cooling": mailbox_page(
             last=LastCheck(outcome=Ok(roles=()), at=AT), notice=Notice.COOLING
@@ -1186,6 +1321,8 @@ class OutlineTest(unittest.TestCase):
             ),
             places=PLACES[2:3],
             banner=Banner.BUSY,
+            drafts=4,
+            nothing_to_draft=NothingToDraft.OUTSIDE_FIRST_BUILDOUT,
         )
         self.assertEqual(
             outline(page),
@@ -1249,6 +1386,15 @@ class OutlineTest(unittest.TestCase):
                 "option",
                 "option",
                 "button.button",
+                "section.card",
+                "h2",
+                "p",
+                "p.hint",
+                "p.empty",
+                "form",
+                "input",
+                "input",
+                "button.button.danger",
                 "section.card",
                 "h2",
                 "p",

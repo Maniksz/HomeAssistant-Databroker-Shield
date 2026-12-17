@@ -14,6 +14,7 @@ from databroker_shield.imap_client import MailboxFailure
 from databroker_shield.mailbox_check import CheckOutcome, Failed, Ok, Unexpected
 from databroker_shield.matching import FolderRole
 from databroker_shield.people import IdentityKind, IdentityStatus, PostalAddress
+from databroker_shield.requests import NothingToDraft
 from databroker_shield.ui_forms import Problem
 
 
@@ -29,6 +30,8 @@ class Notice(StrEnum):
     BUSY = "busy"
     COOLING = "cooling"
     BLOCKED = "blocked"
+    DRAFTED = "drafted"
+    DISCARDED = "discarded"
 
 
 class Banner(StrEnum):
@@ -97,6 +100,8 @@ NOTICES: Mapping[Notice, str] = {
         "Der letzte Test ist weniger als 60 Sekunden her. Bitte warte kurz und teste erneut."
     ),
     Notice.BLOCKED: "Kein weiterer Test bis zum Neustart der App.",
+    Notice.DRAFTED: "Entwürfe angelegt; nichts wurde gesendet.",
+    Notice.DISCARDED: "Alle Entwürfe verworfen.",
 }
 
 BANNERS: Mapping[Banner, str] = {
@@ -151,17 +156,36 @@ REGIONS_HEADING = "Regionen"
 NO_REGIONS = "Noch keine Region gewählt."
 REGION_LABEL = "Region"
 REGION_PLACEHOLDER = "Region wählen"
-NOT_BUILT_OUT = " – noch keine Anträge (Erstausbau EU/USA)"
+NO_REQUESTS_YET = "noch keine Anträge (Erstausbau EU/USA)"
+"""What a region outside the first build-out gets, by the settled decision."""
+NOT_BUILT_OUT = f" – {NO_REQUESTS_YET}"
 NOT_LISTED = "nicht mehr gelistet"
 REMOVE_BUTTON = "Entfernen"
 REGIONS_AFTER_SYNC = (
     "Regionen stehen nach der ersten erfolgreichen Synchronisierung der Broker-Liste zur Wahl."
 )
 
+DRAFTS_HEADING = "Antrags-Entwürfe"
+DRAFTS_NOT_SENT = "Entwürfe werden noch nicht gesendet."
+CREATE_DRAFTS_BUTTON = "Entwürfe anlegen"
+DISCARD_DRAFTS_BUTTON = "Alle Entwürfe verwerfen"
+NO_REGION_FOR_DRAFTS = "Wähle zuerst eine Region; dann lassen sich Entwürfe anlegen."
+NOTHING_TO_DRAFT: Mapping[NothingToDraft, str] = {
+    NothingToDraft.NO_BROKER_LIST: REGIONS_AFTER_SYNC,
+    NothingToDraft.NO_REGION: NO_REGION_FOR_DRAFTS,
+    NothingToDraft.OUTSIDE_FIRST_BUILDOUT: NO_REQUESTS_YET,
+}
+"""Why a press can draft nothing; shown instead of the create button."""
+
+
+def draft_count(count: int) -> str:
+    return f"Entwürfe: {count}"
+
+
 DELETE_PERSON_HEADING = "Person löschen"
 DELETE_PERSON_TEXT = (
-    "Löscht die Person mit allen Mail-Adressen, Telefonnummern, Postanschriften und Regionen."
-    " Frühere Backups enthalten die Daten weiterhin."
+    "Löscht die Person mit allen Mail-Adressen, Telefonnummern, Postanschriften,"
+    " Regionen und Antrags-Entwürfen. Frühere Backups enthalten die Daten weiterhin."
 )
 DELETE_PERSON_CONFIRM = "Ja, diese Person endgültig löschen"
 DELETE_PERSON_BUTTON = "Person löschen"

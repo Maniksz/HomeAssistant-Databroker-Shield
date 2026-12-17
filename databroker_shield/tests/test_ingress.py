@@ -8,6 +8,7 @@ import dataclasses
 import http.client
 import importlib.resources
 import io
+import re
 import socket
 import sqlite3
 import tempfile
@@ -20,13 +21,14 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from databroker_shield import ingress, people, store, ui_pages, ui_text
+from databroker_shield.applicability import applicable_entries
 from databroker_shield.people import HaUser
 from databroker_shield.settings import MailboxSettings, Secret
 from databroker_shield.ui_forms import Form, Problem, mint_token
 from databroker_shield.ui_text import Banner, FixedPage, Notice
 from tests.imap_fake import Behaviour, FakeFolder, FakeImapServer
 from tests.test_mailbox_check import Clock, Connector
-from tests.test_ui_pages import Parsed
+from tests.test_ui_pages import Parsed, draft_forms, drafts_section
 
 NOW = datetime(2026, 12, 17, 9, 0, tzinfo=UTC)
 KEY = b"k" * 32
@@ -187,8 +189,21 @@ class PanelTestCase(unittest.TestCase):
     def dump(self) -> list[list[tuple]]:
         return [
             self.query(f"SELECT * FROM {table} ORDER BY 1, 2")
-            for table in ("person", "identity", "person_region")
+            for table in ("person", "identity", "person_region", "request")
         ]
+
+    def drafts(self) -> int:
+        (count,) = self.query("SELECT count(*) FROM request")[0]
+        return count
+
+    def shown_drafts(self, person_id: str) -> tuple[int, str, list[str]]:
+        """The count on the person's page, its drafts section's text, and its draft forms."""
+        page = self.get(f"/person?id={person_id}")
+        self.assertEqual(page.status, 200)
+        text, parsed = drafts_section(page.body)
+        shown = re.search(r"Entwürfe: ([0-9]+)", text)
+        assert shown is not None
+        return int(shown[1]), text, draft_forms(parsed)
 
     def sync(self, version: str = "new") -> None:
         upstream = FIXTURES / version
@@ -307,6 +322,8 @@ class IsolationTest(PanelTestCase):
         person = str(self.add_person())
         (identity,) = map(str, self.identity_ids(int(person)))
         self.assertEqual(self.post(Form.ADD_REGION, {"person": person, "region": "eu"}).status, 303)
+        self.assertEqual(self.post(Form.CREATE_DRAFTS, {"person": person}).status, 303)
+        self.assertGreater(self.drafts(), 0)
         before = self.dump()
 
         def requests(person_id: str, identity_id: str) -> dict[str, Callable[[], Reply]]:
@@ -338,6 +355,12 @@ class IsolationTest(PanelTestCase):
                 "delete-unconfirmed": lambda: self.post(
                     Form.DELETE_PERSON, {"person": person_id}, USER_B
                 ),
+                Form.CREATE_DRAFTS: lambda: self.post(
+                    Form.CREATE_DRAFTS, {"person": person_id}, USER_B
+                ),
+                Form.DISCARD_DRAFTS: lambda: self.post(
+                    Form.DISCARD_DRAFTS, {"person": person_id}, USER_B
+                ),
             }
 
         foreign = requests(person, identity)
@@ -348,6 +371,195 @@ class IsolationTest(PanelTestCase):
                 self.assertEqual(answer, missing[name]())
                 self.assert_fixed(answer, 404, FixedPage.NOT_FOUND)
         self.assertEqual(self.dump(), before)
+
+
+class DraftsTest(PanelTestCase):
+    def eu_person(self) -> str:
+        self.sync()
+        person = str(self.add_person())
+        self.assertEqual(self.post(Form.ADD_REGION, {"person": person, "region": "eu"}).status, 303)
+        return person
+
+    def test_two_presses_draft_every_applicable_broker_once(self) -> None:
+        """Covers AE1, R8, R10, R11.
+
+        A press drafts one request per applicable broker and law, so the count is
+        the sum of the laws over the applicable brokers; in ``eu`` alone every
+        broker has exactly one law (GDPR), so it equals the number of brokers.
+        """
+        person = self.eu_person()
+        with contextlib.closing(store.connect(self.db)) as conn:
+            brokers = applicable_entries(["eu"], store.load_current(conn), NOW).brokers
+        expected = sum(len(entry.bases) for entry in brokers)
+        self.assertEqual(expected, len(brokers))
+        self.assertGreater(expected, 0)
+        self.assertEqual(self.shown_drafts(person)[0], 0)
+
+        first = self.post(Form.CREATE_DRAFTS, {"person": person})
+
+        self.assertEqual(
+            (first.status, first.header("Location")), (303, f"person?id={person}&done=drafted")
+        )
+        count, text, forms = self.shown_drafts(person)
+        self.assertEqual(count, expected)
+        self.assertIn(ui_text.DRAFTS_NOT_SENT, text)
+        self.assertEqual(forms, [Form.CREATE_DRAFTS, Form.DISCARD_DRAFTS])
+        self.assertEqual(self.drafts(), expected)
+        drafted = self.get(f"/{first.header('Location')}")
+        (notice,) = Parsed(drafted.body).by_class("notice")
+        self.assertEqual(notice.text, ui_text.NOTICES[Notice.DRAFTED])
+
+        second = self.post(Form.CREATE_DRAFTS, {"person": person})
+
+        self.assertEqual(
+            (second.status, second.header("Location")), (303, f"person?id={person}&done=unchanged")
+        )
+        self.assertEqual(self.shown_drafts(person)[0], expected)
+        self.assertEqual(self.drafts(), expected)
+
+    def test_discard_removes_the_drafts_and_the_discard_button(self) -> None:
+        person = self.eu_person()
+        self.assertEqual(self.post(Form.CREATE_DRAFTS, {"person": person}).status, 303)
+
+        reply = self.post(Form.DISCARD_DRAFTS, {"person": person})
+
+        self.assertEqual(
+            (reply.status, reply.header("Location")), (303, f"person?id={person}&done=discarded")
+        )
+        count, _, forms = self.shown_drafts(person)
+        self.assertEqual((count, forms), (0, [Form.CREATE_DRAFTS]))
+        self.assertEqual(self.drafts(), 0)
+
+    def test_page_says_why_nothing_can_be_drafted_and_a_press_writes_nothing(self) -> None:
+        unsynced = str(self.add_person(name="Before Sync"))
+        before_sync = self.shown_drafts(unsynced)
+        self.sync()
+        no_region = str(self.add_person(name="No Region"))
+        uk_only = str(self.add_person(name="Uk Only"))
+        self.assertEqual(
+            self.post(Form.ADD_REGION, {"person": uk_only, "region": "uk"}).status, 303
+        )
+        cases = {
+            "before the first sync": (before_sync, ui_text.REGIONS_AFTER_SYNC),
+            "no region": (self.shown_drafts(no_region), ui_text.NO_REGION_FOR_DRAFTS),
+            "only uk": (self.shown_drafts(uk_only), "noch keine Anträge (Erstausbau EU/USA)"),
+        }
+        for name, ((count, text, forms), why) in cases.items():
+            with self.subTest(name):
+                self.assertEqual((count, forms), (0, []))
+                self.assertTrue(text.endswith(why), text)
+
+        for person in (no_region, uk_only):
+            with self.subTest(press=person):
+                reply = self.post(Form.CREATE_DRAFTS, {"person": person})
+                self.assertEqual(
+                    (reply.status, reply.header("Location")), (303, f"person?id={person}")
+                )
+        self.assertEqual(self.drafts(), 0)
+
+    def test_drafts_left_after_the_region_went_can_still_be_discarded(self) -> None:
+        person = self.eu_person()
+        self.assertEqual(self.post(Form.CREATE_DRAFTS, {"person": person}).status, 303)
+        drafted = self.drafts()
+        self.assertEqual(
+            self.post(Form.REMOVE_REGION, {"person": person, "region": "eu"}).status, 303
+        )
+
+        count, text, forms = self.shown_drafts(person)
+
+        self.assertEqual((count, forms), (drafted, [Form.DISCARD_DRAFTS]))
+        self.assertTrue(text.endswith(ui_text.NO_REGION_FOR_DRAFTS + ui_text.DISCARD_DRAFTS_BUTTON))
+
+    def test_missing_or_another_forms_token_gets_the_fixed_forbidden_page(self) -> None:
+        person = self.eu_person()
+        self.assertEqual(self.post(Form.CREATE_DRAFTS, {"person": person}).status, 303)
+        before = self.dump()
+        other = {Form.CREATE_DRAFTS: Form.DISCARD_DRAFTS, Form.DISCARD_DRAFTS: Form.CREATE_DRAFTS}
+        for form, foreign in other.items():
+            tokens = {"missing": None, "other form": mint_token(KEY, HaUser(id=USER_A), foreign)}
+            for name, token in tokens.items():
+                with self.subTest(form=form, token=name):
+                    reply = self.post(form, {"person": person}, token=token)
+                    self.assert_fixed(reply, 403, FixedPage.FORBIDDEN)
+        self.assertEqual(self.dump(), before)
+
+
+class OnChangeTest(PanelTestCase):
+    def test_runs_once_after_each_successful_write_and_never_after_a_refused_one(self) -> None:
+        calls: list[None] = []
+        self.start(
+            on_change=lambda: calls.append(None),
+            open_database=lambda: _quick(store.connect(self.db)),
+        )
+        self.sync()
+        person = str(self.add_person())
+        self.assertEqual(len(calls), 1)
+        first = str(self.identity_ids(int(person))[0])
+        email = {"person": person, "kind": "email", "status": "current", "email": "e2@example.org"}
+        pair = {"person": person, "identity": first}
+        writes = [
+            (Form.ADD_IDENTITY, email),
+            (Form.ADD_IDENTITY, email),
+            (Form.ADD_REGION, {"person": person, "region": "eu"}),
+            (Form.CREATE_DRAFTS, {"person": person}),
+            (Form.CREATE_DRAFTS, {"person": person}),
+            (Form.DISCARD_DRAFTS, {"person": person}),
+            (Form.REMOVE_REGION, {"person": person, "region": "eu"}),
+            (Form.CREATE_DRAFTS, {"person": person}),
+            (Form.SET_IDENTITY_STATUS, pair | {"status": "former"}),
+            (Form.DELETE_IDENTITY, pair),
+        ]
+        for form, fields in writes:
+            with self.subTest(form=form, fields=fields):
+                before = len(calls)
+                self.assertEqual(self.post(form, fields).status, 303)
+                self.assertEqual(len(calls), before + 1)
+
+        holder = store.connect(self.db)
+        self.addCleanup(holder.close)
+        holder.execute("BEGIN IMMEDIATE")
+        busy = self.post(Form.CREATE_DRAFTS, {"person": person})
+        holder.execute("ROLLBACK")
+        only = str(self.identity_ids(int(person))[0])
+        refused = {
+            "busy": lambda: busy,
+            "missing token": lambda: self.post(Form.CREATE_DRAFTS, {"person": person}, token=None),
+            "cross-site": lambda: self.post(
+                Form.DISCARD_DRAFTS, {"person": person}, headers=[("Sec-Fetch-Site", "cross-site")]
+            ),
+            "foreign person": lambda: self.post(Form.CREATE_DRAFTS, {"person": person}, USER_B),
+            "missing person": lambda: self.post(Form.DISCARD_DRAFTS, {"person": MISSING}),
+            "field error": lambda: self.post(Form.ADD_PERSON, {"name": "", "email": "x"}),
+            "last current mail": lambda: self.post(
+                Form.DELETE_IDENTITY, {"person": person, "identity": only}
+            ),
+            "bad form": lambda: self.post(Form.CREATE_DRAFTS, {"person": "0"}),
+            "mailbox test": lambda: self.post(Form.MAILBOX_TEST, {}),
+            "view": lambda: self.get(f"/person?id={person}"),
+        }
+        before = len(calls)
+        statuses = {name: send().status for name, send in refused.items()}
+        self.assertEqual(
+            statuses,
+            {
+                "busy": 503,
+                "missing token": 403,
+                "cross-site": 403,
+                "foreign person": 404,
+                "missing person": 404,
+                "field error": 400,
+                "last current mail": 400,
+                "bad form": 400,
+                "mailbox test": 303,
+                "view": 200,
+            },
+        )
+        self.assertEqual(len(calls), before)
+
+        self.assertEqual(
+            self.post(Form.DELETE_PERSON, {"person": person, "confirm": "yes"}).status, 303
+        )
+        self.assertEqual(len(calls), before + 1)
 
 
 class LastCurrentEmailTest(PanelTestCase):
@@ -828,6 +1040,8 @@ class WalTest(PanelTestCase):
             Form.ADD_IDENTITY: {"person": person, "kind": "email", "status": "former"}
             | {"email": "old@example.org"},
             Form.ADD_REGION: {"person": person, "region": "eu"},
+            Form.CREATE_DRAFTS: {"person": person},
+            Form.DISCARD_DRAFTS: {"person": person},
             Form.DELETE_PERSON: {"person": person, "confirm": "yes"},
         }
         for form, fields in writes.items():
