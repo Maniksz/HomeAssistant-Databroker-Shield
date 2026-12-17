@@ -1,5 +1,9 @@
 /*
- * Databroker Shield panel: a copy of Home Assistant's look, without web fonts or assets.
+ * Databroker Shield panel: Home Assistant's look, without web fonts or assets.
+ * Values follow the HA frontend (color.globals.ts, core.globals.ts, ha-card, ha-button):
+ * neutral text and surfaces, 12px cards, 40px pill buttons, filled text fields and
+ * spacing on the 4px grid. Ingress shows the panel in an iframe, so HA's own custom
+ * properties never reach it; the panel follows the device's light or dark setting.
  * Every colour is a token in the light block or the dark block below; rules use only
  * the tokens. Text colours reach 4.5:1 on their background in both schemes, which
  * tests/test_ui_pages.py checks: links and button fills in light mode use a darker
@@ -11,21 +15,25 @@
   --bg: #fafafa;
   --card: #ffffff;
   --border: #e0e0e0;
-  --text: #212121;
-  --muted: #616161;
+  --text: #141414;
+  --muted: #5e5e5e;
   --link: #00708f;
-  --button: #00708f;
+  --button: #007ea3;
   --on-button: #ffffff;
   --danger: #dc3146;
   --on-danger: #ffffff;
-  --error: #c4213a;
-  --notice-bg: #e1f3f9;
+  --error: #b8213a;
+  --field: #f5f5f5;
+  --field-line: #8a8a8a;
+  --notice-bg: #e1f3fc;
   --notice-text: #00566e;
-  --banner-bg: #fde8eb;
+  --success-bg: #e3f1e3;
+  --success-text: #1e5e22;
+  --banner-bg: #fbe3e1;
   --banner-text: #9e1428;
-  --badge-bg: #eeeeee;
+  --badge-bg: #e6e6e6;
   --badge-text: #424242;
-  --warn-bg: #fff3dc;
+  --warn-bg: #fff2db;
   --warn-text: #7a4a00;
 }
 
@@ -34,22 +42,26 @@
     --primary: #18bcf2;
     --bg: #111111;
     --card: #1c1c1c;
-    --border: #3a3a3a;
+    --border: #333333;
     --text: #e1e1e1;
-    --muted: #a6a6a6;
+    --muted: #9b9b9b;
     --link: #18bcf2;
     --button: #18bcf2;
     --on-button: #111111;
-    --danger: #dc3146;
+    --danger: #b30532;
     --on-danger: #ffffff;
-    --error: #ff8a8a;
-    --notice-bg: #0d3a49;
+    --error: #ff8f8f;
+    --field: #272727;
+    --field-line: #8d8d8d;
+    --notice-bg: #1a3341;
     --notice-text: #c9efff;
-    --banner-bg: #4a1720;
+    --success-bg: #1f3121;
+    --success-text: #b9e6bb;
+    --banner-bg: #3c2220;
     --banner-text: #ffd5db;
     --badge-bg: #2e2e2e;
     --badge-text: #e1e1e1;
-    --warn-bg: #3d2b00;
+    --warn-bg: #3b301a;
     --warn-text: #ffd27a;
   }
 }
@@ -77,7 +89,9 @@ a {
   flex-wrap: wrap;
   align-items: center;
   gap: 16px;
-  padding: 12px 16px;
+  min-height: 56px;
+  padding: 0 16px;
+  box-sizing: border-box;
   color: var(--text);
   background-color: var(--card);
   border-bottom: 1px solid var(--border);
@@ -85,7 +99,7 @@ a {
 
 .brand {
   font-size: 20px;
-  line-height: 28px;
+  line-height: 32px;
   text-decoration: none;
 }
 
@@ -97,22 +111,23 @@ a {
 main {
   max-width: 720px;
   margin: 0 auto;
-  padding: 16px;
+  padding: 24px 16px 48px;
 }
 
 h1 {
-  margin: 8px 0 16px;
-  font-size: 24px;
-  line-height: 32px;
+  margin: 0 0 24px;
+  font-size: 28px;
+  line-height: 36px;
   font-weight: 400;
   overflow-wrap: anywhere;
 }
 
 h2 {
-  margin: 0 0 12px;
-  font-size: 20px;
+  margin: 0 0 16px;
+  font-size: 24px;
   line-height: 28px;
   font-weight: 400;
+  letter-spacing: -0.012em;
 }
 
 h3 {
@@ -124,7 +139,7 @@ h3 {
 
 .card {
   margin: 0 0 16px;
-  padding: 16px;
+  padding: 20px 16px 16px;
   border: 1px solid var(--border);
   border-radius: 12px;
   color: var(--text);
@@ -132,22 +147,34 @@ h3 {
 }
 
 .list {
-  margin: 0 0 8px;
+  margin: 0 -16px 8px;
   padding: 0;
   list-style: none;
 }
 
 .card.list {
-  padding: 8px 16px;
+  margin: 0 0 16px;
+  padding: 0;
 }
 
 .item {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  padding: 8px 0;
-  border-bottom: 1px solid var(--border);
+  gap: 4px 8px;
+  min-height: 56px;
+  padding: 8px 16px;
+  box-sizing: border-box;
+  border-top: 1px solid var(--border);
+}
+
+.list .item:first-child {
+  border-top: 0;
+}
+
+.value {
+  font-size: 16px;
+  line-height: 24px;
 }
 
 .identity .value,
@@ -159,14 +186,16 @@ h3 {
 .actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 0 4px;
+  margin-left: auto;
 }
 
 .badge {
-  padding: 0 8px;
-  border-radius: 12px;
+  padding: 2px 8px;
+  border-radius: 8px;
   font-size: 12px;
-  line-height: 20px;
+  line-height: 16px;
+  font-weight: 500;
   color: var(--badge-text);
   background-color: var(--badge-bg);
 }
@@ -202,7 +231,21 @@ legend {
   display: block;
   margin: 0 0 4px;
   padding: 0;
+  font-size: 12px;
+  line-height: 16px;
   font-weight: 500;
+  color: var(--muted);
+}
+
+fieldset.field label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  margin: 0 24px 0 0;
+  font-size: 14px;
+  font-weight: 400;
+  color: var(--text);
 }
 
 .required {
@@ -213,46 +256,64 @@ input[type="text"],
 select {
   box-sizing: border-box;
   width: 100%;
-  height: 40px;
-  padding: 0 12px;
-  border: 1px solid var(--muted);
-  border-radius: 4px;
+  height: 48px;
+  padding: 0 16px;
+  border: 0;
+  border-bottom: 1px solid var(--field-line);
+  border-radius: 4px 4px 0 0;
   font: inherit;
+  font-size: 16px;
   color: var(--text);
-  background-color: var(--card);
+  background-color: var(--field);
+}
+
+input[type="radio"],
+input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--primary);
 }
 
 input[aria-invalid="true"],
 select[aria-invalid="true"] {
-  border-color: var(--error);
+  border-bottom: 2px solid var(--error);
 }
 
 .field-error {
   margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 16px;
   color: var(--error);
 }
 
 .button {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   height: 40px;
-  padding: 0 24px;
+  padding: 0 16px;
   border: 0;
-  border-radius: 20px;
+  border-radius: 9999px;
   font: inherit;
   font-weight: 500;
+  white-space: nowrap;
   cursor: pointer;
   color: var(--on-button);
   background-color: var(--button);
 }
 
 .button.secondary {
-  border: 1px solid var(--border);
   color: var(--link);
   background-color: var(--card);
 }
 
 .button.danger {
+  color: var(--error);
+  background-color: var(--card);
+}
+
+.button.loud-danger {
   color: var(--on-danger);
   background-color: var(--danger);
 }
@@ -265,21 +326,50 @@ select:focus-visible,
   outline-offset: 2px;
 }
 
-.notice {
+.notice,
+.banner,
+.blocked {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
   margin: 0 0 16px;
   padding: 12px 16px;
-  border-radius: 12px;
+  border-radius: 8px;
+}
+
+.notice {
   color: var(--notice-text);
   background-color: var(--notice-bg);
 }
 
 .banner,
 .blocked {
-  margin: 0 0 16px;
-  padding: 12px 16px;
-  border-radius: 12px;
   color: var(--banner-text);
   background-color: var(--banner-bg);
+}
+
+.notice::before,
+.banner::before,
+.blocked::before {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  box-sizing: border-box;
+  border: 2px solid;
+  border-radius: 50%;
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 700;
+  text-align: center;
+}
+
+.notice::before {
+  content: "i";
+}
+
+.banner::before,
+.blocked::before {
+  content: "!";
 }
 
 .result {
@@ -289,11 +379,26 @@ select:focus-visible,
 dl {
   display: grid;
   grid-template-columns: max-content 1fr;
-  gap: 4px 16px;
   margin: 0;
 }
 
+dt,
 dd {
   margin: 0;
+  padding: 12px 0;
+  border-top: 1px solid var(--border);
+}
+
+dt {
+  padding-right: 24px;
+  color: var(--muted);
+}
+
+dd {
   overflow-wrap: anywhere;
+}
+
+dt:first-of-type,
+dt:first-of-type + dd {
+  border-top: 0;
 }

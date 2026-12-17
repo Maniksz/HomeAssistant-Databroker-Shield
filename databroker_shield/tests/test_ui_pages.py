@@ -1246,7 +1246,13 @@ class StyleSheetTest(unittest.TestCase):
 
         self.assertEqual(set(light), set(dark))
         self.assertEqual((light["--primary"], dark["--primary"]), ("#009ac7", "#18bcf2"))
-        self.assertEqual((light["--danger"], dark["--danger"]), ("#dc3146", "#dc3146"))
+        # HA's neutral text, background and card colours (frontend color.globals.ts).
+        self.assertEqual((light["--text"], dark["--text"]), ("#141414", "#e1e1e1"))
+        self.assertEqual((light["--muted"], dark["--muted"]), ("#5e5e5e", "#9b9b9b"))
+        self.assertEqual((light["--bg"], dark["--bg"]), ("#fafafa", "#111111"))
+        self.assertEqual((light["--card"], dark["--card"]), ("#ffffff", "#1c1c1c"))
+        # HA's loud danger fill: red-50 in light, red-40 in dark.
+        self.assertEqual((light["--danger"], dark["--danger"]), ("#dc3146", "#b30532"))
         self.assertEqual(dark["--button"], "#18bcf2")
         self.assertLess(luminance(light["--button"]), luminance(light["--primary"]))
         self.assertLess(luminance(light["--link"]), luminance(light["--primary"]))
@@ -1270,9 +1276,39 @@ class StyleSheetTest(unittest.TestCase):
         self.assertRegex(STYLE, r"font-family: Roboto, ")
 
     def test_ha_shapes(self) -> None:
-        self.assertIn("border-radius: 12px", STYLE)
-        self.assertIn("height: 40px", STYLE)
-        self.assertIn("border-radius: 20px", STYLE)
+        rules = {
+            rule["selector"].strip(): declarations(rule["body"]) for rule in _RULE.finditer(STYLE)
+        }
+        # ha-card: 12px corners, a divider border, no shadow.
+        self.assertEqual(rules[".card"]["border-radius"], "12px")
+        self.assertEqual(rules[".card"]["border"], "1px solid var(--border)")
+        self.assertNotIn("box-shadow", rules[".card"])
+        # ha-button: 40px pill, 16px inline padding, medium weight.
+        self.assertEqual(rules[".button"]["height"], "40px")
+        self.assertEqual(rules[".button"]["border-radius"], "9999px")
+        self.assertEqual(rules[".button"]["padding"], "0 16px")
+        self.assertEqual(rules[".button"]["font-weight"], "500")
+        # A row's own buttons are plain: no fill of their own.
+        for variant in (".button.secondary", ".button.danger"):
+            with self.subTest(variant=variant):
+                self.assertEqual(rules[variant]["background-color"], "var(--card)")
+        # A filled text field: tinted fill, a bottom line, top corners rounded.
+        field = rules['input[type="text"],\nselect']
+        self.assertEqual(field["background-color"], "var(--field)")
+        self.assertEqual(field["border-bottom"], "1px solid var(--field-line)")
+        self.assertEqual(field["border-radius"], "4px 4px 0 0")
+
+    def test_spacing_stays_on_the_4px_grid(self) -> None:
+        spacing = {"margin", "padding", "gap", "row-gap", "column-gap"}
+        lengths = [
+            int(n)
+            for rule in _RULE.finditer(STYLE)
+            for name, value in declarations(rule["body"]).items()
+            if name.split("-")[0] in spacing or name in spacing
+            for n in re.findall(r"(\d+)px", value)
+        ]
+        self.assertGreater(len(lengths), 20)
+        self.assertEqual({n for n in lengths if n % 4 and n != 2}, set())
 
 
 def outline(page: bytes) -> list[str]:
