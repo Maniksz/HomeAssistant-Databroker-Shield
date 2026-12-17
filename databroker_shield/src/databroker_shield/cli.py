@@ -1,13 +1,15 @@
 """Command line: parse arguments, call the modules, print results.
 
 No business rules live here. Exit code 0 means done or up to date; 1 means
-nothing was written and stderr has a one-line reason.
+nothing was written and stderr has a one-line reason. ``serve`` runs until
+it is stopped and returns 1 only when it cannot go on.
 """
 
 import argparse
 import dataclasses
 import sqlite3
 import sys
+import time
 import urllib.request
 from collections.abc import Callable, Sequence
 from contextlib import closing
@@ -22,10 +24,16 @@ from databroker_shield import (
     people,
     report,
     scan,
+    service,
     store,
 )
-from databroker_shield.settings import DEFAULT_OPTIONS, load_options
 from databroker_shield.report import shown as _shown
+from databroker_shield.settings import (
+    DEFAULT_OPTIONS,
+    SettingsError,
+    load_app_options,
+    load_options,
+)
 from databroker_shield.sync import Change, ChangeType
 from databroker_shield.upstream import ParseError, RecordKind
 
@@ -40,6 +48,8 @@ _EXPECTED_ERRORS = (
     ValueError,
     sqlite3.Error,
 )
+# Only these stop the app with their message; any other error shows its class only.
+_START_ERRORS = (SettingsError, store.SchemaTooNewError, sqlite3.Error)
 _SHOWS_FIELDS = (ChangeType.CHANGED, ChangeType.READDED)
 _NO_PLACES = "No legal regions yet; run sync first."
 _REASONS = {
@@ -57,6 +67,7 @@ class _Env:
     opener: Callable
     clock: Callable[[], datetime]
     imap_factory: imap_client.Factory
+    sleep: Callable[[float], None]
 
 
 def main(
@@ -67,12 +78,16 @@ def main(
     opener: Callable = urllib.request.urlopen,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     imap_factory: imap_client.Factory = imap_client.tls_connection,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
     if args.command == "sync" and args.from_dir and (args.repo or args.ref):
         parser.error("--from-dir cannot be combined with --repo or --ref")
-    env = _Env(out or sys.stdout, err or sys.stderr, opener, clock, imap_factory)
+    env = _Env(out or sys.stdout, err or sys.stderr, opener, clock, imap_factory, sleep)
+    if args.command == "serve":
+        # Before the shared connection: a cycle opens its own, and serve owns its errors.
+        return _serve(args, env)
     try:
         with closing(store.connect(args.db)) as conn:
             return args.handler(args, conn, env)
@@ -147,6 +162,15 @@ def _parser() -> argparse.ArgumentParser:
     )
     scan_parser.set_defaults(handler=_scan)
 
+    serve_parser = commands.add_parser(
+        "serve", help="run sync and scan unattended every interval_hours, as the app does"
+    )
+    serve_parser.add_argument(
+        "--options",
+        default=DEFAULT_OPTIONS,
+        help=f"Home Assistant app options (default {DEFAULT_OPTIONS})",
+    )
+
     evidence_parser = commands.add_parser("evidence", help="list evidence found by scans")
     evidence_commands = evidence_parser.add_subparsers(dest="action", required=True)
     evidence_commands.add_parser("list", help="list every evidence row").set_defaults(
@@ -172,6 +196,27 @@ def _parser() -> argparse.ArgumentParser:
     identity_delete.add_argument("identity_id", type=int)
     identity_delete.set_defaults(handler=_identity_delete)
     return parser
+
+
+def _serve(args: argparse.Namespace, env: _Env) -> int:
+    """Check options and database once, then loop; only a start-time error ends it."""
+    try:
+        options = load_app_options(args.options)
+        store.connect(args.db).close()
+        service.serve(
+            args.db,
+            options,
+            out=env.out,
+            opener=env.opener,
+            imap_factory=env.imap_factory,
+            clock=env.clock,
+            sleep=env.sleep,
+        )
+    except _START_ERRORS as error:
+        print(f"error: {error}", file=env.err)
+    except Exception as error:  # its text could carry a secret (R10, R12)
+        print(f"error: unexpected {type(error).__name__}; the app stops", file=env.err)
+    return 1
 
 
 def _sync(args: argparse.Namespace, conn: sqlite3.Connection, env: _Env) -> int:

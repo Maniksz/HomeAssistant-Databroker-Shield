@@ -6,6 +6,7 @@ import io
 import json
 import shutil
 import socket
+import sqlite3
 import tempfile
 import unittest
 from datetime import UTC, datetime
@@ -632,6 +633,149 @@ class ScanCommandTest(CliTestCase):
         self.assertNotIn("\x1b", out)
 
 
+class Stop(BaseException):
+    """Ends the serve loop from the injected sleep; not an Exception, so serve cannot catch it."""
+
+
+def _stop_sleep(seconds: float) -> None:
+    raise Stop
+
+
+class ServeCommandTest(CliTestCase):
+    def options(self, **changes) -> str:
+        path = self.tmp / "options.json"
+        options = {
+            "interval_hours": 24,
+            "upstream_repo": "gary23w/f-ck_data_brokers",
+            "upstream_ref": "main",
+            "mailbox_host": "127.0.0.1",
+            "mailbox_port": 1,
+            "mailbox_user": USER,
+            "mailbox_password": SENTINEL,
+            "mailbox_address": MAILBOX,
+        }
+        path.write_text(json.dumps(options | changes))
+        return str(path)
+
+    def serve(self, options: str, *, clock=lambda: NOW, sleep=_stop_sleep) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        code = main(
+            ["--db", self.db, "serve", "--options", options],
+            out=out,
+            err=err,
+            opener=_serve_fixture("new"),
+            clock=clock,
+            imap_factory=_no_imap,
+            sleep=sleep,
+        )
+        return code, out.getvalue(), err.getvalue()
+
+    def assert_stops(self, result: tuple[int, str, str], message: str, secret: str = SENTINEL):
+        """Covers R10 and R12 on one start-time exit path."""
+        code, out, err = result
+        self.assertEqual((code, out, err), (1, "", f"error: {message}\n"))
+        for path in self.tmp.glob("test.sqlite3*"):
+            with self.subTest(path=path.name):
+                self.assertNotIn(secret.encode(), path.read_bytes())
+        for part in secret.split():
+            self.assertNotIn(part, err)
+
+    def test_interval_out_of_range_stops_before_the_database_exists(self) -> None:
+        """Covers AE3."""
+        options = self.options(interval_hours=0)
+
+        self.assert_stops(
+            self.serve(options),
+            f"options file {options}: interval_hours must be a whole number from 1 to 168",
+        )
+        self.assertFalse(Path(self.db).exists())
+
+    def test_password_with_a_space_stops_with_the_rule_and_without_the_value(self) -> None:
+        """Covers AE3."""
+        options = self.options(mailbox_password="qzxv wkpj")
+
+        self.assert_stops(
+            self.serve(options),
+            f"options file {options}: mailbox_password may contain only printable ASCII"
+            " characters without spaces; enter a Gmail app password without the spaces Google"
+            " displays",
+            secret="qzxv wkpj",
+        )
+
+    def test_database_of_a_newer_schema_stops_the_app(self) -> None:
+        """Covers AE3."""
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
+            conn.execute("PRAGMA user_version = 99")
+
+        self.assert_stops(
+            self.serve(self.options()),
+            "database schema version 99 is newer than this app supports (3); update the app",
+        )
+
+    def test_missing_options_file_names_only_the_file(self) -> None:
+        path = self.tmp / "absent.json"
+
+        self.assert_stops(
+            self.serve(str(path)), f"cannot read options file {path}: No such file or directory"
+        )
+
+    def test_malformed_upstream_repo_names_the_key_without_the_value(self) -> None:
+        options = self.options(upstream_repo="x/y/z")
+
+        self.assert_stops(
+            self.serve(options),
+            f"options file {options}: upstream_repo must have the form owner/name",
+        )
+
+    def test_unexpected_error_outside_a_step_stops_the_app_by_class_only(self) -> None:
+        def clock():
+            raise RuntimeError(f"{SENTINEL} {MAILBOX}")
+
+        code, out, err = self.serve(self.options(), clock=clock)
+
+        self.assertEqual((code, out), (1, ""))
+        self.assertEqual(err, "error: unexpected RuntimeError; the app stops\n")
+
+    def test_valid_options_run_a_cycle_and_print_its_status_block(self) -> None:
+        slept = []
+
+        def sleep(seconds: float) -> None:
+            slept.append(seconds)
+            raise Stop
+
+        with self.assertRaises(Stop):
+            self.serve(self.options(), sleep=sleep)
+
+        self.assertEqual(slept, [24 * 3600])
+        with contextlib.closing(store.connect(self.db)) as conn:
+            (runs,) = conn.execute("SELECT count(*) FROM sync_run").fetchone()
+        self.assertEqual(runs, 1)
+
+    def test_status_block_goes_to_stdout_without_the_mailbox(self) -> None:
+        out = io.StringIO()
+        with self.assertRaises(Stop):
+            main(
+                ["--db", self.db, "serve", "--options", self.options()],
+                out=out,
+                err=io.StringIO(),
+                opener=_serve_fixture("new"),
+                clock=lambda: NOW,
+                imap_factory=_no_imap_but_refused,
+                sleep=_stop_sleep,
+            )
+
+        lines = out.getvalue().splitlines()
+        self.assertEqual(lines[0], "Cycle started 2026-12-17T09:00:00+00:00")
+        self.assertEqual(lines[-2], "Scan failed: could not connect to the mail server")
+        self.assertEqual(lines[-1], "Next cycle: 2026-12-18T09:00:00+00:00")
+        for secret in (SENTINEL, USER, MAILBOX):
+            self.assertNotIn(secret, out.getvalue())
+
+
+def _no_imap_but_refused(host, port):
+    raise ConnectionRefusedError(f"{SENTINEL} refused")
+
+
 class HelpTest(unittest.TestCase):
     def test_help_lists_the_command_groups(self) -> None:
         out = io.StringIO()
@@ -639,7 +783,7 @@ class HelpTest(unittest.TestCase):
             main(["--help"])
 
         self.assertEqual(exit_.exception.code, 0)
-        for command in ("sync", "person", "identity", "region", "scan", "evidence"):
+        for command in ("sync", "person", "identity", "region", "scan", "serve", "evidence"):
             self.assertIn(command, out.getvalue())
 
 
