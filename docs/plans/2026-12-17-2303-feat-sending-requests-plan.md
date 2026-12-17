@@ -1,0 +1,1026 @@
+---
+title: Sending Requests with Approval and Confirmed Addresses (Slice 6a) - Plan
+type: feat
+date: 2026-12-17
+artifact_contract: ce-unified-plan/v1
+product_contract_source: ce-plan-bootstrap
+execution: code
+deepened: 2026-12-17
+---
+
+# Sending Requests with Approval and Confirmed Addresses (Slice 6a) - Plan
+
+## Goal Capsule
+
+- **Objective:** A household member's data-protection requests actually reach the data brokers that apply to them, and only after the person's owner has seen and approved what will be sent. Each request names only mail addresses the person has proven to control, leaves from the shared work mailbox, and is recorded so that a later slice can match the broker's reply to it.
+- **Means:** confirmation codes and request letters go out over SMTP from the work mailbox through one background sender thread in `serve` (KTD5, KTD6). Approval is a form on the person's page in the Ingress panel (KTD10). Migration 7 adds the approval, letter and ledger data (KTD1).
+- **Authority:** the user's messages beat this plan. Inside the plan, Requirements (R) win on behaviour, Key Technical Decisions (KTD) win on mechanism, and units follow both. `docs/konzept.md` holds product intent for later slices; U11 updates it where this plan's decisions change it.
+- **Execution profile:** `ce-work`, strictly ub-mode: data shape first, failing test first, illegal states unrepresentable, parse at the boundary, pure core with a thin I/O shell, idempotent writes, one small commit per unit with why, what and proof, an action log at the end, the glossary kept current. Stage files by explicit path only.
+- **Stop conditions:** stop and ask when work would:
+  - connect to any real mail server, or to any SMTP or IMAP host other than a local fake (the real-Gmail check in R26 is the user's step, run only after the user's explicit go);
+  - send a letter or code before the owner's approval or request on the panel, or from any address other than the work mailbox;
+  - put the app password or `SUPERVISOR_TOKEN` into a log line, the database, a mail, an HA state, attribute or notification, a panel response, a test fixture or the repository;
+  - put a birth date, an ID document, a phone number, a postal address or an unconfirmed address into a letter;
+  - send for a region outside the first build-out (EU and US);
+  - put a real mailbox address, a real password or household data anywhere in the repository;
+  - add a runtime dependency outside the standard library, JavaScript in the panel, or a custom integration;
+  - touch the untracked `*.sh`, `umzug-*.md` or `.impeccable/` in the repo root, or push.
+- **Who finishes:** U1–U11 are implemented via `ce-work` on branch `feat/slice-1-broker-sync`, including the Docker smoke run. The user rebuilds the app in Home Assistant, sets the SMTP options and runs the real-Gmail check in steps, each after an explicit go (R26). Nothing is pushed.
+
+---
+
+## Product Contract
+
+### Summary
+
+The owner of a person can confirm each of the person's mail addresses with a six-digit code that the app mails from the work mailbox. Once at least one address is confirmed, the owner reviews the person's drafts on the panel, sees the letter each law produces and how many brokers can be mailed, and approves them with one ticked confirmation. A sender thread then mails one letter per broker from the work mailbox, paced under a daily limit, and records reference, Message-ID, recipient and time of each letter. A broker's mail that arrives after the first letter to it counts as a reply, not as new evidence. The person's sensor gains counts of approved and sent requests.
+
+### Problem Frame
+
+Slice 5 left every person with hundreds of drafts and no way to send them. The concept's premise is that the request itself is the scan, so nothing protects a person until requests actually go out. Three rules block a naive "send all drafts" button. A request must only name addresses the person controls, or the app could ask brokers about a stranger's data; until now no address can be confirmed. Nobody wants hundreds of legal letters to leave in their name without seeing them first. And the work mailbox's scan would read every broker reply as fresh evidence, which raises sensors, sends notifications and, once evidence triggers drafts, sends more requests.
+
+Research added three constraints. Consumer Gmail allows 500 mails a day, shared by every person's letters and every code mail, so one person's batch of about 800 drafts takes days. A broker may treat the shared mailbox as an agent and ask for proof of authority, and outside California US laws let agents only opt out. The upstream law table has no Art. 15 text and no broker category, so the letter text and the address-trader rule have no data to stand on.
+
+### Key Decisions
+
+- **Requests and code mails leave only from the shared work mailbox.** (session-settled: user-directed — chosen over sending from a person's own address: nobody should send from their own mail.) Governs R1, R13.
+- **The first build-out covers only EU and US legal regions.** (session-settled: user-directed — chosen over every upstream region at once: effort per law.) Governs R10.
+- **The app password lives only in the app options.** (session-settled: user-approved — chosen over encrypting it in the database: the key would sit on the same disk.) Governs R22.
+- **Stdlib-only Python 3.14 runtime, English code, German panel text, English public texts without emoji, a publishable app without household data.** (session-settled: user-directed — chosen over third-party runtime dependencies and over German public texts: a public app repository for others.) Governs R23, R24.
+- **Nothing is sent without the owner's explicit approval on the panel.** The concept has required this since the brainstorm. Governs R8, R9.
+- **Mail addresses are confirmed by a code sent by mail before they are protected or named in a request.** Approved in the concept, row 6. Governs R1–R7.
+- **A broker's mail after the first letter to it is a reply, not evidence.** Otherwise requests and replies feed each other (concept, row 6). Governs R19.
+- **Letters never carry an ID document or a birth date; the postal address goes only to address traders.** The concept's data-minimisation rule. Conflict call-out: no broker category exists in the code or in upstream's data, so in 6a no broker is an address trader and no letter carries a postal address. The concept's second case, "brokers that ask for it", needs reply recognition and belongs to 6b. Governs R14.
+
+### Requirements
+
+**Confirming mail addresses**
+
+- R1. On a person's page, the owner can ask for a confirmation code for each current, unconfirmed mail address. The app mails the code from the work mailbox to that address.
+- R2. The owner enters the code on the panel. A correct, valid code confirms the address; a wrong one uses up one of five attempts.
+- R3. A code is valid for 24 hours from sending and works once. It dies after five wrong attempts, at an app restart, and when its address is deleted or marked former. A new code can be asked for 10 minutes after the last one. At most 3 codes a day go to one address and at most 3 a day are asked for by one HA user, also when the address is deleted and added again; a request over a limit is refused at once, not queued.
+- R4. The code mail has fixed text and the code. It never contains a person's name or any text an HA user typed.
+- R5. The work mailbox's own address can never be confirmed as a person's address, in any spelling that delivers to it (for Gmail: dots, `+tag` and `googlemail.com`).
+- R6. Confirming an address never announces evidence that already existed for that address when it was confirmed.
+- R7. Only confirmed addresses are protected. They alone link evidence to a person, as today, and they alone appear in letters. A confirmed address stays confirmed when it is marked former.
+
+**Approving**
+
+- R8. Nothing reaches a broker before the owner approves it on the person's page. One approval covers all of the person's sendable drafts and needs a ticked confirmation.
+- R9. Before approving, the owner sees what will be sent: the number of brokers per law, the letter of each law as a broker will receive it, each broker with the address its letter goes to, the number of drafts that cannot be sent and why, and the estimated number of days at the daily limit.
+- R10. A draft is sendable only if all of these hold:
+  - the person has an owner and at least one confirmed current address;
+  - the person's name contains only letters, spaces, hyphens, apostrophes and periods;
+  - the broker still applies to one of the person's first-build-out regions under the draft's law;
+  - the broker has a usable mail address: one plain address, not the work mailbox and not an address of any person;
+  - no letter to that broker for this person was sent, or may have been sent, in the last 6 months.
+
+  This is checked at approval and again right before sending. A request also returns to draft at sending time when its recipient or its law text differs from what the owner approved, for example after an upstream sync.
+- R11. The owner can withdraw the approval of everything not yet handed to the mail server. The owner can queue again any request whose delivery was refused or is unknown; a withdrawn unknown letter still counts for the 6-month interval.
+- R12. Pressing "Entwürfe anlegen" never creates a second open request (draft or approved) for the same person, broker and law. It skips brokers that got a letter for this person in the last 6 months. A request to a broker that got one earlier is the next round and refers to the previous one.
+
+**Sending**
+
+- R13. Letters leave only from the work mailbox over SMTP with TLS: one mail per person and broker, covering every law of the approved requests. Each mail carries a reference that is unique in the app, in its subject and its body.
+- R14. A letter names the person and the person's confirmed addresses, current and former, and nothing else about them. It never names a phone number, a postal address, an unconfirmed address or the work mailbox's login.
+- R15. The app sends at most `daily_send_limit` mails in any 24 hours, code mails included, with a pause of at least one minute between two mails. Code mails go before letters.
+- R16. When the server reports a daily quota, rate limiting, suspected spam or a refused login, all sending pauses. Quota, rate and spam pauses survive a restart. A refused login pauses until the app restarts. The panel and the work mailbox sensor show the pause.
+- R17. The app never sends a letter twice on its own. A letter whose content was handed over but not confirmed by the server, including after a crash, is marked "unknown" and waits for the owner (R11).
+- R18. Each letter keeps its reference, Message-ID, recipient, sender address, the laws it covered, state and time until its person is deleted. Which brokers were ever written to, and when first, is kept even after.
+
+**Replies**
+
+- R19. A broker's mail that reaches the work mailbox at or after the first letter to that broker is a reply. It neither creates nor widens evidence, so it raises no sensor, triggers no notification and starts no draft.
+
+**What people see**
+
+- R20. A person's sensor keeps its state (brokers that apply) and gains the attributes `approved`, `sent` and `needs_attention` (unknown or refused). The work mailbox sensor gains `sending` (`off`, `ready`, `paused`, `blocked`) and `sent_24h`. No sensor shows an address, a region, a broker or a reference.
+- R21. Without SMTP settings, the code and approval buttons are absent and the page says how to set up sending. Nothing is queued to go out later.
+
+**Secrets, data and documentation**
+
+- R22. The app password never appears in the database, a log line, an error, a panel response, an HA state, attribute or notification, a mail, a test fixture or the repository. Tests prove this on every new path with an invented sentinel.
+- R23. Code and tests use only invented `example.org`-style data for persons, addresses and mailboxes. No real mailbox address enters the repository.
+- R24. README, DOCS.md and CHANGELOG describe sending in English without emoji. The concept, glossary and installation guide, which are German, describe Slice 6a as built and record this plan's reversible decisions. The app version becomes 0.5.0.
+- R25. The app keeps security rating 8.
+- R26. The user checks sending against the real Gmail account in separate steps, each started only after the user's explicit go. The steps are: the connection test with SMTP, one code to the user's own address, then a first broker batch with a low daily limit.
+
+### Acceptance Examples
+
+- AE1. Covers R1–R3, R6. **Given** Erika Muster with `erika@example.org` unconfirmed and evidence for broker `acme` already stored under that address, **when** the owner asks for a code, the fake mail server receives it and the owner enters it, **then** the address shows as confirmed and no notification names a new broker for Erika. **When** the owner enters a wrong code five times, **then** the code dies and the page offers a new one.
+- AE2. Covers R4, R5. **Given** an HA user names a person `<b>Ruf an</b>`, **when** a code is sent, **then** the mail contains neither that name nor any other text the user typed. **Given** the work mailbox address is added to a person, **when** the owner asks for a code, **then** the page refuses and no mail is sent; the same holds for a dotted or `+tag` spelling of it.
+- AE3. Covers R8, R9, R21. **Given** Erika has 807 drafts and a confirmed address, **when** the owner opens the approval dialog, **then** the fake mail server has received nothing, and the dialog shows counts per law, the GDPR letter text, the drafts that cannot be sent with their reasons, and an estimate in days. **Given** no SMTP host is set, **then** neither the code nor the approval button is shown.
+- AE4. Covers R10, R13–R15, R18. **Given** Erika is approved in `eu` and `california`, **when** the sender runs, **then** each broker that applies under both GDPR and CCPA gets one mail with both sections, a reference in subject and body, Erika's name and confirmed addresses only, and at most `daily_send_limit` mails arrive in 24 hours.
+- AE5. Covers R16, R17. **Given** the fake server answers `550 5.4.5` to a letter, **then** sending pauses for 24 hours, also across a restart, and the work mailbox sensor shows `paused`. **Given** the connection drops after the mail content was handed over, **then** the letter is `unknown`, is not sent again on its own, and appears under `needs_attention`.
+- AE6. Covers R11, R12. **Given** Erika's requests are approved and partly sent, **when** the owner withdraws, **then** the unsent ones are drafts again and the sent ones stay sent. **When** the owner presses "Entwürfe anlegen" again, **then** no new draft appears for a broker already approved or mailed in the last 6 months.
+- AE7. Covers R18, R19. **Given** a letter to `acme` was sent at 10:00, **when** a scan finds mail from `acme` at 09:00 and at 11:00, **then** only the 09:00 mail counts as evidence. **When** Erika is deleted, **then** a later mail from `acme` still counts as a reply.
+- AE8. Covers R22. **Given** an invented sentinel password, **when** the app sends codes and letters, fails a login and serves the panel, **then** the sentinel appears only in the SMTP and IMAP login exchange. It appears in no mail, log line, panel response, request body to Core, or file under `/data` other than `options.json`.
+
+### Scope Boundaries
+
+- No reply recognition, request states after "sent", deadlines, reminders or escalation (6b).
+- No drafts triggered by new evidence and no periodic run (6b and Slice 7).
+- No web-form submission: brokers without a mail address stay drafts and are counted as "nur per Formular".
+- No letter languages other than English.
+- Considered and not built:
+  - Reconciling "unknown" letters by searching the Sent folder over IMAP. The owner sees them and decides (R11, R17). Revisit if unknown letters turn out to be common.
+  - Taking turns between persons in the send queue. Letters go in approval order, so one large batch delays a later one by days; the panel shows the estimate (R9). Revisit when two household members approve at the same time in practice.
+  - Plus-addressing (`work+ref@…`) in `Reply-To`. The reference in subject and body is the matching key for 6b; some broker systems drop `+`. Revisit in 6b if subject matching fails.
+  - A phone notification when sending pauses. The pause shows on the sensor and the panel (R16, R20). Revisit if a pause goes unnoticed for days.
+  - A signed authorisation document attached to letters. It goes only to a broker that asks for one, which needs 6b (see Open Questions, Q1).
+  - Checking that a person's HA user still exists. The Core REST API cannot list users. Approval needs the owner's own panel request, so the user existed then; DOCS explains how an admin stops an orphaned person's queue (see Assumptions).
+  - One confirmed owner of an address across persons. Two persons may share an address and each confirms it; the per-address code limit bounds guessing (KTD7). Revisit if shared addresses cause wrong notices.
+  - A lifetime cap on wrong code attempts per address. Three codes a day with five attempts each keeps guessing below one in 60,000 a day per address.
+  - A per-owner share of the daily letter budget. Letters go in approval order (see above).
+  - Making the panel's SMTP login test admin-only. A refused login there means the password in the options is wrong, which also stops the sender; sharing the block is correct.
+  - California's Delete Request and Opt-out Platform (DROP). A resident enrols themselves; the app does not create accounts. DOCS points to it.
+
+#### Deferred to Follow-Up Work
+
+- 6b: recognise replies by reference and Message-ID, record states after "sent" (receipt confirmed, deleted, no data, form, ID asked, refused), deadlines and reminders, and show "geantwortet" and "gelöscht" on the person sensor.
+- 6b: drafts triggered by new evidence for a person.
+- 6b: the postal address for brokers that ask for it, and a broker category source for address traders.
+- 6b: the authorisation document for a broker that asks for proof of authority.
+- Bounce (DSN) handling, so a refused delivery after acceptance shows up.
+- German letters for German brokers, once broker country data exists.
+- OAuth instead of the app password, if Google ends app passwords.
+
+### Open Questions
+
+These need the user's decision. Each unit is planned to the recommended default, so the plan can be executed as written. An answer that differs changes the units named.
+
+- Q1. **In whose voice is the letter written?** Default: first person from the data subject, naming the work mailbox as the address the person chose for this correspondence, and offering verification through the person's confirmed address. The alternative is an openly agent letter with a signed authorisation on file. Under EDPB guidance a controller may ask an agent for proof of authority, and under CCPA §7063 a business may demand signed permission; most other US state laws let agents only opt out. Changes U3, U11.
+- Q2. **Is the code mail the person's consent?** Default: yes. Its fixed text says that the household's work mailbox will send data-protection requests in the recipient's name and that passing on the code agrees to it. The confirmation time is the consent time. Changes U3, U5.
+- Q3. **What may a letter say about the person?** Default: name and confirmed addresses, current and former. No phone number, no postal address. Changes U3.
+- Q4. **How fine is approval?** Default: all sendable drafts of one person at once. Alternatives: per law, or per broker. Changes U6.
+- Q5. **Is the 6-month minimum interval a hard rule?** Default: a hard hold in 6a, with no override. The concept says "warning when less", which implies an override. Changes U2, U6.
+- Q6. **What happens to a letter whose delivery is unknown?** Default: never resent automatically. The owner queues it again or withdraws it. The alternative is to resend after 24 hours and accept a possible duplicate. Changes U7.
+- Q7. **What is the daily limit?** Default: option `daily_send_limit`, 100 by default, 1 to 450, with up to 5 of them kept for code mails (half the limit below 10, so a limit of 3 still lets two letters out). A new Gmail account should stay low for its first weeks. Changes U2, U4.
+- Q8. **Which recipients does the real-Gmail check use?** Default: first the connection test, then one code to the user's own address. Only after a separate go: one real person's batch with `daily_send_limit` at 3 for the first day. Changes U11.
+- Q9. **Should the person sensor's state change after sending?** Default: no. The state stays "zutreffende Broker", and the progress goes into attributes. Changes U9.
+- Q10. **California residents: email or DROP?** Default: send the CCPA letters by email as drafted, and point to DROP in DOCS. Changes U11.
+- Q11. **Does queuing an unknown letter again override the 6-month hold?** R10 blocks a broker that "may have been" written to, Q5 allows no override, yet R11 and Q6 let the owner queue an unknown letter again. Default: yes, queuing again is the owner's explicit override for that one letter, and only `unknown` and `refused` letters can be queued again. A letter Gmail accepted that later bounces stays `sent` and holds the broker for 6 months until 6b reads bounces; the alternative is to let the owner queue `sent` letters again too, with a duplicate warning. Changes U2, U6.
+- Q12. **How does an owner fix a person name that letters cannot use?** A name with digits, brackets or `@` makes every draft unsendable (R10), and the panel has no rename form. Default: check the name against R10's rule when a person is added, and add a rename form to the person page. The alternative is a reason line that tells the owner to delete and add the person again, which also drops confirmed addresses. Changes U2 and U6; unlike the other defaults, the rename form is not yet planned in U6.
+
+---
+
+## Planning Contract
+
+### Key Technical Decisions
+
+- KTD1. **Migration 7 rebuilds `request` and adds five tables; it never touches `person`.**
+  - `request` gets `status` in `draft`, `approved` or `sent`, plus `approved_at`, `approved_recipient`, `approved_text_sha` (SHA-256 of the law section the owner saw) and `letter_id`.
+    - `(letter_id, person_id, broker_key)` is a composite foreign key to `letter (id, person_id, broker_key)`, with no `ON DELETE` action. `letter` carries `UNIQUE (id, person_id, broker_key)`, so a request can only link to a letter of its own person and broker. `ON DELETE SET NULL` was rejected: it fails a person delete or not depending on table creation order, because the nulled row then breaks the status CHECK.
+    - CHECKs: a draft has no approval columns and no `letter_id`; an approved or sent request has all approval columns; a sent request has `letter_id`.
+  - The partial unique index becomes one over open requests (`status IN ('draft','approved')`), under a new name, plus an index on `letter_id`.
+  - New tables:
+    - `letter`: person (cascade), broker key, recipient, sender, the laws covered (JSON), `reference` (unique, random), `message_id` (unique), `state` in `sending`, `sent`, `unknown`, `refused` or `superseded`, `smtp_code`, `created_at`, `sent_at`. CHECKs: `sent_at` is set exactly for `sent`, and `refused` has `smtp_code`. A partial unique index allows at most one letter in `sending`.
+    - `contacted_broker`: broker key (primary key) and `first_sent_at`, with no person.
+    - `email_code`: identity (unique, cascade), state `queued` or `sent`, MAC and expiry (both set exactly for `sent`), `attempts_left` with `CHECK (attempts_left BETWEEN 0 AND 5)`.
+    - `send_log`: kind (`code` or `letter`), time, and for codes the requesting owner and a SHA-256 of the normalised address. No person ID, no address in clear.
+    - `send_pause`: one row with until and reason.
+  - Order inside the migration, which runs in one transaction with foreign keys on:
+    1. create `letter` and the other new tables;
+    2. create `request_v2`, with `previous_id REFERENCES request_v2 (id)`, so the rename rewrites the reference and the drop never trips over it;
+    3. copy every row with its `id` as a draft;
+    4. drop `request`, rename `request_v2`, create the indexes;
+    5. require an empty `PRAGMA foreign_key_check` and equal row counts before `user_version` is set.
+
+  Rejected alternative: keep `request` as drafts only and record approval in a new table. That leaves the concept's state machine split across two tables, and 6b would rebuild `request` anyway. A bake-off was not warranted: both shapes are concrete and the choice is judgment, not development. Implements R8, R11, R12, R17, R18.
+- KTD2. **Whether a request may be sent is one pure function, computed and never stored.** `sending.py` takes a request, the person's name, confirmed addresses and owner, every person's addresses, the work mailbox address, the current upstream records and the person's letters per broker. It returns sendable or one reason from a closed set: `no_owner`, `no_confirmed_address`, `name_not_usable`, `no_longer_applies`, `no_mail_contact`, `interval` (with the date it ends). Approval and the sender both call it (R10). The panel counts the reasons over the person's drafts at read time, like evidence strength. The interval is 183 days per person and broker, across laws, measured from the `created_at` of the person's letters in state `sending`, `sent` or `unknown`; `refused` and `superseded` letters do not count. At sending time the sender also compares the resolved recipient and the law section's hash with `approved_recipient` and `approved_text_sha`; a difference returns the request to draft (R10). Implements R10, R12.
+- KTD3. **The recipient comes from a pure contact resolver over the upstream records.** `contacts.py` follows upstream's correction rules:
+  1. a `found` contact flagged `preferred` wins;
+  2. otherwise the registry `email`, unless it is listed as a dead address;
+  3. otherwise a `found` email;
+  4. otherwise none, so the broker is form-only.
+
+  An alias resolves through its main entry, as the matching code already does. Upstream is a public third-party repository on a moving branch, so a candidate counts only as one strict ASCII address: local part and domain without display name, angle brackets, comma, whitespace or control characters, and a domain that passes `domains.encode_domain`. A candidate that fails, or equals the work mailbox or any person's address, gives no contact. The sender resolves again at claim time and stores the address used on the letter. Implements R10, R13, R18.
+- KTD4. **Letters are rendered by a pure module from fixed English templates.** `letters.py` builds one plain-text UTF-8 message per person and broker:
+  - Subject: `Data protection request [DBS-<reference>]`, or upstream's `request_subject` followed by the bracket. Upstream's subject is used only when it is printable, at most 120 characters and free of `[DBS-`; otherwise the fixed subject applies. The reference is 10 random base32 characters, never derived from a row ID, because SQLite reuses IDs after a delete.
+  - Body: an opening in the person's voice (Q1), the person's name and confirmed addresses (R14), then one section per law of the claimed requests.
+    - GDPR: own text for Art. 15 including the source under Art. 15(1)(g), followed by upstream's `gdpr` text, which covers Art. 17(1) and the objection under Art. 21(1) and 21(2).
+    - CCPA: own text for know, delete and opt-out of sale and sharing.
+    - Every other first-build-out law, and `us_other`: upstream's law text for that law.
+  - Closing: the deadline from the law table, a sentence offering verification through the confirmed address with no ID, and the reference again. A later round names the previous round's reference and date.
+  - Headers: `From` is the work mailbox address. `Message-ID` is a random token at the work address's domain; `email.utils.make_msgid` is not used, because it embeds the process ID and the time.
+
+  The upstream texts already cover deletion and opt-out in the first person; only GDPR access and CCPA need own wording. A voluntary basis never quotes a statute's text, because `us_other` is the only voluntary law in the first build-out and has its own upstream text. The code mail is a second fixed German template with the code as its only variable (R4). The approval preview renders the same templates with the broker part shown as a placeholder (R9). Implements R4, R9, R13, R14.
+- KTD5. **`smtp_client.py` is the only module that imports `smtplib`.** Port 465 uses implicit TLS; any other port must offer STARTTLS, or the connection fails. Both use `ssl.create_default_context()` and a 30-second timeout. It runs the SMTP steps one at a time (EHLO, login, MAIL, RCPT, DATA, QUIT), so it knows whether the mail content was already handed over. Every call ends in one outcome from a closed set:
+  - `Sent`
+  - `Unknown`: the connection was lost after DATA started
+  - `Refused(code)`: a 5xx answer to RCPT or DATA
+  - `Transient(code)`: any other 4xx
+  - `Quota`: 5.4.5
+  - `RateLimited`: 421 4.7.x or 454
+  - `Spam`: 5.7.1
+  - `LoginRefused`: 535 or 534
+  - `ConnectFailed`
+  - `TlsFailed`
+
+  Codes are kept as numbers only and the server's text is dropped, because it can contain addresses. Every `smtplib` and `ssl` error is mapped with `raise … from None`, like `imap_client._failures`, and no outcome keeps an exception or traceback, whose frames hold the password. Like `imap_client.open_mailbox`, it drops every reference to the `smtplib` object in `finally`, because `SMTP.login` stores the password on it. The debug level is never set; a structural test forbids `set_debuglevel`, because it prints the AUTH line. EHLO uses the fixed name `localhost`, so the container's host name never reaches a broker. The structural test `MailSendingTest` becomes an allow-list for this one module. Implements R13, R16, R17, R22.
+- KTD6. **One daemon sender thread owns all outgoing mail.** `sender.py` follows `PublisherThread`. It waits on an event, which the panel sets after a code request, an approval or a requeue, with a 60-second tick. On each wake:
+  1. If an earlier pass holds a known outcome it could not record, it records that first and claims nothing new, like `Publisher._unrecorded`.
+  2. It reads its plan inside one short transaction: the pause row, the 24-hour count from `send_log`, the time since the last send and the next item. A queued code comes first. Otherwise it takes the approved, unclaimed requests of the oldest approval for one person and broker.
+  3. If the item can go, it claims it in the same transaction. A letter claim re-checks KTD2, renders the full message (KTD4) and validates it; a request that fails returns to draft, and nothing is claimed when none is left. The remaining requests are linked to a new `letter` row in state `sending`, with reference, Message-ID, recipient, sender and laws. A `send_log` row is added and its row ID kept in memory. The transaction is committed before any network traffic.
+  4. It sends over KTD5 with no transaction open.
+  5. It records the outcome in a second short transaction:
+     - `Sent`: the letter and its requests become sent.
+     - `Unknown`: the letter becomes unknown.
+     - `Refused`: the letter becomes refused.
+     - Every outcome before DATA (`Transient`, `Quota`, `RateLimited`, `Spam`, `LoginRefused`, `ConnectFailed`, `TlsFailed`): the requests' `letter_id` is cleared, then the letter row and its `send_log` row are deleted, so the requests are free and the budget counts only mail handed over. `Quota`, `RateLimited` and `Spam` also write the pause row. `LoginRefused` also sets an in-memory block until restart, shared with the panel's connection test. For a code, the same outcomes delete only its `send_log` row and leave the code `queued`, so a later pass sends it after the pause; `Refused` deletes the code row and keeps the `send_log` row, so the identity shows "Code senden" again; `Unknown` counts as sent.
+
+     For `Sent` and `Unknown`, the same transaction upserts `contacted_broker` from values held in memory, keeping the earlier `first_sent_at`, which is the letter's `created_at`. An update that finds no letter, because the person was deleted meanwhile, changes nothing and raises nothing, and `contacted_broker` is still written.
+
+  `serve` runs the start-time recovery once, before the panel and the sender start, and no other command runs it. It turns every letter still in `sending` into `unknown` with its `contacted_broker` row, and deletes every `email_code` row, because the code key lived only in the old process (KTD8). Accepted window: a crash between the claim commit and DATA leaves an `unknown` letter for mail that never left, and that broker's later mail counts as replies. The pause between two mails is 60 to 120 seconds, chosen at random. The thread runs only when the mailbox and `smtp_host` are set. Implements R13, R15–R18.
+- KTD7. **The daily budget counts `send_log` rows over a rolling 24 hours.**
+  - Codes keep a reserve of `min(5, daily_send_limit // 2)` mails. A letter may go while fewer than `daily_send_limit` minus the reserve letters, and fewer than `daily_send_limit` mails of any kind, went out in the last 24 hours. Codes may use the whole limit and at most 20 a day. The reserve is Q7's 5 from a limit of 10 upward; below that it shrinks, so the low first-day limit of Q8 still lets letters out (2 letters at a limit of 3).
+  - Codes are also limited to 3 a day per owner and 3 a day per address hash, counted in the same log, so deleting and adding an address again does not reset them (R3). At request time the count also includes the owner's and the address hash's `queued` `email_code` rows, so codes queued faster than the sender's pacing cannot pass the limit.
+  - Pauses: `Quota` 24 hours, `Spam` 24 hours, `RateLimited` 2 hours.
+  - The log is pruned to the last 7 days in the claim transaction.
+
+  Implements R3, R15, R16.
+- KTD8. **Codes are six random digits, stored only as an HMAC under a key that lives in the process.**
+  - Generation: `confirmation.py` makes the code with `secrets` at send time inside the sender. The plain code exists only in memory and in the mail. The row stores `hmac-sha256(process_key, identity_id || code)`, and `hmac.compare_digest` checks it. `record_code_sent` updates only a row that is still `queued`.
+  - Request: asking for a code writes a `queued` row, scoped to the owner in SQL like `people`'s owned functions.
+  - Refusals, checked before anything is queued: a former, confirmed or unknown identity; an address that delivers to the work mailbox, compared in canonical form (for `gmail.com` and `googlemail.com`: dots and `+tag` removed, `googlemail.com` read as `gmail.com`); a request within 10 minutes of the last one; and any limit of KTD7.
+  - Entry: the code field parses as exactly six ASCII digits, `[0-9]{6}`. Every check runs in one `BEGIN IMMEDIATE` transaction that reads the row, decrements `attempts_left` with a guarded update, compares, and commits. It returns a closed outcome (`confirmed`, `wrong`, `expired`, `no_code`) instead of raising, so a wrong guess is never rolled back, and parallel posts cannot share one attempt.
+  - Confirmation: the same transaction sets `identity.verified_at`, deletes the row and inserts every broker key of evidence stored under that address, in every folder role, into `notified_broker` for the person with `ON CONFLICT DO NOTHING` (RR3 from the Slice 5 review). The join is `evidence.mailbox = identity.normalized`; both are normalised the same way.
+  - Former or deleted addresses: marking an identity former deletes its code row, and deleting the identity cascades.
+
+  A database copy therefore never reveals a live code; the price is that a restart kills pending codes, the same trade the panel's per-process form key already makes. Implements R1–R7.
+- KTD9. **The scan drops reply mail before it becomes an observation.** `scan.run` loads `contacted_broker` once, next to the upstream records. `scan._scan_folder` skips a match when the mail's arrival is at or after that broker's `first_sent_at`. Evidence then never grows from replies, so `ha_store`, the sensor and the notices need no second filter. Broker keys on both sides are canonical, so they join directly. The filter applies to the work mailbox, the only mailbox the app scans; a later scan of a person's own mailbox decides its own rule. Implements R19.
+- KTD10. **The panel only queues and wakes; it never talks SMTP inside a request.**
+  - New forms:
+    - `RequestCode` and `ConfirmCode` on each email item;
+    - `ApproveAll`, with the `Field.CONFIRM` checkbox, inside a `popover` dialog like the delete dialog;
+    - `WithdrawApproval`;
+    - `Requeue`.
+
+    Each form carries one hidden ID and parses at the boundary in `ui_forms.py`. `ApproveAll` also carries a digest: SHA-256 over the sorted (broker key, recipient, law, law-text hash) tuples the dialog rendered.
+  - All writes are owner-scoped in SQL and call `on_change`, which now wakes the publisher and the sender.
+  - The approval dialog shows the counts, reasons and estimate from KTD2 and KTD7, the previews from KTD4, and, inside a `<details>` element that needs no script, every broker with the address its letter goes to.
+  - Withdraw clears `letter_id` and returns approved requests to draft; a letter row stays as it is, so an `unknown` one keeps counting for the interval. Requests linked to a letter in `sending` are left untouched, because that letter is being handed over; the send's outcome settles them, and the withdraw notice says one letter is in transit. Requeue acts on one letter: its form carries the letter ID, it marks that `unknown` or `refused` letter `superseded` and clears `letter_id`, so its requests are claimed again.
+  - The connection test on the mailbox page also connects to SMTP and logs in, without sending.
+
+  Implements R1, R2, R8, R9, R11, R21.
+- KTD11. **Three new options, the new version, an unchanged rating.**
+  - New options: `smtp_host` (`str?`), `smtp_port` (`port`, default 465) and `daily_send_limit` (`int(1,450)`, default 100). Login and password are reused from the mailbox options; the sender address is the mailbox address.
+  - `settings.py` parses them into `SmtpSettings`, which is present only when the mailbox is set and `smtp_host` is set.
+  - `translations/de.yaml` and `en.yaml` describe them.
+  - The version becomes 0.5.0, and `config.yaml`'s description mentions sending after approval.
+  - The AppArmor profile already allows any TCP stream; only its comment changes.
+  - The security rating stays 8 (R25).
+
+  Implements R21, R24, R25.
+- KTD12. **HA state stays a pure function of the snapshot.**
+  - `PersonFacts` gains `approved`, `sent` and `needs_attention`.
+  - The work mailbox state gains `sending` and `sent_24h`. The `sending` word is a closed set owned by `ha_state.py`: `off`, `ready`, `paused` or `blocked`.
+  - `ha_store` reads the counts in the existing snapshot query.
+  - The sender wakes the publisher after each recorded send.
+
+  Implements R20.
+- KTD13. **Fixed log lines from the sender, written only when its state changes.**
+  - `send: on, at most <n> mails a day`
+  - `send: paused until <UTC> (<code>)`
+  - `send: login refused; sending stops until the app restarts`
+  - `send: could not reach the mail server (<outcome>)`
+  - `send: <n> letters left as unknown after a restart`
+  - `send: unexpected <Class>`
+
+  No line names a person, an address, a broker or a reference. Implements R16, R22.
+- KTD14. **The Docker smoke run proves sending against a fake TLS SMTP server.** `smoke_fakes.py` gains an SMTP server as `smtp.test` on 465 with the throwaway CA. It records every message and every SMTP command, answers scripted errors on its control port and accepts the sentinel login. `smtp_host` in the smoke options is `smtp.test`, so a letter to any broker address in the fixture lands in the fake. Implements R1–R22 in the built image.
+
+### High-Level Technical Design
+
+Runtime inside Home Assistant after this slice:
+
+```mermaid
+flowchart TB
+  USER[Owner in the panel] -->|code request, code, approve, withdraw| PANEL[ingress.py server thread]
+  PANEL -->|owned writes| DB[(SQLite in /data)]
+  PANEL -->|wake| SENDER[sender thread]
+  PANEL -->|wake| PUB[publisher thread]
+  SENDER -->|claim and record, short transactions| DB
+  SENDER -->|smtp_client.py, TLS| SMTP[Work mailbox SMTP server]
+  SMTP --> BROKER[Broker inbox]
+  SMTP --> PERSON[Person's own inbox: code mail]
+  SENDER -->|wake after a send| PUB
+  LOOP[serve loop: sync, scan] -->|scan drops replies via contacted_broker| DB
+  PUB -->|sensors| CORE[HA Core]
+```
+
+Life of a request:
+
+```mermaid
+stateDiagram-v2
+  [*] --> draft: Entwürfe anlegen
+  draft --> approved: owner approves, sendable (KTD2)
+  approved --> draft: owner withdraws (not while its letter is sending), or claim-time check fails
+  approved --> approved: claimed into a letter (letter_id set)
+  approved --> sent: letter answered 250
+  approved --> approved: letter unknown or refused, needs attention
+  approved --> approved: owner queues again (letter_id cleared)
+  sent --> [*]: 6b continues
+```
+
+Life of a letter (one per person and broker):
+
+```mermaid
+stateDiagram-v2
+  [*] --> sending: claimed, Message-ID and reference stored, committed
+  sending --> sent: 250 after DATA
+  sending --> unknown: connection lost after DATA, or found in sending at start
+  sending --> refused: 5xx to RCPT or DATA
+  unknown --> superseded: owner queues again
+  refused --> superseded: owner queues again
+  sending --> [*]: any failure before DATA: row and budget entry removed, requests free again
+```
+
+Life of a confirmation code:
+
+```mermaid
+stateDiagram-v2
+  [*] --> queued: owner asks, address current and not the work mailbox
+  queued --> sent: sender mails it, MAC stored, expires in 24 h
+  sent --> [*]: right code: address confirmed, RR3 baseline written
+  sent --> [*]: 5 wrong, expired, restart, address former or deleted
+  queued --> queued: failure before DATA, sent on a later pass
+  queued --> [*]: refused at RCPT, restart, address former or deleted
+```
+
+One send, as a sequence:
+
+```mermaid
+sequenceDiagram
+  participant P as Panel
+  participant S as Sender thread
+  participant D as Database
+  participant M as SMTP server
+  P->>D: approve (owner-scoped, one transaction)
+  P->>S: wake
+  S->>D: BEGIN: pause? budget? next item; re-check; insert letter (sending); send_log; COMMIT
+  S->>M: EHLO, login, MAIL, RCPT, DATA
+  M-->>S: 250, or an error, or silence
+  S->>D: BEGIN: letter sent, requests sent, contacted_broker; COMMIT
+  S->>P: (publisher woken for sensors)
+```
+
+Data after migration 7:
+
+```mermaid
+erDiagram
+  person ||--o{ request : "cascade"
+  person ||--o{ letter : "cascade"
+  letter |o--o{ request : "letter_id, no action"
+  identity ||--o| email_code : "cascade"
+  request {
+    text status "draft, approved, sent"
+    text approved_at
+    int letter_id
+    int round
+    int previous_id
+  }
+  letter {
+    text broker_key
+    text recipient
+    text sender
+    text reference "unique"
+    text message_id "unique"
+    text state "sending, sent, unknown, refused, superseded"
+    text smtp_code
+    text sent_at
+  }
+  contacted_broker {
+    text broker_key "primary key"
+    text first_sent_at
+  }
+  email_code {
+    int identity_id
+    text state "queued, sent"
+    text mac
+    text expires_at
+    int attempts_left
+  }
+  send_log {
+    text kind "code, letter"
+    text sent_at
+  }
+  send_pause {
+    text until
+    text reason
+  }
+```
+
+### Output Structure
+
+```text
+databroker_shield/
+  config.yaml, pyproject.toml, CHANGELOG.md, DOCS.md, README.md   (modified)
+  translations/de.yaml, translations/en.yaml                     (modified)
+  apparmor.txt                                                   (comment only)
+  scripts/docker_smoke.sh, smoke_fakes.py, smoke_ingress.py      (modified)
+  scripts/smoke_send.py                                          (new)
+  src/databroker_shield/contacts.py      (new, pure)
+  src/databroker_shield/sending.py       (new, pure)
+  src/databroker_shield/letters.py       (new, pure)
+  src/databroker_shield/confirmation.py  (new)
+  src/databroker_shield/smtp_client.py   (new, I/O)
+  src/databroker_shield/sender.py        (new, thread)
+  src/databroker_shield/store.py, requests.py, people.py, settings.py,
+    mailbox_check.py, scan.py, ha_state.py, ha_store.py, cli.py,
+    ingress.py, ui_forms.py, ui_pages.py, ui_text.py   (modified)
+  tests/smtp_fake.py                     (new)
+  tests/test_contacts.py, test_sending.py, test_letters.py,
+    test_confirmation.py, test_smtp_client.py, test_sender.py   (new)
+  tests/test_store.py, test_requests.py, test_people.py, test_settings.py,
+    test_mailbox_check.py, test_scan.py, test_ha_state.py, test_ha_store.py,
+    test_cli.py, test_ingress.py, test_ui_forms.py, test_ui_pages.py,
+    test_app_package.py                   (modified)
+docs/konzept.md, docs/glossar.md, docs/installation.md (modified)
+```
+
+### System-Wide Impact
+
+- **The app now writes to the outside world in people's names.** Each letter is a legal act. R8, R10, R17 and the stop conditions exist so that no test, smoke run or crash sends one by mistake.
+- **Shared quota.** Every person's letters and every code mail come out of one daily budget, so a large batch delays everyone (R15).
+- **Data lifecycle.** Deleting a person deletes their letters and codes, but `contacted_broker` stays. It holds only broker keys and times, so a deleted person's brokers keep being treated as repliers (R18, R19).
+- **Threads.** `serve` gains a fourth thread. Nothing it meets stops the app; only start-time errors do.
+- **Docs.** Every text that says "nothing is sent" changes, together with the tests that assert it: `ui_text.DRAFTS_NOT_SENT`, `Notice.DRAFTED`, the DOCS.md lines, the glossary entry for drafts, and the module docstrings of `requests.py` and `imap_client.py`.
+
+### Assumptions
+
+- A code is valid for 24 hours, the most NIST SP 800-63A-4 allows for email, because family members may pass a code on late. The attempt limit is 5, and a new code may be asked for after 10 minutes.
+- Gmail's 500-per-day limit applies to SMTP sending with an app password. Errors `5.4.5`, `421 4.7.x`, `454`, `5.7.1`, `535` and `534` mean what Google's Workspace pages say; that they apply to consumer accounts is inferred. The default limit of 100 and the 60–120-second spacing are conservative choices; Google publishes no per-minute figure.
+- The Gmail app password used for IMAP also works for SMTP. Gmail files SMTP-submitted mail in its Sent folder and keeps or records the Message-ID. The real-Gmail check (R26) confirms both; 6b's matching does not depend on the Message-ID alone, because the reference is in subject and body.
+- Letters in English reach brokers in every first-build-out region. No broker country data exists to choose another language.
+- The owner's approval through the panel proves that the HA user existed at approval. Approved requests of a person whose HA user is deleted later keep going out until an admin deletes the person. DOCS says so. This narrows the Slice 4 decision "no request for a person whose HA user no longer exists", which has no data source.
+- A broker's mail at or after its first letter is a reply even when it is marketing. Some evidence is lost; the concept accepts that.
+- A reply from a ticketing vendor or a sister company counts as evidence for that other broker. Accepted for 6a.
+- One letter per person and broker combines its laws, because a broker should get one request per person, not two.
+- Gmail's `Received` header for an SMTP submission probably shows the household's public IP address to every broker. Nothing in the app can hide it short of a relay. The real-Gmail check looks at the header, and DOCS states what a broker sees.
+
+### Sequencing
+
+U1 first. U2 and U3 need U1. U4 needs nothing new. U5 needs U1 and U4's settings. U6 needs U2 and U3. U7 needs U2–U6. U8 and U9 need U1; U9 also needs U7 for the `sending` word. U10 needs U1–U9. U11 comes last and documents what U1–U10 built.
+
+---
+
+## Implementation Units
+
+| U-ID | Title | Key files | Depends on |
+|---|---|---|---|
+| U1 | Approval, letter and ledger data | `store.py`, `requests.py` | none |
+| U2 | Sendability, contacts and the second press | `sending.py`, `contacts.py`, `requests.py` | U1 |
+| U3 | Letter and code mail texts | `letters.py` | U1 |
+| U4 | SMTP transport, options and connection test | `smtp_client.py`, `settings.py`, `mailbox_check.py`, `config.yaml` | none |
+| U5 | Confirming addresses by code | `confirmation.py`, `people.py`, panel files | U1, U4 |
+| U6 | Approval on the person's page | `requests.py`, panel files | U2, U3 |
+| U7 | Sender thread | `sender.py`, `cli.py`, `ingress.py` | U2–U6 |
+| U8 | Replies are not evidence | `scan.py` | U1 |
+| U9 | Sensors show sending | `ha_state.py`, `ha_store.py` | U1, U7 |
+| U10 | Sending in the Docker smoke run | `scripts/*` | U1–U9 |
+| U11 | Documentation and release 0.5.0 | docs, `config.yaml`, `pyproject.toml` | U1–U10 |
+
+### U1. Approval, letter and ledger data
+
+**Goal:** the database can hold approved and sent requests, letters, codes, the send budget and the replies ledger, and refuses states the state machine does not allow.
+
+**Requirements:** R8, R11, R12, R17, R18
+
+**Dependencies:** none
+
+**Files:**
+- `databroker_shield/src/databroker_shield/store.py`
+- `databroker_shield/src/databroker_shield/requests.py`
+- `databroker_shield/tests/test_store.py`
+- `databroker_shield/tests/test_requests.py`
+
+**Approach:**
+1. Append migration 7 to `store._MIGRATIONS` per KTD1, in the order KTD1 gives. It follows migration 2's create, copy, drop and rename pattern for `request`.
+2. Widen `RequestStatus` (`DRAFT`, `APPROVED`, `SENT`) and add `LetterState` and `CodeState` as `StrEnum`s whose values match the CHECK lists.
+3. Update every upgrade test that pins `user_version` 6, and add an `UpgradeFromSixTest` with drafts, evidence and identities in place.
+
+**Execution note:** start with failing CHECK tests for each illegal combination.
+
+**Patterns to follow:** migration 2 (`store.py`) for the rebuild; migration 6 for added tables and its baseline insert.
+
+**Test scenarios:**
+- Upgrading a version-6 database keeps every draft with its broker, law, basis, regions and creation time, and the person's identities, regions and evidence stay intact.
+- Inserting a request with status `sent` and no `letter_id` fails.
+- Inserting a draft with `approved_at` set fails.
+- A second open request (draft or approved) for the same person, broker and law fails; a sent one next to a new draft is allowed.
+- Deleting a person removes their requests, letters and codes, and leaves `contacted_broker` and `send_log` unchanged.
+- Deleting a letter that a request still links to fails; after the request's `letter_id` is cleared it succeeds.
+- Two letters with the same reference or Message-ID fail.
+- A letter in state `sent` without `sent_at` fails, and one in `sending` with `sent_at` fails.
+- A database at version 8 is refused, as before.
+- Deleting a person who has a sent request and its letter succeeds, on an upgraded and on a fresh database.
+- A request cannot link to a letter of another person or another broker.
+- A second letter in `sending` fails.
+- After the upgrade, `PRAGMA foreign_key_check` is empty and the stored SQL of `request` references `"request"`, not `request_v2`.
+- An `email_code` row with `attempts_left` 6, or a `sent` row without MAC, fails.
+
+**Verification:** both test runners are green, and the migration runs on a copy of a Slice 5 smoke database.
+
+### U2. Sendability, contacts and the second press
+
+**Goal:** one pure place decides whether a request may go out and to which address, and a second press never duplicates open or recent requests.
+
+**Requirements:** R10, R12, R13
+
+**Dependencies:** U1
+
+**Files:**
+- `databroker_shield/src/databroker_shield/contacts.py`
+- `databroker_shield/src/databroker_shield/sending.py`
+- `databroker_shield/src/databroker_shield/requests.py`
+- `databroker_shield/tests/test_contacts.py`
+- `databroker_shield/tests/test_sending.py`
+- `databroker_shield/tests/test_requests.py`
+
+**Approach:**
+1. `contacts.resolve` implements KTD3 over `StoredRecord` fields.
+2. `sending.sendable` implements KTD2. `sending.budget` computes from KTD7 whether a code or a letter may go now, and the estimated days for N letters.
+3. `requests.drafts_for` gets the person's open requests and last letter per broker. It skips open triples and brokers inside the interval. It returns the round and previous ID for a broker mailed before.
+
+**Execution note:** implement test-first; these modules are pure and in mutation scope.
+
+**Patterns to follow:** `applicability.py` (pure, records in, result out); `requests.NothingToDraft` for closed reason sets.
+
+**Test scenarios:**
+- A broker with a registry email that is not dead resolves to it.
+- A broker whose registry email is listed dead resolves to its `found` email, and to none without one.
+- A `found` contact marked `preferred` beats a working registry email.
+- An alias resolves through its main entry; a broker with no email anywhere resolves to none.
+- A request for a person without a confirmed current address is `no_confirmed_address`, even when a confirmed former address exists.
+- A person without an owner is `no_owner`, and one named `Erika (call +49…)` or `x@example.org` is `name_not_usable`.
+- A broker whose upstream email is `a@example.org, b@example.org`, `Name <a@example.org>`, or contains a line break resolves to none.
+- A broker whose upstream email equals the work mailbox or a person's address resolves to none.
+- A GDPR request whose person no longer has `eu` is `no_longer_applies`; so is one whose broker was removed upstream.
+- A request for a broker mailed for this person 100 days ago is `interval` with the end date; at 183 days it is sendable.
+- A letter in state `unknown` 100 days ago blocks like a sent one; a `refused` or `superseded` one does not.
+- An interval for another person or another broker does not block.
+- `budget` with 95 letters in the last 24 hours and a limit of 100 refuses a letter and allows a code.
+- At a limit of 3, one code and two letters fit; a third letter is refused, and so is a second code after them.
+- `budget` refuses anything inside an active pause and anything within 60 seconds of the last send.
+- With 21 codes in the last 24 hours, `budget` refuses a code.
+- The estimate for 807 letters at a limit of 100 is 9 days.
+- `drafts_for` after an approval creates no draft for the approved triples and creates drafts for the others.
+- `drafts_for` after a letter sent 200 days ago creates round 2 with the previous request's ID. After one sent 10 days ago, it creates nothing for that broker.
+
+**Verification:** both runners green, no surviving mutants in `contacts.py` and `sending.py`, or each survivor justified.
+
+### U3. Letter and code mail texts
+
+**Goal:** every mail the app sends is rendered by one pure module from fixed templates and the minimum of personal data.
+
+**Requirements:** R4, R9, R13, R14
+
+**Dependencies:** U1
+
+**Files:**
+- `databroker_shield/src/databroker_shield/letters.py`
+- `databroker_shield/tests/test_letters.py`
+
+**Approach:**
+1. Implement KTD4 with `email.message.EmailMessage`.
+2. The input is a frozen value carrying:
+   - the person's display name and confirmed addresses;
+   - the broker's name, resolved address and optional `request_subject`;
+   - the laws with their law-table entries;
+   - the reference, the previous round and the work address.
+3. Add the code mail template and the preview rendering with a broker placeholder.
+
+**Execution note:** write the "never contains" tests first.
+
+**Patterns to follow:** `ui_text.py` for fixed texts in one place; `ha_state.clean_name` for stripping control characters from a display name.
+
+**Test scenarios:**
+- Covers AE4. A person with GDPR and CCPA requests to one broker gets one message with both sections, the reference in subject and body, and the work address as `From`.
+- The GDPR section names Art. 15 with 15(1)(g) and then contains upstream's `gdpr` text for Art. 17 and Art. 21. The CCPA section names know, delete and opt-out.
+- A `us_other` request uses upstream's `us_other` text; a Virginia request uses upstream's law text for Virginia.
+- A broker with `request_subject` keeps it and gets the bracketed reference appended.
+- A round-2 request names the previous reference and date.
+- The body contains every confirmed address, current and former, and no unconfirmed address.
+- The body contains no phone number or postal address, even when the person has them stored.
+- A display name with a line break or control character does not add a line or a header.
+- Covers AE2. The code mail contains the code and fixed text only: rendering it for a person named `<b>Ruf an</b>` with an address `ruf@example.org` leaves both strings out of the mail, except the recipient header.
+- The `Message-ID` header ends with the work address's domain, contains no process ID, and two renders give two different IDs.
+- An upstream `request_subject` with a line break, more than 120 characters or `[DBS-` is replaced by the fixed subject.
+- The preview for GDPR contains the same text as a real letter except the broker part.
+
+**Verification:** both runners green, `letters.py` in mutation scope.
+
+### U4. SMTP transport, options and connection test
+
+**Goal:** the app can log in and send one mail over TLS from the work mailbox and reports every result as a fixed outcome without secrets.
+
+**Requirements:** R13, R16, R17, R21, R22, R25
+
+**Dependencies:** none
+
+**Files:**
+- `databroker_shield/src/databroker_shield/smtp_client.py`
+- `databroker_shield/src/databroker_shield/settings.py`
+- `databroker_shield/src/databroker_shield/mailbox_check.py`
+- `databroker_shield/config.yaml`
+- `databroker_shield/translations/de.yaml`
+- `databroker_shield/translations/en.yaml`
+- `databroker_shield/apparmor.txt`
+- `databroker_shield/pyproject.toml`
+- `databroker_shield/tests/smtp_fake.py`
+- `databroker_shield/tests/test_smtp_client.py`
+- `databroker_shield/tests/test_settings.py`
+- `databroker_shield/tests/test_mailbox_check.py`
+- `databroker_shield/tests/test_app_package.py`
+
+**Approach:**
+1. `tests/smtp_fake.py` follows `tests/imap_fake.py`: a `socketserver` that speaks enough ESMTP, with implicit TLS or STARTTLS, logs every command and stores every message. It also answers scripted errors per step and can drop the connection mid-DATA.
+2. `smtp_client.py` implements KTD5.
+3. `settings.py` and `config.yaml` implement KTD11.
+4. `mailbox_check` adds an SMTP login step to the existing test and keeps its lock, cooldown and block until restart.
+5. `MailSendingTest` becomes an allow-list. Add `smtp_client` to mutmut's `do_not_mutate` as an I/O adapter.
+
+**Execution note:** start with the sentinel tests for every outcome.
+
+**Patterns to follow:** `imap_client.py` (`tls_connection`, `_failures`, `finally` cleanup); `settings._Reader`; `mailbox_check.MailboxCheck`.
+
+**Test scenarios:**
+- Port 465 with implicit TLS against the fake sends one message and returns `Sent`; the fake stored exactly that message.
+- Port 587 against a fake that offers STARTTLS sends; against one that does not, the result is `TlsFailed` and no login is attempted.
+- A certificate from an unknown CA gives `TlsFailed`.
+- A refused login (535) gives `LoginRefused`.
+- 550 5.4.5 gives `Quota`, 421 4.7.0 and 454 give `RateLimited`, and 550 5.7.1 gives `Spam`.
+- 550 5.1.1 to RCPT gives `Refused(550)`, and 451 to MAIL gives `Transient(451)`.
+- A dropped connection before DATA gives a transient or connect outcome, never `Unknown`.
+- A dropped connection after the message content was sent gives `Unknown`.
+- With the sentinel password, no outcome's `repr` or `str`, no raised error, its chain or traceback text, and nothing in stdout or stderr contains it, for every outcome including `Transient`, `Refused` and an unexpected error.
+- The fake records `EHLO localhost`.
+- The structural test finds no `set_debuglevel` in `src/`.
+- After the call, no live object reachable from the client holds the password.
+- Options without `smtp_host` give no `SmtpSettings`; with `smtp_host` but no mailbox, start refuses with a message naming the key, not the value.
+- `daily_send_limit` outside 1–450 is refused.
+- The packaging test: `config.yaml` lists the new options with their defaults, both translations describe exactly the option keys, and the version is 0.5.0.
+- The packaging test: `smtplib` appears only in `smtp_client.py`, and port 465 appears only in `settings.py`'s SMTP default.
+- The connection test logs in to IMAP and SMTP, sends nothing, and reports an SMTP login refusal as a refusal.
+
+**Verification:** both runners green; the packaging contract test is green.
+
+### U5. Confirming addresses by code
+
+**Goal:** an owner can confirm a person's address with a mailed code, and confirmation releases no old evidence.
+
+**Requirements:** R1–R7, R21
+
+**Dependencies:** U1, U4
+
+**Files:**
+- `databroker_shield/src/databroker_shield/confirmation.py`
+- `databroker_shield/src/databroker_shield/people.py`
+- `databroker_shield/src/databroker_shield/ui_forms.py`
+- `databroker_shield/src/databroker_shield/ui_pages.py`
+- `databroker_shield/src/databroker_shield/ui_text.py`
+- `databroker_shield/src/databroker_shield/ingress.py`
+- `databroker_shield/tests/test_confirmation.py`
+- `databroker_shield/tests/test_people.py`
+- `databroker_shield/tests/test_ui_forms.py`
+- `databroker_shield/tests/test_ui_pages.py`
+- `databroker_shield/tests/test_ingress.py`
+
+**Approach:**
+1. `confirmation.py` holds the owner-scoped writes from KTD8:
+   - `request_code_owned`;
+   - `confirm_code_owned`, including the RR3 baseline;
+   - `code_to_send` and `record_code_sent` for the sender.
+
+   The sender itself is U7; here a test calls `code_to_send` directly.
+2. `people.set_identity_status` deletes a pending code row when an address becomes former.
+3. `ui_pages._identity_item` shows one of four states:
+   - unconfirmed with "Code senden";
+   - "Code wird gesendet";
+   - a code field with "Bestätigen";
+   - "bestätigt – geschützt".
+
+   Without `SmtpSettings` it shows the hint from R21 instead of the button.
+4. The `Panel` receives the work mailbox address, normalised, for the R5 check.
+
+**Execution note:** write the RR3 baseline test first, as Slice 5's review suggested (TG1).
+
+**Patterns to follow:** `requests.create_owned_drafts` (owner in SQL, `NotFound` for foreign IDs); `ingress._execute` and `Notice` codes; migration 6's baseline insert.
+
+**Test scenarios:**
+- Covers AE1. Asking for a code queues one row. Sending it through `code_to_send` and `record_code_sent` with a fixed code, then confirming with that code, sets `verified_at`. `ha_store.pending_notices` then returns no person notice for evidence stored under that address before confirmation.
+- Evidence for a new broker stored under the address after confirmation is announced once.
+- Five wrong codes delete the row, and the sixth attempt with the right code fails as "no code".
+- Ten parallel wrong posts use up at most five attempts; the sixth and later answer "no code".
+- A code field of full-width digits, or of seven digits, is refused by the parser.
+- After 3 codes to one address in a day, deleting and adding the address again does not allow a fourth; a fourth code request by the same owner that day is refused too.
+- One owner asks for codes for four different addresses before the sender runs; the fourth request is refused at once.
+- A code 24 hours and one second after sending is refused as expired.
+- A second request within 10 minutes is refused, and one after 10 minutes replaces the row.
+- Covers AE2. Asking for a code for the work mailbox address, or for a dotted, `+tag` or `googlemail.com` spelling of it, is refused before anything is queued.
+- Asking for a code for a former, confirmed or foreign identity answers like a missing one.
+- Marking the address former deletes its pending code; deleting the identity deletes it by cascade.
+- A process key different from the one that made the MAC refuses the right code, which is what a restart does.
+- Covers AE3 (part). Without SMTP settings the person page shows no "Code senden" button and shows the hint.
+- The panel never shows the code or its MAC, and no response contains the sentinel password.
+
+**Verification:** both runners green; the cross-owner scenarios pass.
+
+### U6. Approval on the person's page
+
+**Goal:** the owner sees what will be sent and approves, withdraws or queues again, all without JavaScript.
+
+**Requirements:** R8, R9, R11, R12, R16, R21
+
+**Dependencies:** U2, U3
+
+**Files:**
+- `databroker_shield/src/databroker_shield/requests.py`
+- `databroker_shield/src/databroker_shield/ui_forms.py`
+- `databroker_shield/src/databroker_shield/ui_pages.py`
+- `databroker_shield/src/databroker_shield/ui_text.py`
+- `databroker_shield/src/databroker_shield/ingress.py`
+- `databroker_shield/tests/test_requests.py`
+- `databroker_shield/tests/test_ui_forms.py`
+- `databroker_shield/tests/test_ui_pages.py`
+- `databroker_shield/tests/test_ingress.py`
+
+**Approach:**
+1. `requests.py` gains owner-scoped functions:
+   - `approve_owned`: drafts that pass `sending.sendable` become approved, with the recipient and law-text hash the dialog showed, in one transaction. It recomputes the dialog's digest inside that transaction; when it differs, nothing is approved and the dialog re-renders with "Die Daten haben sich geändert, bitte erneut prüfen".
+   - `withdraw_owned` and `requeue_owned`, per KTD10.
+
+   It also gains `review_owned`, which returns counts per law, per reason, per state, and the estimate, computed over letters (one per broker with a sendable request), not drafts.
+2. The "Stand" card shows drafts, approved, sent and "Zustellung unklar oder abgelehnt", with the unsendable reasons as short lines. Below it, one row per unknown or refused letter names the broker, the state in plain German (unknown: "kam vielleicht an"; refused: "nicht zugestellt") and the date, with a per-letter "Erneut senden" form whose text for unknown letters warns about a possible duplicate. A status line shows the sending state (R16): ready, or paused until a local time with a plain-German reason, read from the `send_pause` row. U7 adds the in-memory login block when it wires the sender into the panel, so the line can also say blocked, with the instruction to check the app password and restart. The person's identity items and the mailbox page show the same line.
+3. A "Freigeben…" button opens a `popover` dialog with the counts, the previews (U3), the estimate, a required checkbox and "Jetzt freigeben".
+4. Replace `DRAFTS_NOT_SENT` and the drafted notice with texts that describe approval.
+5. The delete dialog adds the number of sent letters and that later replies are no longer assigned to the person.
+
+**Patterns to follow:** `ui_pages._delete_dialog` (popover, refusal re-render as a card, `Field.CONFIRM`); `ui_forms._PARSERS`.
+
+**Test scenarios:**
+- Covers AE3. With 807 drafts and a confirmed address, the dialog shows counts per law that add up to the sendable drafts, the GDPR preview, the reason counts and "≈ 9 Tage" at a limit of 100. Nothing has been handed to the sender.
+- Approving without the checkbox re-renders the form with a problem and approves nothing.
+- Approving with the checkbox approves exactly the sendable drafts, and drafts with a reason stay drafts.
+- A second approval is a no-op with its own notice.
+- A broker's upstream email that changes between showing the dialog and posting it approves nothing and re-renders the dialog with the change problem.
+- A foreign person ID answers like a missing one for approve, withdraw and requeue.
+- Covers AE6. Withdrawing after two letters were sent returns all other approved requests to draft and leaves the sent ones sent.
+- Requeue marks unknown and refused letters `superseded` and frees their requests; a sent letter is untouched.
+- Withdrawing while a letter is `sending` leaves its requests approved and linked; a later `Sent` makes them sent.
+- The "Zustellung unklar oder abgelehnt" list shows each such letter with broker name, state and date, and an unknown row says the letter may have arrived.
+- Withdrawing requests whose letter is `unknown` makes them drafts, and approving them again is refused with `interval`.
+- A person without a confirmed current address shows no approval button and the reason line.
+- Without SMTP settings, no approval button is shown.
+- The dialog lists each broker with its recipient address; the page never shows a reference or a Message-ID.
+
+**Verification:** both runners green; `ui_pages.py` and `ui_forms.py` changes in mutation scope.
+
+### U7. Sender thread
+
+**Goal:** approved letters and queued codes go out paced, under the budget, idempotently across crashes, and never in a panel request.
+
+**Requirements:** R13, R15–R18, R22
+
+**Dependencies:** U2–U6
+
+**Files:**
+- `databroker_shield/src/databroker_shield/sender.py`
+- `databroker_shield/src/databroker_shield/cli.py`
+- `databroker_shield/src/databroker_shield/ingress.py`
+- `databroker_shield/tests/test_sender.py`
+- `databroker_shield/tests/test_cli.py`
+
+**Approach:**
+1. `sender.Sender.run_pass` implements KTD6 and KTD7 with injected clock, random source, database opener, SMTP function and code key. `SenderThread` wraps it like `PublisherThread`, marked `# pragma: no mutate block`.
+2. `cli._serve` builds the process code key with `secrets.token_bytes`, runs the start-time recovery, and starts the thread after the panel and before the first cycle, only with `SmtpSettings`. It stops the thread first on exit.
+3. `ingress.Panel.on_change` fans out to the publisher and the sender, and the panel reads the sender's login block for U6's status line.
+4. The log lines follow KTD13.
+
+**Execution note:** test `run_pass` with the fake SMTP server and a fake clock; test the thread wiring only for start, wake and stop.
+
+**Patterns to follow:** `ha_publisher.Publisher` (`_read`, busy handling, `_unrecorded`, catch-all with class name only); `service._guarded`.
+
+**Test scenarios:**
+- A queued code is sent before an older approved letter.
+- A code whose send fails before DATA stays queued with no `send_log` row and goes out on a later pass; a code refused at RCPT leaves no code row and one `send_log` row.
+- Covers AE4. Approved requests of one person for one broker under two laws produce one letter, both requests become sent, `contacted_broker` gets one row, and the publisher is woken.
+- No pass sends while a database transaction is open (the fake SMTP's DATA handler asserts it can take a write lock).
+- With limit 3, the third letter waits until the first `send_log` row is 24 hours old.
+- Two passes within 60 seconds send at most one mail.
+- Covers AE5. `Quota` writes a 24-hour pause, removes the letter row and frees its requests. A new `Sender` built on the same database stays paused.
+- Covers AE5. A drop after DATA leaves the letter `unknown` with `contacted_broker` written, and no later pass sends it again.
+- A letter left in `sending` is `unknown` after the start-time recovery, and the recovery log line counts it.
+- `LoginRefused` stops all sending until a new process starts, and the connection test and the person page's status line show the block.
+- A request whose person lost their `eu` region between approval and claim returns to draft and is not sent.
+- A person deleted between claim and record still yields a `contacted_broker` row and no error escapes.
+- Every outcome before DATA, including `ConnectFailed` and `LoginRefused`, leaves no letter row, no `send_log` row and free requests.
+- A record transaction that fails with a busy database after `Sent` is retried on the next pass before any new claim, and the letter ends `sent`.
+- A request whose approved recipient differs from the one resolved at claim returns to draft and nothing is sent.
+- `contacted_broker.first_sent_at` is the first letter's claim time and never moves later.
+- After every scenario, an invariant query finds no sent request whose letter is not sent, and no link across persons or brokers.
+- An unexpected exception in a pass logs `send: unexpected <Class>` and the next pass runs.
+- With the sentinel password, no log line, letter row, `send_log` row or database file contains it.
+- Without `SmtpSettings`, `serve` starts no sender and logs nothing about sending.
+
+**Verification:** both runners green; coverage at least 95 % branch on `sender.py` and `sending.py`.
+
+### U8. Replies are not evidence
+
+**Goal:** broker mail after the first letter to that broker never becomes evidence.
+
+**Requirements:** R19
+
+**Dependencies:** U1
+
+**Files:**
+- `databroker_shield/src/databroker_shield/scan.py`
+- `databroker_shield/tests/test_scan.py`
+
+**Approach:** KTD9. Load the ledger once per scan; filter matches by arrival time against it before building observations.
+
+**Patterns to follow:** `scan._scan_folder`'s existing skip counting.
+
+**Test scenarios:**
+- Covers AE7. With a first letter to `acme` at 10:00, mail from `acme` at 09:00 is evidence and mail at 11:00 is not; the 11:00 mail does not widen the 09:00 evidence's last arrival.
+- Mail from a broker never written to is evidence as before.
+- After the person who caused the letter is deleted, mail from `acme` after 10:00 still is not evidence.
+- A reply does not raise the work mailbox sensor count and produces no pending notice.
+- The skipped replies are counted, so the status block shows them.
+
+**Verification:** both runners green.
+
+### U9. Sensors show sending
+
+**Goal:** the household sees on the dashboard how far each person's requests are and whether sending runs.
+
+**Requirements:** R20
+
+**Dependencies:** U1, U7
+
+**Files:**
+- `databroker_shield/src/databroker_shield/ha_state.py`
+- `databroker_shield/src/databroker_shield/ha_store.py`
+- `databroker_shield/tests/test_ha_state.py`
+- `databroker_shield/tests/test_ha_store.py`
+
+**Approach:** KTD12. The snapshot query counts approved and sent requests and unknown or refused letters per person. It reads `send_pause`, the in-memory block from the sender, and the 24-hour `send_log` count.
+
+**Patterns to follow:** `ha_state.desired_states`, `SyncWord` and `ScanWord`.
+
+**Test scenarios:**
+- A person with 3 approved, 2 sent and 1 unknown has attributes `approved: 3`, `sent: 2` and `needs_attention: 1`, and an unchanged state.
+- The work mailbox sensor shows `sending: off` without SMTP settings, `ready` when idle, `paused` during a pause and `blocked` after a refused login.
+- `sent_24h` counts codes and letters.
+- No state or attribute contains an address, a broker key, a reference or a region.
+- Covers AE8 (part). The sentinel appears in no state body.
+
+**Verification:** both runners green; `ha_state.py` in mutation scope.
+
+### U10. Sending in the Docker smoke run
+
+**Goal:** the built image proves codes, approval, sending, pausing and the secret rules against fake servers.
+
+**Requirements:** R1–R22
+
+**Dependencies:** U1–U9
+
+**Files:**
+- `databroker_shield/scripts/smoke_fakes.py`
+- `databroker_shield/scripts/docker_smoke.sh`
+- `databroker_shield/scripts/smoke_ingress.py`
+- `databroker_shield/scripts/smoke_send.py`
+
+**Approach:** KTD14. New steps:
+1. Add a person, ask for a code, read it from the fake's recorded mail and confirm it.
+2. Create drafts and check that the fake has no letter yet.
+3. Approve with `daily_send_limit` at 3.
+4. Wait for two letters (the step-1 code mail counts toward the limit, KTD7), then check that a third is not sent.
+5. Restart the app container with `daily_send_limit` at 10, script `550 5.4.5` for the next letter, and check the `paused` attribute on the fake Core.
+6. Restart the app container again and check that the pause holds.
+7. Grep every recorded mail, log line, panel response, Core request and `/data` file for the sentinel. The SMTP and IMAP login exchanges are the only places it may appear.
+
+**Execution note:** packaging and integration; prove it with the smoke run, not unit tests.
+
+**Patterns to follow:** the Slice 5 fake Core and its control port; `smoke_core.py`'s `Control` and `Dump`.
+
+**Test scenarios:**
+- Covers AE1, AE3, AE4, AE5 and AE8 through the steps above.
+- The fake SMTP's recipients match resolved broker addresses from the fixture and are never the person's address, except for the code mail.
+- No recorded mail header contains the container's host name.
+
+**Verification:** `scripts/docker_smoke.sh` exits 0 and leaves no container, network or image tag other than `local/databroker-shield`.
+
+### U11. Documentation and release 0.5.0
+
+**Goal:** users and admins know how sending works, what it costs and how to stop it, and the concept matches what is built.
+
+**Requirements:** R24, R26, and the user-facing text of R1–R21
+
+**Dependencies:** U1–U10
+
+**Files:**
+- `databroker_shield/DOCS.md`
+- `databroker_shield/CHANGELOG.md`
+- `databroker_shield/README.md`
+- `README.md`
+- `databroker_shield/config.yaml`
+- `databroker_shield/pyproject.toml`
+- `docs/konzept.md`
+- `docs/glossar.md`
+- `docs/installation.md`
+
+**Approach:**
+1. DOCS.md, in English without emoji, covers:
+   - the new options and Gmail's limit;
+   - confirming addresses and what the code mail says;
+   - the approval dialog and what a letter contains and never contains;
+   - withdraw and queue again;
+   - the pause states and the new sensor attributes;
+   - the new log lines;
+   - how an admin stops an orphaned person's queue;
+   - the authority caveat (Q1), California's DROP, and where the app password is now used;
+   - that 0.5.0 does not read broker replies: until reply recognition lands, someone with access to the work mailbox checks its inbox and spam folder at least every two weeks (Gmail deletes spam after 30 days) and answers verification requests by hand, because an unanswered one can let the request lapse while the 6-month interval blocks a resend.
+2. The concept marks Slice 6a built and splits row 6 into 6a and 6b. It adds the request and letter states to the state machine and a table of reversible decisions from this plan's Assumptions and Open Questions.
+3. The glossary adds Bestätigungscode, Freigabe, Brief, Aktenzeichen (reference), Versandbudget, angeschriebener Broker and Antwort. The Adresshändler entry drops its code term `BrokerCategory.ADDRESS_TRADER`, because no such code exists.
+4. `installation.md` gets the steps of R26 in German, each marked as needing the user's go, and a German step to read broker replies in the work mailbox by hand until 6b.
+
+**Test expectation:** none — documentation and version only; the version pin and translation tests from U4 cover the packaging side.
+
+**Verification:** every statement in DOCS.md matches a test or a KTD. No real address or household data appears in any changed file.
+
+---
+
+## Verification Contract
+
+All commands run from `databroker_shield/` with the pinned Python 3.14, except the smoke run.
+
+| Gate | Command | Applies to | Passes when |
+|---|---|---|---|
+| Tests (pytest) | `uv run pytest -q` | every unit | all green |
+| Tests (stdlib runner) | `uv run python -m unittest discover -s tests` | every unit | all green, same count as pytest |
+| Coverage | `uv run coverage run -m pytest && uv run coverage report` | U1–U9 | at least 95 % branch coverage on `src/` |
+| Lint and format | `uv run ruff check src tests scripts` and `uv run ruff format --check src tests scripts` | U1–U10 | no findings |
+| Duplication | `uv run pylint --disable=all --enable=duplicate-code src` | U1–U9 | 10.00/10 |
+| Mutation | `uv run mutmut run` with `contacts.py`, `sending.py`, `letters.py`, `confirmation.py`, `ha_state.py` and the touched parts of `requests.py`, `scan.py`, `ui_forms.py` and `ui_pages.py` in scope | U1–U9 | no surviving mutants, or each survivor justified in the commit message |
+| Isolation | the cross-owner scenarios of U5 and U6 | U5, U6 | every foreign ID answers like a missing one |
+| Secret leak | the sentinel scenarios of U4, U5, U7, U9 and U10 | those units | the password appears only in login exchanges with the fake servers |
+| No real mail | every SMTP and IMAP host in tests and smoke is a local fake (`127.0.0.1`, `*.test`) | every unit | a structural test finds no other mail host in `tests/` or `scripts/` |
+| Packaging contract | `tests/test_app_package.py` under both runners | U4, U11 | green |
+| Docker smoke | `scripts/docker_smoke.sh` on the dev Mac | U10, re-run after U11 | exits 0 and cleans up |
+| Real Gmail | the user follows `docs/installation.md` | after U11, each step after the user's go | R26 holds |
+
+---
+
+## Definition of Done
+
+- AE1–AE8 pass in unit tests, and AE1, AE3–AE5 and AE8 also in the Docker smoke run.
+- Every gate in the Verification Contract passes, except the real-Gmail row, which belongs to the user.
+- No test or smoke run contacts a real mail server, GitHub or Home Assistant. Every person, address, user ID, token and password in the repository is invented, with `example.org`-style domains.
+- `smtplib` is imported only by `smtp_client.py`, and no letter can leave without an approval row and a sendability check.
+- One commit per unit in the Sequencing order, each stating why, what and the proof, each staging files by explicit path. The untracked `*.sh`, `umzug-*.md` and `.impeccable/` stay untouched, and nothing is pushed.
+- No runtime dependency outside the standard library, no JavaScript, no custom integration.
+- No dead code or leftovers from abandoned attempts remain in the diff.
+- The action log for the run is reported at the end, as ub-mode requires.
+- Human steps, done by the user and not by the implementation, each after the user's explicit go:
+  - copy the clean tree into `local_apps`, rebuild the app, and confirm the Info tab still shows rating 8;
+  - set `smtp_host` to Gmail's SMTP server and run the connection test;
+  - add a person with the user's own address, ask for a code, check it arrives from the work mailbox, enter it, and look at the mail's headers and the Sent folder for the Message-ID;
+  - only after a separate go: set `daily_send_limit` to 3, approve one person, and check two letters in the Sent folder (KTD7 keeps one mail of 3 for codes), the `sent` attribute and the work mailbox sensor;
+  - raise the limit when satisfied, or withdraw.
+
+---
+
+## Appendix
+
+### Sources
+
+- Repository facts, checked 2026-12-17:
+  - `store._MIGRATIONS` holds six migrations. `request` allows only `draft` and `manual`, with a partial unique index on open drafts. `identity.verified_at` is written by nothing.
+  - `scan._scan_folder` is where matches become observations. `ha_store.pending_notices` joins evidence to persons through confirmed addresses.
+  - `ingress` handles POSTs synchronously with a 10-second silence timeout. `PublisherThread` is the only wakeable worker. `tests/test_app_package.py` `MailSendingTest` forbids `smtplib` and ports 25, 465 and 587.
+  - No `BrokerCategory` exists in `src/` or upstream data. Upstream's `gdpr` text covers Art. 17 and Art. 21 only; the US texts cover deletion and opt-out.
+  - One press drafted 807 requests for an `eu` person (DOCS.md).
+- Slice 5 plan and review: `docs/plans/2026-12-17-1141-feat-ha-sensors-notifications-plan.md` (KTD5 publisher, KTD7 ledger, KTD8 request table), review residual RR3 and testing gap TG1 (person-scope baseline at confirmation).
+- Gmail: sending limits https://support.google.com/mail/answer/22839; SMTP error codes https://knowledge.workspace.google.com/admin/support/troubleshooting/gmail-smtp-errors-and-codes; app passwords https://support.google.com/accounts/answer/185833; sender guidelines https://support.google.com/a/answer/81126.
+- Python 3.14 `smtplib` and `email.utils`: https://docs.python.org/3.14/library/smtplib.html, https://docs.python.org/3.14/library/email.utils.html. RFC 1047 and RFC 5321 §4.5.3.2 on mail accepted with the reply lost.
+- EDPB Guidelines 01/2022 on the right of access, v2.1, sections 3.3, 3.4, 3.4.2, 5.3 and 6.3: https://www.edpb.europa.eu/system/files/2023-04/edpb_guidelines_202201_data_subject_rights_access_v2_en.pdf
+- CCPA regulations, approved text, §§7021, 7026, 7063: https://cppa.ca.gov/regulations/pdf/ccpa_updates_cyber_risk_admt_appr_text.pdf. DROP: https://privacy.ca.gov/drop/
+- NIST SP 800-63A-4 §3.8 and SP 800-63B-4 §3.2.2 on confirmation codes.
+
+### Risks
+
+| Risk | Mitigation |
+|---|---|
+| A test or smoke run mails a real broker | only local fakes as mail hosts, a structural test for it, and a stop condition (Verification Contract "No real mail") |
+| Brokers reject letters from the shared mailbox as an agent request | first-person letters offering verification through the confirmed address (Q1); 6b records "authority asked" and the authorisation document |
+| Gmail suspends the new account for volume or spam | low default limit, spacing, one personalised mail per broker, a pause on 5.7.1 (KTD7); the user starts with a limit of 3 |
+| A crash sends a letter twice | the letter row is committed before SMTP, and anything uncertain is `unknown` and never resent automatically (KTD6) |
+| Broker replies flood sensors and notifications | `contacted_broker` survives person deletion, and the scan drops replies (KTD9) |
+| A pending code is read from a backup | codes are stored as an HMAC under a key that lives only in the process (KTD8) |
+| Any HA user makes the work mailbox send arbitrary text | the code mail has fixed text; names in letters are restricted; recipients are strict addresses from upstream (R4, R10, KTD3) |
+| An upstream commit redirects letters to an attacker address | strict address parsing, the recipient list in the approval dialog, and a return to draft when the recipient or law text differs from what was approved (KTD2, KTD3, KTD10) |
+| An HA user spends the code budget or spams a stranger | codes limited per owner, per address and globally, in a log that survives deleting the address (KTD7) |
+| A family member's batch stalls behind another's | the estimate in the approval dialog; taking turns is considered and not built |
+| Google ends app passwords | the transport sits behind one module; OAuth is deferred |
