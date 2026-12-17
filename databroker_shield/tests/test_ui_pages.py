@@ -226,7 +226,8 @@ class FixedPageTest(unittest.TestCase):
                 "<title>Nicht gefunden – Databroker Shield</title>"
                 '<link rel="stylesheet" href="style.css"></head>'
                 '<body><header class="top"><a class="brand" href="./">Databroker Shield</a>'
-                '<nav><a href="./">Personen</a><a href="mailbox">Postfach</a></nav></header>'
+                '<nav><a class="tab" href="./">Personen</a>'
+                '<a class="tab" href="mailbox">Postfach</a></nav></header>'
                 "<main><h1>Nicht gefunden</h1>"
                 '<p class="card">Diese Seite oder dieser Eintrag existiert nicht.</p>'
                 '<p><a href="./">Zur Übersicht</a></p></main></body></html>\n'
@@ -268,6 +269,30 @@ class FixedPageTest(unittest.TestCase):
 
         self.assertIn("Seitenleiste von Home Assistant", parsed.text)
         self.assertEqual(parsed.forms, [])
+
+
+class HeaderTest(unittest.TestCase):
+    def test_the_tab_of_the_page_is_marked_current(self) -> None:
+        cases = {
+            "overview": (overview(), "./"),
+            "person": (person_page(), "./"),
+            "mailbox": (mailbox_page(), "mailbox"),
+        }
+        for name, (page, current) in cases.items():
+            with self.subTest(page=name):
+                tabs = Parsed(page).by_class("tab")
+                self.assertEqual([tab.attrs["href"] for tab in tabs], ["./", "mailbox"])
+                marked = [tab.attrs["href"] for tab in tabs if "aria-current" in tab.attrs]
+                self.assertEqual(marked, [current])
+                (shown,) = [tab for tab in tabs if tab.attrs["href"] == current]
+                self.assertEqual(shown.attrs["aria-current"], "page")
+
+    def test_a_fixed_page_marks_no_tab(self) -> None:
+        for page in FIXED_PAGES:
+            with self.subTest(page=page):
+                tabs = Parsed(ui_pages.fixed_page(page)).by_class("tab")
+                self.assertEqual(len(tabs), 2)
+                self.assertFalse(any("aria-current" in tab.attrs for tab in tabs))
 
 
 class ParseNoticeTest(unittest.TestCase):

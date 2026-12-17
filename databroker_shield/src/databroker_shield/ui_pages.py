@@ -129,7 +129,12 @@ def _node(child: Node) -> str:
             return _content(child)
 
 
-def _document(heading: str, *body: Node) -> bytes:
+_TABS = (("./", ui_text.NAV_PERSONS), ("mailbox", ui_text.NAV_MAILBOX))
+"""The top bar's tabs: each route with its label."""
+
+
+def _document(heading: str, *body: Node, tab: str | None = None) -> bytes:
+    """A page; ``tab`` is the route of the tab it belongs to, None for a fixed page."""
     head = _el(
         "head",
         _el("meta", charset="utf-8"),
@@ -142,8 +147,10 @@ def _document(heading: str, *body: Node) -> bytes:
         _el("a", ui_text.APP_NAME, class_="brand", href="./"),
         _el(
             "nav",
-            _el("a", ui_text.NAV_PERSONS, href="./"),
-            _el("a", ui_text.NAV_MAILBOX, href="mailbox"),
+            (
+                _el("a", label, class_="tab", href=route, aria_current=route == tab and "page")
+                for route, label in _TABS
+            ),
         ),
         class_="top",
     )
@@ -185,6 +192,7 @@ def overview_page(view: OverviewView) -> bytes:
         _alerts(view.banner, view.notice),
         _person_list(view.persons),
         _card(ui_text.ADD_PERSON_HEADING, add),
+        tab="./",
     )
 
 
@@ -313,6 +321,7 @@ def person_page(view: PersonView) -> bytes:
         _region_section(view),
         _drafts_section(view),
         _delete_section(view),
+        tab="./",
     )
 
 
@@ -602,6 +611,7 @@ def mailbox_page(view: MailboxView) -> bytes:
             _mailbox_status(view.mailbox),
         ),
         _card(ui_text.TEST_HEADING, _el("p", ui_text.TEST_EXPLAINED, class_="hint"), _test(view)),
+        tab="mailbox",
     )
 
 
