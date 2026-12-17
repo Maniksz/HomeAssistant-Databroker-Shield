@@ -11,7 +11,7 @@ execution: code
 
 ## Goal Capsule
 
-- **Objective:** Everyone in the household sees on a normal Home Assistant dashboard, for each protected person, how many brokers are proven to hold that person's data, and what the shared work mailbox has turned up. A phone notification arrives when a scan finds a broker that was not seen before. The owner of a person can create that person's request drafts with one button, and nothing is sent yet. This makes the concept's checkable state for Slice 5 true: a sensor shows "X Broker" per person, and a button creates a draft.
+- **Objective:** Everyone in the household sees on a normal Home Assistant dashboard, for each protected person, how many brokers apply to that person's legal regions, and what the shared work mailbox has turned up. A phone notification arrives when a scan finds a broker that was not seen before. The owner of a person can create that person's request drafts with one button, and nothing is sent yet. This makes the concept's checkable state for Slice 5 true: a sensor shows "X Broker" per person, and a button creates a draft.
 - **Means:** the app talks to HA Core through the Supervisor's REST proxy with the app's token (KTD2). A publisher thread in the `serve` process keeps state-only sensors in step with the database and re-creates them after a Core restart (KTD4, KTD5). The draft button lives on the person's page in the Ingress panel, not in an HA button entity (KTD1).
 - **Authority:** the user's messages beat this plan. Inside the plan, Requirements (R) win on behaviour, Key Technical Decisions (KTD) win on mechanism, and units follow both. `docs/konzept.md` holds product intent for later slices and is updated by U8 where this plan's settled decisions override it.
 - **Execution profile:** `ce-work`, strictly ub-mode: data shape first, failing test first, illegal states unrepresentable, parse at the boundary, pure core with a thin I/O shell, idempotent writes, one small commit per unit with why, what and proof, an action log at the end, the glossary kept current. Stage files by explicit path only. U6 and U7 are packaging; prove them with the packaging contract test and the Docker smoke run.
@@ -37,7 +37,7 @@ The app publishes one sensor per person and one for the work mailbox to Home Ass
 
 Since Slice 4 the household manages persons in the panel, and the app scans the work mailbox every cycle. What the app finds is visible only as status lines in the Log tab, which only admins can open, and nobody learns of a new finding unless they look. The concept wants the opposite: the app stays quiet and only speaks up when there is new evidence, and progress appears as native HA entities on standard dashboard cards.
 
-Two facts shape what a sensor can honestly say today. The only scanned mailbox is the shared work mailbox, which sends requests for everyone and belongs to no person, so its evidence cannot count for anyone. And a person's mail addresses stay unconfirmed until Slice 6 delivers codes, while evidence may reach a person only through a confirmed address. So every person's evidence count is 0 in this slice. It rises only once a later slice gives persons an evidence source of their own; confirming addresses alone does not, because no person's own mailbox is scanned, and the concept treats a broker's mail after the first request as an answer, not evidence. The sensor must state its number truthfully rather than show a number that looks like proof.
+Two facts shape what a sensor can honestly say today. The only scanned mailbox is the shared work mailbox, which sends requests for everyone and belongs to no person, so its evidence cannot count for anyone. And a person's mail addresses stay unconfirmed until Slice 6 delivers codes, while evidence may reach a person only through a confirmed address. So no person has evidence of their own in this slice, and an evidence count per person would read 0 for everyone with no planned way to rise: no person's own mailbox is scanned, and the concept treats a broker's mail after the first request as an answer, not evidence. The person sensor therefore counts the brokers that apply to the person's legal regions ("zutreffende Broker"). That number is true and has content now, and its name does not claim proof. From Slice 6 the sensor also shows request progress.
 
 The concept's next step after evidence is a request. Slice 6 sends requests, but it needs drafts to send, and the concept's checkable state for this slice asks for a button that creates one.
 
@@ -48,14 +48,16 @@ The concept's next step after evidence is a request. Slice 6 sends requests, but
 - **The app password lives only in the app options.** (session-settled: user-approved — chosen over encrypting it in the database: the key would sit on the same disk.) Governs R17.
 - **The first build-out covers only EU and US legal regions.** (session-settled: user-directed — chosen over all regions at once: effort per law.) Other regions keep the hint "noch keine Anträge (Erstausbau EU/USA)". Governs R9, R11.
 - **Stdlib-only Python 3.14 runtime, English code, German docs, a publishable app without household data or locale defaults, following the official HA app guidelines.** (session-settled: user-directed — chosen over third-party runtime dependencies or other languages: HA app constraints and publishability.) Governs R18, R19, R20.
-- **Persons stay unconfirmed until Slice 6 delivers codes; Slice 6 sends nothing for an unconfirmed address, an owner-less person, or a person whose HA user no longer exists.** (lfg assumption from Slice 4, user may revert.) Drafting does not depend on confirmation. Governs R2, R12.
+- **A person's sensor counts the brokers that apply to the person's legal regions, not evidence.** (session-settled: user-directed 2026-12-17 — chosen over an evidence count that stays 0 until a per-person evidence source exists: honest and has content now.) From Slice 6 it gains request progress (angeschrieben, geantwortet, gelöscht); not built in this slice. Governs R1, R2.
+- **One press drafts every broker that applies to the person, triggered by hand.** (session-settled: user-directed 2026-12-17 — chosen over drafting only brokers with evidence: it matches the concept's monthly sending mode and how Incogni and DeleteMe work; sending stays Slice 6 and needs the user's approval.) A press can create hundreds of drafts. The concept gets both modes: manual or periodic for every applicable broker, and triggered by new evidence. Governs R8, R9.
+- **Persons stay unconfirmed until Slice 6 delivers codes; Slice 6 sends nothing for an unconfirmed address, an owner-less person, or a person whose HA user no longer exists.** (session-settled: user-approved in Slice 4.) Drafting does not depend on confirmation. Governs R2, R12.
 
 ### Requirements
 
 **Sensors**
 
-- R1. Every person in the database has exactly one sensor. Its display name carries the person's name. Its state is the number of brokers with evidence for that person ("Broker mit Nachweis"). Its attributes carry only two counts: the person's open drafts, and the brokers that apply to the person's first-build-out regions.
-- R2. Evidence counts for a person only through a confirmed mail address of that person, current or former, and never through the work mailbox address. Until persons have an evidence source of their own, every person's count is 0, and the documentation says why; confirming addresses alone does not change that.
+- R1. Every person in the database has exactly one sensor. Its display name carries the person's name. Its state is the number of brokers on the broker list that apply to the person's first-build-out regions ("zutreffende Broker"); without such a region it is 0. Its one attribute is the count of the person's open drafts.
+- R2. Evidence reaches a person's notification scope only through a confirmed mail address of that person, current or former, and never through the work mailbox address. In this slice that scope therefore stays empty, and the documentation says that the person's number is brokers that apply, not proof that they hold data.
 - R3. One app-level sensor shows the work mailbox. Its state is the number of brokers with evidence for the configured mailbox address. Its attributes give the time of the last cycle and the outcome of its sync and scan as fixed words. Its state is `unknown` while no mailbox is configured or no scan has finished yet.
 - R4. No sensor, attribute or notification shows a mail address, the mailbox user or password, a region, a broker name or an HA user ID.
 - R5. A sensor keeps its entity ID when the person is renamed, and no later person ever gets the entity ID of a deleted one.
@@ -89,7 +91,7 @@ The concept's next step after evidence is a request. Slice 6 sends requests, but
 
 ### Acceptance Examples
 
-- AE1. Covers R1, R2, R6, R8, R10, R11. **Given** user A adds "Erika Muster" with `erika@example.org` and region `eu` in the panel, **when** A presses the draft button twice, **then** HA shows Erika's sensor with state 0, `applicable_brokers` equal to the number of brokers applying to `eu`, and `drafts` equal to that number after the first press and unchanged after the second.
+- AE1. Covers R1, R2, R6, R8, R10, R11. **Given** user A adds "Erika Muster" with `erika@example.org` and region `eu` in the panel, **when** A presses the draft button twice, **then** HA shows Erika's sensor with a state equal to the number of brokers applying to `eu`, `drafts` 0 before the first press, equal to the state after it, and unchanged after the second.
 - AE2. Covers R5, R6. **Given** Erika's sensor exists, **when** A deletes Erika in the panel, **then** the sensor is removed from HA within seconds. **Given** a sensor of a person deleted while the app was stopped is still in HA, **when** the app starts, **then** that sensor is removed.
 - AE3. Covers R7, R16. **Given** the app runs with published sensors, **when** Core restarts and its proxy answers 502 for a while, **then** the log shows one "does not answer" line and one "answers again" line, and every sensor is back within one minute of Core answering.
 - AE4. Covers R13, R14. **Given** a notify entity is set and a fresh database, **when** the first cycle stores evidence for two brokers in the work mailbox, **then** HA receives one notification saying "Arbeits-Postfach: 2 neue Broker". **When** the app restarts and the next cycle finds the same mail, **then** no notification is sent.
@@ -100,7 +102,7 @@ The concept's next step after evidence is a request. Slice 6 sends requests, but
 ### Scope Boundaries
 
 - No sending, no SMTP, no confirmation code, no letter text in a draft, and no approval step (Slice 6).
-- No automatic drafts from new evidence. The concept's evidence trigger needs Slice 6's rule that a broker's mail after the first request is an answer, not evidence.
+- No drafts triggered by new evidence and no periodic run; this slice builds only the manual press. The evidence trigger needs Slice 6's rule that a broker's mail after the first request is an answer, not evidence.
 - No per-user notification routing: one notify entity for the household.
 - No broker list per person in HA, and no evidence list in the panel; the CLI keeps `person brokers` and `evidence list`.
 - No CLI command for drafts; drafts are created and discarded in the panel only.
@@ -117,17 +119,11 @@ The concept's next step after evidence is a request. Slice 6 sends requests, but
 #### Deferred to Follow-Up Work
 
 - Slice 6: letter text, approval, sending and the 500-per-day Gmail limit; status transitions after draft; re-checking a draft's region and law at approval.
-- A per-person evidence source that makes the person count rise, such as request results from Slice 6 or a scanned mailbox or alias of the person; which one is open (see Open Questions).
+- Slice 6: request progress per person (angeschrieben, geantwortet, gelöscht) on the person sensor, as attributes or states.
 - Slice 6: a broker's reply arriving in the work mailbox after a request is an answer, so it must neither raise the work mailbox sensor nor trigger a notification as new evidence.
 - Slice 6: drafts triggered by new evidence for a person.
 - Per-user notification routing through the HA person's mobile app, once per-person evidence exists.
 - A switch to the Supervisor's per-app Core socket when Core binds it (supervisor#7391).
-
-### Open Questions
-
-Deferred, not blocking this slice:
-
-- Which per-person evidence source should raise "Broker mit Nachweis": the results of a person's requests from Slice 6 (for example "gelöscht" proves the broker had the data), or a scanned mailbox or alias of the person? Under R2 the count stays 0 until one exists, and the concept says a broker's mail after the first request is an answer, not evidence. U8 records this question in the concept's "Offen" section.
 
 ---
 
@@ -137,8 +133,8 @@ Deferred, not blocking this slice:
 
 - KTD1. **The draft button is a form on the person's page in the Ingress panel, not an HA button entity.** The REST API cannot create a `button` or `input_button`. A helper needs the WebSocket API, which means a hand-written RFC 6455 client, or an admin who creates one helper per person in the UI. An `input_button` is also pressable by every HA user for any person, while the panel already knows the HA user from `X-Remote-User-Id`, checks CSRF, and scopes every write to the owner in SQL. The trade-off is that there is no one-tap press on a dashboard card; a dashboard button card can open the panel with a `navigate` action, and the owner presses the button there. A custom integration is not unavoidable, so it stays out. Implements R8, R10, R12.
 - KTD2. **One stdlib transport module talks to `http://supervisor/core/api` with `Authorization: Bearer <SUPERVISOR_TOKEN>`.** `core_api.py` uses `http.client` with a 10-second timeout, a response size cap of 16 MiB, and the base address injected so tests and the smoke run can point it elsewhere. Every call returns one outcome from a closed set: done, not found, unavailable (connection error, 502 or 503), refused (401 or 403), rejected (any other 4xx, with its status), failed (5xx), or unexpected (class name only). No outcome and no error carries the token or a response body. The token is read once from the environment in `cli._serve` into the existing `settings.Secret`. Conflict call-out: the Supervisor plans to deprecate this proxy and `homeassistant_api: true` in favour of a per-app Core socket and user (supervisor#7391); nothing changes yet, the target version is open, and the app will still need the admin role because posting states and calling services through it are admin-only. Keeping the transport in one module makes that switch local. Implements R16, R17.
-- KTD3. **Entity IDs come from a random key per person, never from the row ID or the name.** Migration 6 adds `person.ha_key`, 12 lowercase hex characters, unique, filled for existing persons inside the migration and set on every insert. The migration adds the column with `ALTER TABLE` and a CHECK on its shape, fills it with `UPDATE`, and creates the unique index; it never rebuilds `person`, because dropping that table inside the migration's transaction with foreign keys on would cascade-delete every identity, region and draft. Person sensors are `sensor.databroker_shield_person_<ha_key>`; the work mailbox sensor is `sensor.databroker_shield_work_mailbox`. `person.id` is an `INTEGER PRIMARY KEY` without `AUTOINCREMENT`, so SQLite can hand a deleted person's ID to the next person, who would then inherit the old sensor's recorder history; the random key rules that out and keeps the entity ID stable across renames (R5). Display names are German: `<name>: Broker mit Nachweis` and `Arbeits-Postfach: Broker mit Nachweis`. The name is stripped of control characters and cut to 120 characters, because CLI names have no length limit. Each sensor carries `unit_of_measurement: Broker` and an `mdi:` icon. Only the work mailbox sensor carries `state_class: measurement`; a person sensor gets none, because long-term statistics of a deleted person's sensor would stay behind as an orphan. Implements R1, R3, R4, R5.
-- KTD4. **The sensors HA should have are a pure function of a snapshot, and the publisher only sends the difference.** `ha_state.py` turns a snapshot (persons with name, key, evidence count, draft count, applicable count, plus the work mailbox count and the last cycle's outcome) into the desired set of entity states. It compares the desired set with the set last sent and yields posts for new or changed states and deletes for removed entities. A full re-push sends every desired state again. At app start the publisher reads `GET /api/states` once and deletes every `sensor.databroker_shield_person_*` that is not desired, so a person deleted while the app was stopped leaves nothing behind (R6). Implements R1, R3, R6, R7.
+- KTD3. **Entity IDs come from a random key per person, never from the row ID or the name.** Migration 6 adds `person.ha_key`, 12 lowercase hex characters, unique, filled for existing persons inside the migration and set on every insert. The migration adds the column with `ALTER TABLE` and a CHECK on its shape, fills it with `UPDATE`, and creates the unique index; it never rebuilds `person`, because dropping that table inside the migration's transaction with foreign keys on would cascade-delete every identity, region and draft. Person sensors are `sensor.databroker_shield_person_<ha_key>`; the work mailbox sensor is `sensor.databroker_shield_work_mailbox`. `person.id` is an `INTEGER PRIMARY KEY` without `AUTOINCREMENT`, so SQLite can hand a deleted person's ID to the next person, who would then inherit the old sensor's recorder history; the random key rules that out and keeps the entity ID stable across renames (R5). Display names are German: `<name>: zutreffende Broker` and `Arbeits-Postfach: Broker mit Nachweis`. The name is stripped of control characters and cut to 120 characters, because CLI names have no length limit. Each sensor carries `unit_of_measurement: Broker` and an `mdi:` icon. Only the work mailbox sensor carries `state_class: measurement`; a person sensor gets none, because long-term statistics of a deleted person's sensor would stay behind as an orphan. Implements R1, R3, R4, R5.
+- KTD4. **The sensors HA should have are a pure function of a snapshot, and the publisher only sends the difference.** `ha_state.py` turns a snapshot (persons with name, key, applicable count and draft count, plus the work mailbox count and the last cycle's outcome) into the desired set of entity states. It compares the desired set with the set last sent and yields posts for new or changed states and deletes for removed entities. A full re-push sends every desired state again. At app start the publisher reads `GET /api/states` once and deletes every `sensor.databroker_shield_person_*` that is not desired, so a person deleted while the app was stopped leaves nothing behind (R6). Implements R1, R3, R6, R7.
 - KTD5. **A daemon publisher thread in the `serve` process owns everything HA-facing.** `cli._serve` starts it after the panel and before the first cycle, only when a token is present. It waits on a `threading.Event` for at most 30 seconds. The panel sets the event after each successful write; the cycle sets it at its end with that cycle's report. On every wake it does this:
   1. If marked dirty, it opens the database, reads the snapshot and the pending notices, and closes the database again. The dirty mark is cleared only after a successful read, so a locked database is read again on the next tick.
   2. It sends the difference (KTD4). A 201 answer to a post for an entity it had already sent means Core lost its states, so it does a full re-push; the 201s inside a full re-push do not count.
@@ -266,7 +262,7 @@ docs/konzept.md, docs/glossar.md, docs/installation.md, README.md (modified)
 
 ### Assumptions
 
-- The sensor's number is brokers with evidence through confirmed addresses (R1, R2), so it reads 0 for everyone until persons have an evidence source of their own (see Open Questions). The alternative, brokers that merely apply to the person's regions, would read like proof it is not; it is shown as the attribute `applicable_brokers` instead. The concept's wording "X Broker haben dich" becomes "<Name>: Broker mit Nachweis".
+- The concept's wording "X Broker haben dich" becomes "<Name>: zutreffende Broker" (R1): brokers that apply are not brokers proven to hold the data, and the name must not claim proof.
 - A draft is one row per broker and law with no text (KTD8). A press covers every applicable broker, following the concept's premise that the request is the scan, not only brokers with evidence, which no person has yet.
 - Platform accounts and business-data entries get no drafts (KTD9).
 - Drafts may be created for a person with only unconfirmed addresses; Slice 6 decides what may be sent.
@@ -351,14 +347,15 @@ U1 first. U2 needs U1. U3 needs U1. U4 needs nothing new. U5 needs U2, U3 and U4
   3. `ha_state.py`: snapshot types, entity IDs and display names (KTD3), the desired set (R1, R3), the diff (KTD4), and the digest text (KTD6). No I/O.
   4. `ha_store.py`: read the snapshot for a given work mailbox address, read pending notices per scope, and record a sent digest's scopes and brokers in one transaction.
 - **Execution note:** test-first; write the R2 and R4 scenarios first.
-- **Patterns to follow:** `evidence.list_evidence` and `grade` for reading evidence against the current broker list; `report.py` as the single owner of wording; `applicability.applicable_entries` for `applicable_brokers`.
+- **Patterns to follow:** `evidence.list_evidence` and `grade` for reading evidence against the current broker list; `report.py` as the single owner of wording; `applicability.applicable_entries` for the person's state.
 - **Test scenarios:**
   - A database at schema 5 with three persons and evidence for two brokers migrates to 6: each person has a distinct 12-hex `ha_key`, both brokers are in the ledger for the work mailbox scope, and every identity, region and draft is still there.
   - A new person gets a key; renaming is not possible, and deleting and re-adding a person with the same name gives a different key.
-  - Evidence for the work mailbox address counts for no person, even when a person holds that address as a confirmed identity.
-  - Evidence for `erika@example.org` counts for Erika only once that identity has `verified_at`; unconfirmed, it does not count.
+  - Evidence for the work mailbox address enters no person's notification scope, even when a person holds that address as a confirmed identity.
+  - Evidence for `erika@example.org` enters Erika's notification scope only once that identity has `verified_at`; unconfirmed, it does not count.
   - A former confirmed address still counts.
   - The work mailbox state is the number of distinct brokers with evidence for the configured address, `unknown` without a mailbox or before the first scan.
+  - A person with region `eu` has a state equal to the number of broker-list entries that apply to `eu`; a person with no region or only regions outside the first build-out has state 0; platform accounts and business data are not counted.
   - The desired state set holds no mail address, region, broker key or name, or HA user ID, for a fixture where all of them exist.
   - A display name with a control character and 200 characters becomes a clean 120-character name.
   - The diff of identical sets is empty; a changed draft count yields one post; a removed person yields one delete; a full re-push yields every state.
@@ -454,7 +451,7 @@ U1 first. U2 needs U1. U3 needs U1. U4 needs nothing new. U5 needs U2, U3 and U4
   6. Update the expected schema version to 6, and keep every Slice 3 and 4 check.
 - **Execution note:** packaging verification; run it after U6 and again after U8.
 - **Test scenarios:**
-  - Covers AE1. After the panel steps the fake holds the work mailbox sensor and one person sensor with state 0, `applicable_brokers` above 0, and `drafts` equal to it after the presses.
+  - Covers AE1. After the panel steps the fake holds the work mailbox sensor and one person sensor with a state above 0 and `drafts` equal to it after the presses.
   - Covers AE2. The deleted person's sensor gets a DELETE within 5 seconds; a stale person sensor seeded before the second start is deleted at start.
   - Covers AE3. After the fake clears its states, every sensor is back within 45 seconds; during 60 seconds of 502 the log shows one "does not answer" and one "answers again" line, and the status blocks continue.
   - Covers AE4. The first run sends one notify call naming "Arbeits-Postfach" and the count of brokers in the fake mailbox; the second start sends none.
@@ -472,22 +469,24 @@ U1 first. U2 needs U1. U3 needs U1. U4 needs nothing new. U5 needs U2, U3 and U4
 - **Files:** modify `databroker_shield/DOCS.md`, `docs/installation.md`, `docs/konzept.md`, `docs/glossar.md` and `README.md`.
 - **Approach:**
   1. `DOCS.md`:
-     - the two sensors, their attributes, and that the person count stays 0 until a later version gives persons an evidence source of their own; confirming addresses alone does not raise it;
-     - a tile card example per person sensor whose `state_content` shows the state, `applicable_brokers` and `drafts`, because standard cards show only the state;
+     - the two sensors and their attributes, that a person's number counts brokers that apply to the person's regions and is no proof that they hold data, and that a later version adds request progress;
+     - a tile card example per person sensor whose `state_content` shows the state and `drafts`, because standard cards show only the state;
      - that a work mailbox notification is informational in this version and needs no action;
      - that deleting or renaming a person removes or renames its sensor at once, while the recorder keeps the earlier name in the history, visible to all HA users, until its purge period ends; an admin can remove it sooner with `recorder.purge_entities`;
      - the `notify_entity` option, how to find a phone's notify entity, and what a notification says;
-     - the draft button, the hints, and that drafts are not sent;
+     - the draft button, that one press drafts every applicable broker (possibly hundreds), the hints, and that drafts are not sent;
      - a dashboard button card with a `navigate` action to the panel;
      - the `ha:` log lines;
      - that `homeassistant_api` gives the app administrator access to Home Assistant;
      - that every HA user sees names and counts of all persons through sensors, while the panel still shows each user only their own persons. Replace the line that nobody sees another user's persons, and the reason "Köder" for hiding the mailbox address.
   2. `docs/installation.md`: rebuild, set `notify_entity`, add the sensors to a dashboard with the tile card from DOCS.md, check a notification on the phone, restart Home Assistant and see the sensors return, check rating 8, and the AppArmor complain-mode steps if the connection to `supervisor` is denied.
   3. `docs/konzept.md`:
-     - mark Slice 5 as built, with the "Prüfbar" column naming the sensor "<Name>: Broker mit Nachweis" and the panel button;
+     - mark Slice 5 as built, with the "Prüfbar" column naming the sensor "<Name>: zutreffende Broker" and the panel button;
      - replace the Scheibe 5 line that sensors must not name or count another user's persons with the settled per-person decision and its accepted consequence;
      - replace the bait sentence in the Schutz row and fix the Arbeits-Postfach row and the data-model paragraph: shared sending mailbox, belongs to no person, its evidence on an app-level sensor;
-     - close the open question about whose the work mailbox is, and add the open question which per-person evidence source raises the person count;
+     - close the open question about whose the work mailbox is;
+     - in the goal paragraph and the Auslöser row, replace the rule that the app acts only on new evidence: drafts come in two modes, manual or periodic for every applicable broker (this slice builds the manual press) and triggered by new evidence, with sending always after approval (Slice 6) and the minimum gap per broker kept;
+     - record the Slice 6 extension of the person sensor with request progress;
      - update the HA-Anbindung row, the Antrag row in the data model, and the Vorgaben on rating and admin access;
      - add the token to the Geheimnisse rules;
      - add a table "Rücknehmbare Entscheidungen aus Scheibe 5" with this plan's assumptions.
@@ -561,7 +560,7 @@ All commands run from `databroker_shield/` with the pinned Python 3.14, except t
 | Risk | Mitigation |
 |---|---|
 | The app's admin credential to HA is misused through the panel | the panel never calls Core and never sees the token; only the publisher uses it, for the calls in KTD4 and KTD6; DOCS names the admin access (R18) |
-| A person's sensor shows 0 for a long time and is read as "no broker has me" | the display name says "mit Nachweis", the `applicable_brokers` attribute shows the size of the task, and DOCS explains the 0 (R2, R19) |
+| A person's number is read as "this many brokers hold my data" | the display name says "zutreffende Broker", and DOCS says the number counts brokers that apply, not proof (R1, R2, R19) |
 | A deleted person's sensor history passes to a new person | random `ha_key` per person (KTD3) |
 | Sensors vanish after a Core restart and stay gone until the next cycle | 30-second tick on one sensor, full re-push on 404 or recovery (KTD5) |
 | A flood of notifications from the first scan or from retries | one digest per cycle, retries only after a cycle or recovery, ledger written on success only (KTD6, KTD7) |
