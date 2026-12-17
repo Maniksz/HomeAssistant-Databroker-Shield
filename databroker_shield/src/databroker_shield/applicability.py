@@ -93,12 +93,12 @@ def applicable_entries(
     timezone-aware; date-gated laws decide by the local date of their place.
     """
     codes = set(regions)
-    places = _active_fields(records, RecordKind.PLACE)
+    places = active_fields(records, RecordKind.PLACE)
     if not codes:
         return Reason.NO_REGIONS
     if not places:
         return Reason.NO_PLACES
-    laws = _active_fields(records, RecordKind.LAW)
+    laws = active_fields(records, RecordKind.LAW)
     region_bases = {code: _basis_of(code, places, now) for code in codes}
     lists: dict[str, list[Entry]] = {"brokers": [], "platforms": [], "business": []}
     for key, role in sorted(classify_entries(records).items()):
@@ -112,9 +112,10 @@ def applicable_entries(
     return Applicability(**{name: tuple(entries) for name, entries in lists.items()})
 
 
-def _active_fields(
+def active_fields(
     records: Mapping[RecordKey, StoredRecord], kind: RecordKind
 ) -> dict[str, Mapping[str, object]]:
+    """Fields of the records of one kind that upstream still lists, by key."""
     return {
         key: record.fields
         for (record_kind, key), record in records.items()

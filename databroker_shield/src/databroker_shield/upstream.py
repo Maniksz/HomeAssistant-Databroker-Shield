@@ -14,11 +14,15 @@ changes, so the next sync re-applies instead of reporting "up to date".
 
 import dataclasses
 import json
+import re
 from collections import Counter
 from collections.abc import Mapping
 from enum import StrEnum
 
 PARSER_VERSION = 1
+
+# The shape of a place code in upstream's law table, and so of a person's region.
+PLACE_CODE = re.compile(r"[a-z][a-z_]*")
 
 
 class ParseError(Exception):

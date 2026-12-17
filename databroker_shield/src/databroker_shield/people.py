@@ -13,13 +13,13 @@ assigned when upstream stops listing it; it is then marked as not listed.
 
 import dataclasses
 import json
-import re
 import sqlite3
 from datetime import datetime
 from enum import StrEnum
 from typing import ClassVar
 
 from databroker_shield.store import canonical_json, transaction, utc_iso
+from databroker_shield.upstream import PLACE_CODE
 
 
 class InvalidValue(ValueError):
@@ -83,7 +83,6 @@ _VALUE_TYPES: dict[IdentityKind, type[IdentityValue]] = {
     value_type.kind: value_type for value_type in (Email, Phone, PostalAddress)
 }
 _PHONE_SEPARATORS = str.maketrans("", "", " -./()")
-_REGION_CODE = re.compile(r"[a-z][a-z_]*")
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -178,7 +177,7 @@ def parse_postal_address(
 
 def parse_region_code(text: str) -> RegionCode:
     code = text.strip().lower()
-    if not _REGION_CODE.fullmatch(code):
+    if not PLACE_CODE.fullmatch(code):
         raise InvalidValue(
             f"region code {text.strip()!r} may contain only letters and underscores,"
             " starting with a letter"
@@ -271,6 +270,15 @@ def remove_region(conn: sqlite3.Connection, person_id: int, code_text: str) -> N
         )
         if cursor.rowcount == 0:
             raise LookupError(f"person {person_id} has no region {region.code!r}")
+
+
+def region_codes(conn: sqlite3.Connection, person_id: int) -> tuple[str, ...]:
+    """Return one person's region codes in code order, listed or not."""
+    _require_person(conn, person_id)
+    rows = conn.execute(
+        "SELECT code FROM person_region WHERE person_id = ? ORDER BY code", (person_id,)
+    )
+    return tuple(code for (code,) in rows)
 
 
 def list_persons(conn: sqlite3.Connection) -> list[Person]:

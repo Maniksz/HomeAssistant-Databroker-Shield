@@ -298,14 +298,10 @@ def _identity_delete(args: argparse.Namespace, conn: sqlite3.Connection, env: _E
 
 
 def _person_brokers(args: argparse.Namespace, conn: sqlite3.Connection, env: _Env) -> int:
-    person = next((p for p in people.list_persons(conn) if p.id == args.person_id), None)
-    if person is None:
-        raise LookupError(f"person {args.person_id} does not exist")
-    result = applicability.applicable_entries(
-        (region.code for region in person.regions), store.load_current(conn), env.clock()
-    )
+    regions = people.region_codes(conn, args.person_id)
+    result = applicability.applicable_entries(regions, store.load_current(conn), env.clock())
     if isinstance(result, applicability.Reason):
-        print(_REASONS[result].format(person_id=person.id), file=env.out)
+        print(_REASONS[result].format(person_id=args.person_id), file=env.out)
         return 0
     for entry in result.brokers:
         print(_shown(_entry_line(entry)), file=env.out)
@@ -337,11 +333,7 @@ def _basis_text(basis: applicability.Basis) -> str:
 
 def _region_list(args: argparse.Namespace, conn: sqlite3.Connection, env: _Env) -> int:
     records = store.load_current(conn)
-    places = {
-        key: record.fields
-        for (kind, key), record in records.items()
-        if kind is RecordKind.PLACE and not record.removed
-    }
+    places = applicability.active_fields(records, RecordKind.PLACE)
     if not places:
         print(_NO_PLACES, file=env.out)
     for code in sorted(places):

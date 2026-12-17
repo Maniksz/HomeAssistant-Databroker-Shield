@@ -12,10 +12,9 @@ means absent (``None``).
 import ast
 import dataclasses
 import hashlib
-import re
 from collections.abc import Mapping
 
-from databroker_shield.upstream import Law, ParseError, Place, RecordKey, RecordKind
+from databroker_shield.upstream import PLACE_CODE, Law, ParseError, Place, RecordKey, RecordKind
 
 # Upstream's file is about 105 KB. Parse memory grows far faster than the body,
 # so a longer body is refused before it is parsed.
@@ -30,8 +29,6 @@ _DATE_LOGIC_WARNING = (
     "upstream's date logic in laws.py (applicable, request_text) changed;"
     " review the gate table before relying on date-gated laws"
 )
-
-_PLACE_CODE = re.compile(r"[a-z][a-z_]*")
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -94,7 +91,7 @@ def _table(assigned: Mapping[str, ast.expr], name: str) -> dict:
 def _places(table: dict) -> dict[str, Place]:
     places: dict[str, Place] = {}
     for code, value in table.items():
-        if not isinstance(code, str) or not _PLACE_CODE.fullmatch(code):
+        if not isinstance(code, str) or not PLACE_CODE.fullmatch(code):
             raise ParseError(
                 f"laws.py table PLACES has code {code!r}, which is not lowercase letters"
                 " and underscores"
