@@ -21,7 +21,7 @@ from pathlib import Path
 from databroker_shield import ingress, people, store, ui_pages, ui_text
 from databroker_shield.people import HaUser
 from databroker_shield.settings import MailboxSettings, Secret
-from databroker_shield.ui_forms import Form, mint_token
+from databroker_shield.ui_forms import Form, Problem, mint_token
 from databroker_shield.ui_text import Banner, FixedPage, Notice
 from tests.imap_fake import Behaviour, FakeFolder, FakeImapServer
 from tests.test_mailbox_check import Clock, Connector
@@ -36,7 +36,9 @@ USER_B = "user-b"
 SENTINEL = "Sentinel-Pw-3c8e!"
 IMAP_USER = "scan.worker@mail.example.org"
 MAILBOX = "shield@mail.example.org"
-UPSTREAM = Path(__file__).parent / "fixtures" / "upstream" / "new"
+FIXTURES = Path(__file__).parent / "fixtures" / "upstream"
+# A sync of "old" after "new" delists this one place.
+DELISTED_BY_OLD = "philippines"
 MISSING = "999999"
 KTD8_HEADERS = {
     "Content-Security-Policy": (
@@ -187,13 +189,14 @@ class PanelTestCase(unittest.TestCase):
             for table in ("person", "identity", "person_region")
         ]
 
-    def sync(self) -> None:
+    def sync(self, version: str = "new") -> None:
+        upstream = FIXTURES / version
         with contextlib.closing(store.connect(self.db)) as conn:
             store.sync_upstream(
                 conn,
-                brokers_body=(UPSTREAM / "brokers.json").read_bytes(),
-                more_body=(UPSTREAM / "more_brokers.json").read_bytes(),
-                laws_body=(UPSTREAM / "laws.py").read_bytes(),
+                brokers_body=(upstream / "brokers.json").read_bytes(),
+                more_body=(upstream / "more_brokers.json").read_bytes(),
+                laws_body=(upstream / "laws.py").read_bytes(),
                 source="dir:fixture",
                 commit_sha=None,
                 now=NOW,
@@ -427,6 +430,32 @@ class FormTest(PanelTestCase):
         self.assertEqual((deleted.status, deleted.header("Location")), (303, "./?done=deleted"))
         self.assertIn(ui_text.NOTICES[Notice.DELETED].encode(), self.get("/?done=deleted").body)
         self.assertEqual(self.query("SELECT count(*) FROM person"), [(0,)])
+
+    def test_region_delisted_while_the_form_is_carried_out_is_a_field_error(self) -> None:
+        """A sync between the panel's read of the listed places and the write."""
+        self.sync()
+        person = str(self.add_person())
+        fields = {"person": person, "region": DELISTED_BY_OLD}
+
+        synced = []
+
+        def sync_old_once() -> datetime:
+            # The panel reads the clock after parsing the form and before the write.
+            if not synced:
+                synced.append(True)
+                self.sync("old")
+            return NOW
+
+        self.start(clock=sync_old_once)
+        raced = self.post(Form.ADD_REGION, fields)
+
+        self.assertEqual(raced.status, 400)
+        form = Parsed(raced.body).form(Form.ADD_REGION)
+        (error,) = form.by_tag("p", **{"class": "field-error"})
+        self.assertEqual(error.text, ui_text.PROBLEMS[Problem.NOT_LISTED])
+        self.assertEqual(raced.body, self.post(Form.ADD_REGION, fields).body)
+        self.assertEqual(self.query("SELECT count(*) FROM person_region"), [(0,)])
+        self.assertEqual(self.err.getvalue(), "")
 
     def test_malformed_body_or_unknown_path_is_refused(self) -> None:
         repeated = self.request(

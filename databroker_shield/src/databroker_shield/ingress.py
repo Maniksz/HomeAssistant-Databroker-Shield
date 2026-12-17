@@ -48,8 +48,10 @@ from databroker_shield.ui_forms import (
     DeleteIdentity,
     DeletePerson,
     Field,
+    FieldError,
     Form,
     FormErrors,
+    Problem,
     RemoveRegion,
     SetIdentityStatus,
     check_token,
@@ -295,6 +297,16 @@ def _submit(
         page = _form_page(
             conn, panel.key, user, command.person_id, banner=Banner.LAST_CURRENT_EMAIL
         )
+        return Answer(status=HTTPStatus.BAD_REQUEST, body=page)
+    except people.UnlistedRegion:
+        # A sync delisted the place after ``listed`` was read: the parser's own answer.
+        refill = FormErrors(
+            form=form,
+            person_id=command.person_id,
+            values=posted_values(fields),
+            errors={Field.REGION: FieldError(problem=Problem.NOT_LISTED)},
+        )
+        page = _form_page(conn, panel.key, user, command.person_id, refill=refill)
         return Answer(status=HTTPStatus.BAD_REQUEST, body=page)
     except sqlite3.OperationalError as error:
         if not _is_busy(error):
