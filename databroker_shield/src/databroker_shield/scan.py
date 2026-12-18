@@ -4,12 +4,16 @@ Every scan reads all mail of the main and the junk folder against the
 current broker list, in batches. Each batch's evidence is saved in its own
 transaction, with no IMAP traffic inside it, so an interrupted scan keeps
 every finished batch, and the merge makes a rerun converge.
+
+A broker's mail that arrived at or after the first letter to that broker is
+a reply, not evidence: it is skipped before it becomes an observation.
 """
 
 import dataclasses
 import itertools
 import sqlite3
 from collections.abc import Callable, Mapping
+from datetime import datetime
 
 from databroker_shield import evidence
 from databroker_shield.evidence import Evidence, GradedEvidence, Observation, Outcome, RowKey
@@ -35,6 +39,7 @@ class RoleCounts:
     matched: int
     """Mails that gave evidence for at least one broker."""
     skipped: int
+    """Mails that could not be read, and broker mails that are only replies."""
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -63,13 +68,14 @@ def run(
     if EntryRole.BROKER not in classify_entries(records).values():
         raise NoBrokersError(NO_BROKERS)
     index = build_index(records)
+    first_letters = _first_letters(conn)
     settings = load_settings()
     changed: dict[RowKey, tuple[Evidence, Outcome]] = {}
     counts = {}
     with open_mailbox(settings, factory) as mailbox:
         for role, folder in choose_folders(mailbox.folders()).items():
             counts[role] = _scan_folder(
-                conn, mailbox, folder, role, index, settings.address, changed
+                conn, mailbox, folder, role, index, first_letters, settings.address, changed
             )
     rows = [row for row, _ in changed.values()]
     outcomes = [outcome for _, outcome in changed.values()]
@@ -89,6 +95,7 @@ def _scan_folder(
     folder: Folder,
     role: FolderRole,
     index: DomainIndex,
+    first_letters: Mapping[str, datetime],
     mailbox_address: str,
     changed: dict[RowKey, tuple[Evidence, Outcome]],
 ) -> RoleCounts:
@@ -97,8 +104,15 @@ def _scan_folder(
         batch = mailbox.fetch(uids)
         observations = []
         for mail in batch.mails:
-            matches = index.match(mail.sender)
+            found = index.match(mail.sender)
+            matches = [
+                match
+                for match in found
+                if match.broker_key not in first_letters
+                or mail.received < first_letters[match.broker_key]
+            ]
             matched += bool(matches)
+            skipped += bool(found) and not matches
             observations += [
                 Observation(
                     broker_key=match.broker_key,
@@ -116,6 +130,12 @@ def _scan_folder(
         read += len(batch.mails) + batch.skipped
         skipped += batch.skipped
     return RoleCounts(read=read, matched=matched, skipped=skipped)
+
+
+def _first_letters(conn: sqlite3.Connection) -> dict[str, datetime]:
+    """When each broker ever written to got its first letter."""
+    rows = conn.execute("SELECT broker_key, first_sent_at FROM contacted_broker")
+    return {broker_key: datetime.fromisoformat(sent) for broker_key, sent in rows}
 
 
 def _remember(

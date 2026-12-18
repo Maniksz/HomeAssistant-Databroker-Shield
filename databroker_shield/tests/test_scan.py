@@ -14,8 +14,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from unittest import mock
 
-from databroker_shield import imap_client, scan, store
+from databroker_shield import ha_store, imap_client, people, scan, store
 from databroker_shield.evidence import Outcome
+from databroker_shield.ha_state import WORK_MAILBOX, Notices
 from databroker_shield.imap_client import MailboxError
 from databroker_shield.matching import FolderRole, Strength
 from databroker_shield.settings import MailboxSettings, Secret
@@ -361,6 +362,140 @@ class FixtureScanTest(ScanTestCase):
         self.assertEqual(str(caught.exception), "TLS check of the mail server failed")
 
 
+def _at(uid: int, internaldate: str, sender: str = BROKER_MAIL) -> FakeMail:
+    return FakeMail(uid=uid, internaldate=internaldate, sender=sender)
+
+
+class ReplyScanTest(ScanTestCase):
+    """Covers R19: a broker's mail at or after the first letter to it is a reply."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.sync(FIXTURES / "new")
+
+    def contact(self, broker_key: str, first_sent_at: datetime) -> None:
+        with store.transaction(self.conn):
+            self.conn.execute(
+                "INSERT INTO contacted_broker (broker_key, first_sent_at) VALUES (?, ?)",
+                (broker_key, store.utc_iso(first_sent_at)),
+            )
+
+    def test_mail_before_the_first_letter_is_evidence_and_after_it_a_reply(self) -> None:
+        """Covers AE7."""
+        self.contact("ca-1461", datetime(2026, 12, 1, 10, 0, tzinfo=UTC))
+        server = self.serve(
+            _gmail(
+                [
+                    _at(1, "01-Dec-2026 10:00:00 +0100"),
+                    _at(2, "01-Dec-2026 12:00:00 +0100"),
+                ],
+                [],
+            )
+        )
+
+        result = self.scan(server)
+
+        self.assertEqual(self.summary(result), [("ca-1461", MAIN, Strength.STRONG, Outcome.NEW)])
+        row = result.rows[0].graded.evidence
+        self.assertEqual(row.last_received, datetime(2026, 12, 1, 9, 0, tzinfo=UTC))
+        self.assertEqual(self.stored()[0][-1], "2026-12-01T09:00:00+00:00")
+        self.assertEqual(result.counts[MAIN], scan.RoleCounts(read=2, matched=1, skipped=1))
+
+    def test_arrival_is_compared_as_a_point_in_time_and_the_letter_time_is_a_reply(self) -> None:
+        self.contact("ca-1461", datetime(2026, 12, 1, 10, 0, tzinfo=UTC))
+        server = self.serve(
+            _gmail(
+                [
+                    # 09:59:59 UTC, although the wall clock reads later than the letter.
+                    _at(1, "01-Dec-2026 10:59:59 +0100"),
+                    # Exactly the letter's time.
+                    _at(2, "01-Dec-2026 11:00:00 +0100"),
+                ],
+                [_at(3, "01-Dec-2026 11:00:00 +0100")],
+            )
+        )
+
+        result = self.scan(server)
+
+        self.assertEqual(self.summary(result), [("ca-1461", MAIN, Strength.STRONG, Outcome.NEW)])
+        self.assertEqual(
+            result.rows[0].graded.evidence.last_received,
+            datetime(2026, 12, 1, 9, 59, 59, tzinfo=UTC),
+        )
+        self.assertEqual(
+            result.counts,
+            {
+                MAIN: scan.RoleCounts(read=2, matched=1, skipped=1),
+                JUNK: scan.RoleCounts(read=1, matched=0, skipped=1),
+            },
+        )
+
+    def test_mail_from_a_broker_never_written_to_is_evidence_as_before(self) -> None:
+        self.contact("ca-1461", datetime(2026, 12, 1, 10, 0, tzinfo=UTC))
+        server = self.serve(
+            _gmail([mail(1, day=5), mail(2, sender="offers@bestpickreports.com", day=5)], [])
+        )
+
+        result = self.scan(server)
+
+        self.assertEqual(self.summary(result), [("ca-1490", MAIN, Strength.STRONG, Outcome.NEW)])
+        self.assertEqual([row[1] for row in self.stored()], ["ca-1490"])
+        self.assertEqual(result.counts[MAIN], scan.RoleCounts(read=2, matched=1, skipped=1))
+
+    def test_reply_does_not_widen_evidence_from_an_earlier_scan(self) -> None:
+        all_mail = [mail(1)]
+        server = self.serve(_gmail(all_mail, []))
+        self.scan(server)
+        before = self.stored()
+        self.contact("ca-1461", datetime(2026, 12, 2, 10, 0, tzinfo=UTC))
+        all_mail.append(mail(2, day=9))
+
+        result = self.scan(server)
+
+        self.assertEqual(result.rows, ())
+        self.assertEqual(self.stored(), before)
+        self.assertEqual(result.counts[MAIN], scan.RoleCounts(read=2, matched=1, skipped=1))
+
+    def test_deleting_the_person_keeps_the_broker_a_replier(self) -> None:
+        """Covers AE7: the ledger outlives the person and the letter."""
+        person_id = people.add_person(self.conn, "Erika Example", now=NOW)
+        with store.transaction(self.conn):
+            self.conn.execute(
+                "INSERT INTO letter (person_id, broker_key, recipient, sender, laws, reference,"
+                " message_id, state, created_at, sent_at)"
+                " VALUES (?, 'ca-1461', 'privacy@broker.example.org', ?, 'gdpr', 'DBS-TEST-1',"
+                " '<test-1@mail.example.org>', 'sent', ?, ?)",
+                (person_id, MAILBOX, "2026-12-01T10:00:00+00:00", "2026-12-01T10:00:00+00:00"),
+            )
+        self.contact("ca-1461", datetime(2026, 12, 1, 10, 0, tzinfo=UTC))
+        people.delete_person(self.conn, person_id)
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM letter").fetchone(), (0,))
+        server = self.serve(_gmail([mail(1, day=9)], []))
+
+        result = self.scan(server)
+
+        self.assertEqual(result.rows, ())
+        self.assertEqual(self.stored(), [])
+        self.assertEqual(result.counts[MAIN], scan.RoleCounts(read=1, matched=0, skipped=1))
+
+    def test_reply_raises_no_work_mailbox_count_and_no_notice(self) -> None:
+        self.contact("ca-1461", datetime(2026, 12, 1, 10, 0, tzinfo=UTC))
+        server = self.serve(
+            _gmail([mail(1, day=9), mail(2, sender="offers@bestpickreports.com", day=9)], [])
+        )
+
+        self.scan(server)
+
+        snapshot = ha_store.read_snapshot(
+            self.conn, mailbox_address=MAILBOX, last_cycle=None, now=NOW
+        )
+        self.assertEqual(snapshot.work_mailbox_brokers, 1)
+        self.assertEqual(
+            ha_store.pending_notices(self.conn, mailbox_address=MAILBOX),
+            (Notices(scope=WORK_MAILBOX, broker_keys=("ca-1490",)),),
+        )
+
+
 def _throwaway_certificate(folder: Path) -> tuple[Path, Path]:
     """A self-signed certificate for 127.0.0.1, made per test and never committed."""
     cert, key = folder / "cert.pem", folder / "key.pem"
@@ -442,6 +577,24 @@ class SyncThenScanTest(ScanTestCase):
 
         self.assertEqual(self.summary(result), [("ca-2", MAIN, Strength.STRONG, Outcome.NEW)])
         self.assertEqual(result.rows[0].graded.name, "Two")
+
+    def test_mail_matching_a_contacted_and_another_broker_is_evidence_for_the_other(
+        self,
+    ) -> None:
+        one = '"ca-1": {"name": "One", "website": "shared.example"}'
+        two = '"ca-2": {"name": "Two", "website": "shared.example"}'
+        self.sync(self.write_upstream("both", f"{one}, {two}"))
+        with store.transaction(self.conn):
+            self.conn.execute(
+                "INSERT INTO contacted_broker (broker_key, first_sent_at)"
+                " VALUES ('ca-1', '2026-12-01T10:00:00+00:00')"
+            )
+        server = self.serve(_gmail([mail(1, sender="news@shared.example", day=9)], []))
+
+        result = self.scan(server)
+
+        self.assertEqual([row.graded.evidence.broker_key for row in result.rows], ["ca-2"])
+        self.assertEqual(result.counts[MAIN], scan.RoleCounts(read=1, matched=1, skipped=0))
 
     def test_scan_without_synced_brokers_connects_to_nothing(self) -> None:
         with self.assertRaises(scan.NoBrokersError) as caught:
