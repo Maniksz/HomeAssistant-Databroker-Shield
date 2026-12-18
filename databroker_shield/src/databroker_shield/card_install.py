@@ -38,6 +38,7 @@ from databroker_shield.core_ws import (
     Unavailable,
     Unexpected,
 )
+from databroker_shield.core_ws import Failure as WsFailure
 
 RETRY_SECONDS = 30
 THREAD_NAME = "card-installer"
@@ -209,16 +210,14 @@ def start(installer: Installer) -> None:
     threading.Thread(target=installer.run, name=THREAD_NAME, daemon=True).start()
 
 
-def _mapping(
-    outcome: Result | CommandError | Unavailable | Refused | Unexpected,
-) -> Mapping | CommandError | Unavailable | Refused | Unexpected:
+def _mapping(outcome: Result | WsFailure) -> Mapping | WsFailure:
     """A result's value when it is a mapping; another value is an unexpected answer."""
     if not isinstance(outcome, Result):
         return outcome
     return outcome.value if isinstance(outcome.value, Mapping) else _MALFORMED
 
 
-def _failed(failure: CommandError | Unavailable | Refused | Unexpected) -> Refusal | NoAnswer:
+def _failed(failure: WsFailure) -> Refusal | NoAnswer:
     if isinstance(failure, CommandError | Refused):
         return Refusal(failure)
     return NoAnswer(failure)
