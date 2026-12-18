@@ -62,7 +62,7 @@ Nach neuem Code wieder eine saubere Kopie erzeugen (Schritt 1), den Ordner in `l
 ha apps rebuild --force local_databroker_shield
 ```
 
-Steigt die Version in `config.yaml`, bietet Home Assistant stattdessen ein Update an, etwa von 0.2.0 auf 0.3.0; dann **Nach Updates suchen** (Schritt 2) und das Update installieren. Nach dem Update auf 0.2.0 Schritt 5 durchgehen, nach dem Update auf 0.3.0 Schritt 7.
+Steigt die Version in `config.yaml`, bietet Home Assistant stattdessen ein Update an, etwa von 0.2.0 auf 0.3.0; dann **Nach Updates suchen** (Schritt 2) und das Update installieren. Nach dem Update auf 0.2.0 Schritt 5 durchgehen, nach dem Update auf 0.3.0 Schritt 7, nach dem Update auf 0.5.0 Schritt 8.
 
 ## 7. Sensoren, Benachrichtigung und Entwürfe prüfen
 
@@ -74,9 +74,25 @@ Ab Version 0.3.0 zeigt die App Sensoren in Home Assistant, meldet neue Funde ans
 4. **Falsche Notify-Entität:** im Tab **Konfiguration** `notify_entity` auf eine Entität setzen, die es nicht gibt, etwa `notify.gibt_es_nicht`, speichern und die App neu starten. Die Benachrichtigung braucht einen neuen Fund: Erst wenn ein Zyklus Post von einem Broker findet, der noch nie gemeldet wurde, steht im Log `ha: notify entity not found or unavailable; notifications wait`. Nachweise von vor dem Update meldet die App nie, deshalb kann das dauern. Die Meldung geht dabei nicht verloren.
 5. **Benachrichtigung aufs Telefon:** die Notify-Entität des Telefons finden, wie im Tab **Dokumentation** unter „Benachrichtigungen“ beschrieben, in `notify_entity` eintragen, speichern und die App neu starten. Der Neustart führt einen Zyklus aus; danach kommt auf dem Telefon die wartende Benachrichtigung mit dem Titel `Databroker Shield`, etwa „Arbeits-Postfach: 1 neuer Broker“. Sie kommt nur einmal, auch nach einem weiteren Neustart der App nicht wieder. Wer den vorigen Punkt auslässt, sieht die erste Benachrichtigung nach dem ersten Zyklus mit neuer Broker-Post.
 6. **Neustart von Home Assistant:** unter **Einstellungen > System** Home Assistant neu starten. Die Sensoren sind kurz weg und spätestens eine Minute, nachdem Home Assistant wieder antwortet, wieder da. Im Log können dabei `ha: Home Assistant does not answer (…); sensors follow when it does` und `ha: Home Assistant answers again` stehen; fehlen sie, war Home Assistant schneller zurück, als die App nachsah.
-7. **Optional, Knopf im Dashboard:** eine Schaltflächen-Karte anlegen, die die Seite öffnet, wie im Tab **Dokumentation** unter „Die Seite vom Dashboard aus öffnen“ beschrieben.
+7. **Knopf im Dashboard:** Ab Version 0.5.0 bringt die App eine eigene Dashboard-Karte mit einem Knopf zur Seite mit; Schritt 8 prüft sie. Eine eigene Schaltflächen-Karte ist nicht mehr nötig.
 
 Erscheinen keine Sensoren, steht im Log `ha: Home Assistant does not answer (unavailable); sensors follow when it does` und folgt kein `ha: Home Assistant answers again`, kann AppArmor die Verbindung zum Supervisor (`supervisor`) blockieren: siehe [Wenn AppArmor etwas blockiert](#wenn-apparmor-etwas-blockiert).
+
+## 8. Dashboard-Karte prüfen
+
+Ab Version 0.5.0 meldet die App beim Start eine eigene Karte als Dashboard-Ressource bei Home Assistant an. Was die Karte zeigt und wie man sie wieder entfernt, steht im Tab **Dokumentation** der App im Abschnitt „Dashboard card“. Nach der Installation oder dem Update auf 0.5.0 einmal durchgehen:
+
+1. **Installieren und Log:** die saubere Kopie (Schritt 1) in `local_apps` legen und das Update auf 0.5.0 installieren oder die App neu bauen (Schritt 6). Im Tab **Info** zeigt die Sicherheitsstufe weiterhin **8**. Im Tab **Log** steht nach dem Start `card: dashboard card installed; reload the browser to find it under "Add card"`. Steht dort stattdessen `card: dashboards use YAML resources; the card cannot be added automatically`, kommt zusätzlich eine Benachrichtigung in Home Assistant; dann die Ressourcen auf die Verwaltung über die Oberfläche umstellen, wie im Tab **Dokumentation** unter „Dashboards with YAML resources“ beschrieben, oder die Prüfung hier beenden und das Ergebnis notieren.
+2. **Eine Ressource:** im Benutzerprofil den **erweiterten Modus** einschalten, dann unter **Einstellungen > Dashboards > Ressourcen** nachsehen. Dort steht genau ein Eintrag, der mit `data:text/javascript` beginnt, vom Typ JavaScript-Modul.
+3. **Karte hinzufügen:** die Browser-Seite neu laden, ein Dashboard öffnen, **Dashboard bearbeiten** und **Karte hinzufügen** wählen und nach **Databroker Shield** suchen. Die Karte erscheint mit Vorschau und lässt sich ohne YAML hinzufügen. Zeigt das Dashboard statt der Karte „Custom element doesn't exist“, auch nach erneutem Neuladen, das notieren und melden: Dann lehnt dieses Frontend die Karte als `data:`-Modul ab.
+4. **Zahlen:** Jede Person steht mit **Regionen**, **zutreffende Broker** und **Entwürfe** auf der Karte, mit denselben Zahlen wie auf der Karte **Stand** ihrer Seite im Panel. Darunter steht das **Arbeits-Postfach** mit der Zahl der Broker mit Nachweis, einem Kennzeichen wie `abgeschlossen` und der Zeile `Letzter Zyklus`.
+5. **Design:** im Benutzerprofil das Design zwischen hell und dunkel umschalten. Die Karte folgt.
+6. **Companion-App:** dasselbe Dashboard in der Companion-App auf dem Telefon öffnen. Die Karte erscheint dort ebenso; falls nicht, die App einmal ganz schließen und neu öffnen. Erscheint sie dann noch nicht, notieren, was statt der Karte steht.
+7. **Panel öffnen:** auf der Karte **Panel öffnen** drücken. Es öffnet sich die Seite der App. Das einmal mit eingeschaltetem und einmal mit ausgeschaltetem Schalter **In Seitenleiste anzeigen** (Tab **Info**) prüfen.
+8. **Als Nicht-Administrator:** als der zweite Nutzer aus Schritt 5, der kein Administrator ist, das Dashboard öffnen und **Panel öffnen** drücken. Notieren, was passiert: ob sich die Seite der App öffnet, eine Fehlermeldung kommt oder nichts geschieht. Die Seite ist für Nicht-Administratoren freigegeben (`panel_admin: false`); ob der Weg über die Karte für sie aufgeht, ist noch nicht geprüft.
+9. **Neue Person:** im Panel eine erfundene Person anlegen, etwa „Erika Muster“ mit `erika@example.org`. Nach wenigen Sekunden hat die Karte einen Block für sie, ohne dass die Karte bearbeitet wurde. Danach die Person wieder löschen; ihr Block verschwindet.
+10. **Neustart der App:** die App neu starten. Im Log steht `card: dashboard card is up to date`, und unter **Ressourcen** steht weiterhin genau ein Eintrag mit `data:text/javascript`.
+11. **Option aus und wieder an:** im Tab **Konfiguration** `dashboard_card` ausschalten, speichern und die App neu starten. Im Log steht `card: dashboard card removed`, und der Eintrag unter **Ressourcen** ist weg. Danach `dashboard_card` wieder einschalten, speichern und die App neu starten; im Log steht wieder `card: dashboard card installed; reload the browser to find it under "Add card"`, und nach dem Neuladen der Browser-Seite ist die Karte wieder da.
 
 ## Wenn AppArmor etwas blockiert
 

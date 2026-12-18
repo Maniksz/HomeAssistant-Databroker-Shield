@@ -2,7 +2,8 @@
 
 Every call answers with one outcome from a closed set and never raises: done (in a
 shape per call), not found, unavailable, refused, rejected, failed or unexpected.
-The token is revealed only to build the ``Authorization`` header. No outcome holds
+The token is revealed here only to build the ``Authorization`` header; its one
+other place is the ``auth`` message of the WebSocket session in ``core_ws``. No outcome holds
 the token, a response body or an exception, so none can show them; an unexpected
 error keeps its class name only.
 """

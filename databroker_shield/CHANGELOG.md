@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.0
+
+- New dashboard card **Databroker Shield**: after a browser reload it is listed under **Add card** with a preview and needs no YAML. It shows every person with the numbers Regionen, zutreffende Broker and Entwürfe (regions, applicable brokers, drafts), the work mailbox with the last cycle, and one button, **Panel öffnen** (open panel). It follows the dashboard's theme and only reads the app's sensors.
+- **The update adds a dashboard resource to Home Assistant** at the app's first start, unless the new option `dashboard_card` is turned off first. The resource holds the whole card as a `data:` URL; the app writes nothing into Home Assistant's config folder. Turning the option off removes the resource at the next start. Before uninstalling the app, turn the option off and restart the app; DOCS.md explains how to delete the resource by hand.
+- With dashboards that keep their resources in YAML, the app cannot add the card. It says so once in the log and in a Home Assistant notification.
+- A person's sensor gains the attribute `regions`, the number of the person's legal regions. No sensor names a region.
+- The app now also talks to Home Assistant over its WebSocket API, with the same access token, to keep its dashboard resource.
+
 ## 0.4.0
 
 - The sidebar panel looks like a Home Assistant page: a top bar with tabs, cards, and buttons and input fields in Home Assistant's style, light or dark following the device setting.

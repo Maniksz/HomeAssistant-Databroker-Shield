@@ -1,6 +1,6 @@
 # Databroker Shield
 
-The app keeps the list of data brokers up to date and searches a work mailbox, read-only, for mail from brokers. At start and then every `interval_hours` hours it runs a **cycle** and writes a short **status block** to the Log tab. It also has its own **sidebar panel** where every HA user manages their people and creates request drafts. It shows its results as **sensors** in Home Assistant and reports new findings as a **notification**, for example to a phone (see below).
+The app keeps the list of data brokers up to date and searches a work mailbox, read-only, for mail from brokers. At start and then every `interval_hours` hours it runs a **cycle** and writes a short **status block** to the Log tab. It also has its own **sidebar panel** where every HA user manages their people and creates request drafts. It shows its results as **sensors** in Home Assistant and on its own **dashboard card**, and reports new findings as a **notification**, for example to a phone (see below).
 
 A cycle has two steps:
 
@@ -22,6 +22,7 @@ Everything the app keeps is in `/data/databroker-shield.sqlite3`. Between two cy
 | `mailbox_password` | The app password. Enter a Gmail app password **without the spaces** that Google shows. |
 | `mailbox_address` | Address under which evidence is stored. Needed only if `mailbox_user` is not a mail address. |
 | `notify_entity` | Notify entity to which the app reports new findings, for example `notify.mobile_app_` followed by the name of the phone. Leave empty to run without notifications. See "Notifications" below. |
+| `dashboard_card` | Adds the Databroker Shield card to Home Assistant's dashboard resources at every start, so it can be picked under **Add card**. When turned off, the app removes the card at its next start. Default on. See "Dashboard card" below. |
 
 If `mailbox_host`, `mailbox_user`, `mailbox_password` and `mailbox_address` are all empty, the app runs without a scan. If any of them is set, server, user and password must be correct, or the app does not start.
 
@@ -104,18 +105,11 @@ If a press cannot create anything, the button is missing and the reason is shown
 
 ### Opening the panel from the dashboard
 
-There is no button for drafts directly in the dashboard, because only the panel knows which HA user is pressing and changes only that user's own people. A button card can open the panel, though. To do that, open the panel through the sidebar and copy the path from the browser's address bar, that is, everything after host and port. Do not use the address with `/api/hassio_ingress/`. It is valid for one session only. Then create a card with this YAML and replace `<path>` with the copied path:
+There is no button for drafts directly in the dashboard, because only the panel knows which HA user is pressing and changes only that user's own people. The app's own dashboard card has the button **Panel öffnen** (open panel), which opens the panel. See "Dashboard card" below.
 
-```yaml
-type: button
-name: Databroker Shield
-icon: mdi:shield-account
-tap_action:
-  action: navigate
-  navigation_path: <path>
-```
+### Pages that show no data
 
-Pages that show no data:
+These pages show a heading and a short text instead of data:
 
 | Heading | Cause |
 |---|---|
@@ -178,7 +172,7 @@ python3 -m databroker_shield --db /data/databroker-shield.sqlite3 person delete 
 
 Inside the panel, every HA user sees and changes only their own people. A person of someone else behaves like one that does not exist. Beyond that, this gives no protection:
 
-- **Sensors** are visible to every HA user. Every person has a sensor with their name and their numbers, including other users' people and people without an HA user. This is intended: in the household, everyone should see the status of every person. No sensor shows mail addresses, regions, broker names or HA users.
+- **Sensors** are visible to every HA user. Every person has a sensor with their name and their numbers, including other users' people and people without an HA user. This is intended: in the household, everyone should see the status of every person. No sensor shows mail addresses, region names, broker names or HA users. The app's dashboard card shows the same as the sensors and nothing more.
 
 - **HA administrators** reach all people through a terminal with the command line and through backups.
 - **Backups** contain the database with all people of all users.
@@ -193,6 +187,7 @@ The app creates two kinds of sensors in Home Assistant and keeps them up to date
 - **Entity:** `sensor.databroker_shield_person_<key>`. The key is a random sequence of 12 characters per person. It stays the same when the person is renamed, and no later person gets the key of a deleted one.
 - **Name:** `<Name>: zutreffende Broker` (applicable brokers), for example "Erika Muster: zutreffende Broker". Control characters are dropped, and the name is cut off after 120 characters.
 - **State:** the number of brokers on the broker list that apply to the person's regions in the first rollout (EU and USA), unit `Broker` (brokers). Without such a region, or before the first sync, it is 0. The number says which brokers come into question, **not** that they hold the person's data. There is no per-person evidence in this version. A later version adds the status of the requests (written to, answered, deleted).
+- **Attribute `regions`:** the number of the person's legal regions, including regions without requests yet and regions upstream no longer lists. It never names a region.
 - **Attribute `drafts`:** the number of request drafts of the person. Because there is one draft per broker and law, it can be larger than the state, for example for a person in the EU and in a US state.
 
 ### The work mailbox sensor
@@ -239,7 +234,88 @@ state_content:
   - last_cycle
 ```
 
-A card that opens the app's panel is above, under "Opening the panel from the dashboard".
+One card with every person, the work mailbox and a button that opens the app's panel is the app's own dashboard card, described next.
+
+## Dashboard card
+
+The app brings its own card for dashboards. It shows every person's numbers and the work mailbox at a glance, in the look of the panel and in the dashboard's theme. You need no YAML and nothing else to install.
+
+### Adding the card
+
+1. Install or update the app and start it. The log shows `card: dashboard card installed; reload the browser to find it under "Add card"`.
+2. Reload the browser page, so the browser loads the current card. Do this again after every update of the app.
+3. Open a dashboard, choose **Edit dashboard** and **Add card**, and search for **Databroker Shield**. The list shows the card with a preview. Add it.
+
+### What the card shows
+
+The card is in German, like the panel. It reads only the app's sensors (see "Sensors in Home Assistant"), sends no request of its own and shows names only as text.
+
+- **Head:** the app's shield and the title, by default `Databroker Shield`.
+- **One block per person,** sorted by name: the person's name and three numbers labelled as on the panel's **Stand** card: **Regionen** (regions), **zutreffende Broker** (applicable brokers) and **Entwürfe** (drafts). A person added or deleted on the panel appears or disappears by itself; the card needs no editing. The sensor of a removed person ("Databroker Shield: entfernte Person") gets no block.
+- **Arbeits-Postfach** (work mailbox): the number of brokers with evidence (`Broker mit Nachweis`), a badge for the last cycle and the line `Letzter Zyklus` (last cycle) with its date and time. While the sensor is `unknown` (no mailbox set up, or no scan finished since the app started), the number shows as `–`.
+- **Panel öffnen** (open panel): the only button. It opens the app's panel. The card offers no other action; everything that changes data stays on the panel. If the card cannot find the app's panel, it shows no button.
+
+The badge of the work mailbox:
+
+| Badge | Meaning |
+|---|---|
+| `noch kein Zyklus` (no cycle yet) | No cycle has finished since the app started. |
+| `Abgleich fehlgeschlagen` (sync failed) | The last sync failed. |
+| `Scan fehlgeschlagen` (scan failed) | The last scan failed. |
+| `kein Postfach` (no mailbox) | No mailbox is set up. |
+| `wartet auf Broker-Liste` (waiting for the broker list) | There has been no successful sync yet. |
+| `abgeschlossen` (finished) | Sync and scan of the last cycle finished. |
+
+Without any sensor of the app the card shows only `Noch keine Daten von Databroker Shield` (no data from Databroker Shield yet), and without people `Noch keine Person angelegt.` (no person created yet).
+
+The card editor has two fields: **Titel** (title) and **Arbeits-Postfach anzeigen** (show work mailbox), on by default. It always shows every person.
+
+The card follows the dashboard's theme, light, dark or custom. The panel itself follows the device setting instead.
+
+### How the app adds the card
+
+The app registers the card as one dashboard resource of type `module`. The resource's URL starts with `data:text/javascript;charset=utf-8,` and holds the whole card, so nothing is written into Home Assistant's config folder and the app needs no access to it. Under **Settings > Dashboards > Resources** (shown in advanced mode, which is switched on in the user profile) it is the one entry starting with `data:text/javascript`.
+
+At every start with `dashboard_card` on, the app makes sure there is exactly one such resource with the current card. After an update it replaces the resource's URL in place, and it deletes a second resource of the app if there is one. It never changes or deletes any other resource. With `dashboard_card` off, the next start deletes the app's resource and nothing else. The app reads its options only at start, so after changing the option, save and restart the app.
+
+### Dashboards with YAML resources
+
+If Home Assistant keeps its dashboard resources in YAML instead of managing them in the UI, the app cannot add the card. It writes `card: dashboards use YAML resources; the card cannot be added automatically` to the log, and a Home Assistant notification titled `Databroker Shield` says the same in German. The notification comes again at every start of the app as long as this is so. There are two ways out:
+
+- Let Home Assistant manage the dashboard resources in the UI: change the `lovelace` setting in `configuration.yaml` that keeps resources in YAML, restart Home Assistant and then restart the app.
+- Turn `dashboard_card` off. The app then leaves the dashboards alone and sends no notification.
+
+### Removing the card
+
+Uninstalling the app leaves its resource behind; the app has no step that runs on uninstall. The card then keeps loading and shows what the sensors still hold. To remove the resource:
+
+- **Before uninstalling:** turn `dashboard_card` off, save, restart the app and wait for `card: dashboard card removed` in the log. Then uninstall the app.
+- **By hand:** under **Settings > Dashboards > Resources** (advanced mode), delete the entry starting with `data:text/javascript`. While `dashboard_card` is on, the next start of the app adds it again.
+
+Remove the card from your dashboards as well; without the resource it shows an error.
+
+### If the card does not appear
+
+- **"Databroker Shield" is missing under "Add card":** reload the browser page. Check the log for the `card:` lines below.
+- **The dashboard shows "Custom element doesn't exist":** the browser has not loaded the card. Reload the browser page. If that does not help and Home Assistant is reached through a reverse proxy, the proxy may send a Content-Security-Policy that forbids `data:` scripts. Then the browser refuses the card. Allow `data:` for scripts in the proxy's policy, or use the dashboard without the proxy. The same error shows when the resource is gone, for example after `dashboard_card` was turned off.
+
+### Lines in the log
+
+The app writes these lines only when something changes, never one per attempt. None of them holds the card, a resource URL, the access token or anything about a person.
+
+| Line | Meaning |
+|---|---|
+| `card: dashboard card installed; reload the browser to find it under "Add card"` | The app added the card's resource or brought it up to date, for example after an update of the app. Reload the browser page. |
+| `card: dashboard card is up to date` | The resource was already right. Nothing was changed. |
+| `card: dashboard card removed` | `dashboard_card` is off, and the app deleted its resource. |
+| `card: dashboard card is off; nothing to remove` | `dashboard_card` is off, and there was no resource of the app. |
+| `card: Home Assistant does not answer (<outcome>); the card follows when it does` | Home Assistant does not answer, for example during a restart. The app tries again every 30 seconds. |
+| `card: Home Assistant runs in safe mode; the card waits` | Home Assistant runs in safe mode or recovery mode. The app tries again every 30 seconds and adds the card once Home Assistant runs normally. |
+| `card: dashboards use YAML resources; the card cannot be added automatically` | See "Dashboards with YAML resources" above. |
+| `card: Home Assistant refused the resource (<outcome>)` | Home Assistant refused the access token or a command for the resource. The app does not try again until its next start. Restart the app. If the line stays, please report it. |
+| `card: no SUPERVISOR_TOKEN; the card is off` | The Supervisor gave no access token, for example when started outside Home Assistant. The app neither adds nor removes the card. |
+
+`<outcome>` is a fixed value without any content of the answer: `unavailable` (no connection or a timeout), `unavailable HTTP 502` (Home Assistant is starting), `unexpected <class>` (an answer of the wrong shape or an unexpected error, only its type), `refused auth_invalid` (access token refused) or `command error <code>` (Home Assistant rejected a command, only its error code).
 
 ## Notifications
 
@@ -269,9 +345,13 @@ Arbeits-Postfach: 2 neue Broker
 
 ## Access to Home Assistant
 
-For sensors and notifications, the app has the permission `homeassistant_api` in `config.yaml`. **This permission gives the app administrator access to Home Assistant.** The app uses it only to write, read and delete its own sensors, to read the list of all states once at start (to remove sensors of deleted people), to read the state of the notify entity and to call `notify.send_message`. The sidebar panel never talks to Home Assistant and does not know the access token. The security rating stays at 8.
+For sensors, notifications and the dashboard card, the app has the permission `homeassistant_api` in `config.yaml`. **This permission gives the app administrator access to Home Assistant.** The app uses it only to write, read and delete its own sensors, to read the list of all states once at start (to remove sensors of deleted people), to read the state of the notify entity, to call `notify.send_message`, to keep its dashboard resource, and to call `persistent_notification.create` when dashboards use YAML resources. The sidebar panel never talks to Home Assistant and does not know the access token. The security rating stays at 8.
 
-The Supervisor gives the app the access token (`SUPERVISOR_TOKEN`) at start. The app reads it once and never writes it to the log, the database, a sensor, a notification or a page. The mailbox app password also never goes to Home Assistant.
+For the dashboard resource the app uses Home Assistant's WebSocket API, also through the Supervisor, once per start: it reads whether Home Assistant runs in safe mode (`get_config`), whether resources are kept in YAML (`lovelace/info`) and the list of resources (`lovelace/resources`), and then creates, updates or deletes only its own resource. The app reads and writes nothing in Home Assistant's config folder and has no access to it: `config.yaml` maps no folder, and the card lives only in Home Assistant's resource storage.
+
+The Supervisor gives the app the access token (`SUPERVISOR_TOKEN`) at start. The app reads it once and sends it only to Home Assistant: in the `Authorization` header of the REST calls and in the `auth` message that opens the WebSocket connection. It never writes it to the log, the database, a sensor, a notification, a page, the card or the resource URL. The mailbox app password also never goes to Home Assistant.
+
+The lines of the card installer are under "Dashboard card" above.
 
 ### Lines in the log
 
