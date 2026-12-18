@@ -780,7 +780,7 @@ class ServeCommandTest(ServeTestCase):
 
         self.assert_stops(
             self.serve(self.options()),
-            "database schema version 99 is newer than this app supports (6); update the app",
+            "database schema version 99 is newer than this app supports (7); update the app",
         )
 
     def test_database_that_cannot_be_opened_stops_the_app(self) -> None:

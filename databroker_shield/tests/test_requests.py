@@ -290,7 +290,7 @@ class DraftStoreTestCase(unittest.TestCase):
 
 
 class CreateDraftsTest(DraftStoreTestCase):
-    def test_press_stores_one_manual_first_round_draft_per_broker_and_law(self) -> None:
+    def test_press_stores_one_derived_first_round_draft_per_broker_and_law(self) -> None:
         """Covers R8 and AE1."""
         self.add_region(self.a, self.erika, "eu")
         expected = len(applicable_entries(["eu"], self.records, NOW).brokers)
@@ -309,7 +309,7 @@ class CreateDraftsTest(DraftStoreTestCase):
                 '["eu"]',
                 1,
                 None,
-                "manual",
+                "derived",
                 "draft",
                 store.utc_iso(NOW),
             ),
@@ -323,7 +323,7 @@ class CreateDraftsTest(DraftStoreTestCase):
                     '["eu"]',
                     1,
                     None,
-                    Trigger.MANUAL.value,
+                    Trigger.DERIVED.value,
                     RequestStatus.DRAFT.value,
                     "2026-12-17T09:00:00+00:00",
                 )

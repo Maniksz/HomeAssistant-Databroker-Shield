@@ -13,7 +13,7 @@ import hashlib
 import json
 import os
 import sqlite3
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from datetime import UTC, datetime
 
 from databroker_shield.fetch import FetchedFiles
@@ -192,7 +192,118 @@ _MIGRATIONS = (
         SELECT DISTINCT NULL, broker_key, strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now')
         FROM evidence;
     """,
+    # Approval, letters and the send ledgers. request is rebuilt to widen its lists;
+    # person is left alone. Nothing references request but request itself, whose
+    # previous_id names request_v2, so the rename rewrites it and the drop trips over
+    # nothing. _migrate checks references and row counts before the version is set.
+    """
+    CREATE TABLE letter (
+        id INTEGER PRIMARY KEY,
+        person_id INTEGER NOT NULL REFERENCES person (id) ON DELETE CASCADE,
+        broker_key TEXT NOT NULL,
+        recipient TEXT NOT NULL,
+        sender TEXT NOT NULL,
+        laws TEXT NOT NULL,
+        reference TEXT NOT NULL UNIQUE,
+        message_id TEXT NOT NULL UNIQUE,
+        state TEXT NOT NULL
+            CHECK (state IN ('sending', 'sent', 'unknown', 'refused', 'superseded')),
+        smtp_code TEXT,
+        created_at TEXT NOT NULL,
+        sent_at TEXT,
+        CHECK ((state = 'sent') = (sent_at IS NOT NULL)),
+        CHECK (state <> 'refused' OR smtp_code IS NOT NULL),
+        -- The target of request's composite key: a request links only to its own
+        -- person's letter to its own broker.
+        UNIQUE (id, person_id, broker_key)
+    ) STRICT;
+
+    -- The sender hands one letter at a time to the mail server.
+    CREATE UNIQUE INDEX letter_one_sending ON letter (state) WHERE state = 'sending';
+
+    -- Every broker ever written to, kept after its person is deleted.
+    CREATE TABLE contacted_broker (
+        broker_key TEXT NOT NULL PRIMARY KEY,
+        first_sent_at TEXT NOT NULL
+    ) STRICT;
+
+    -- The MAC and expiry exist only once the code is mailed.
+    CREATE TABLE email_code (
+        identity_id INTEGER NOT NULL PRIMARY KEY
+            REFERENCES identity (id) ON DELETE CASCADE,
+        state TEXT NOT NULL CHECK (state IN ('queued', 'sent')),
+        mac TEXT,
+        expires_at TEXT,
+        attempts_left INTEGER NOT NULL CHECK (attempts_left BETWEEN 0 AND 5),
+        created_at TEXT NOT NULL,
+        CHECK ((state = 'sent') = (mac IS NOT NULL)),
+        CHECK ((state = 'sent') = (expires_at IS NOT NULL))
+    ) STRICT;
+
+    -- Every mail handed over, for the daily budget. No person and no address in clear.
+    CREATE TABLE send_log (
+        id INTEGER PRIMARY KEY,
+        kind TEXT NOT NULL CHECK (kind IN ('code', 'letter')),
+        sent_at TEXT NOT NULL,
+        owner_user_id TEXT,
+        address_sha TEXT,
+        CHECK ((kind = 'code') = (owner_user_id IS NOT NULL)),
+        CHECK ((kind = 'code') = (address_sha IS NOT NULL))
+    ) STRICT;
+
+    CREATE TABLE send_pause (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        until TEXT NOT NULL,
+        reason TEXT NOT NULL CHECK (reason IN ('quota', 'rate_limited', 'spam'))
+    ) STRICT;
+
+    -- No ON DELETE action on the letter key: a person delete removes both sides in
+    -- one statement, and a letter a request still links to cannot go alone.
+    CREATE TABLE request_v2 (
+        id INTEGER PRIMARY KEY,
+        person_id INTEGER NOT NULL REFERENCES person (id) ON DELETE CASCADE,
+        broker_key TEXT NOT NULL,
+        law TEXT NOT NULL,
+        basis TEXT NOT NULL CHECK (basis IN ('statutory', 'voluntary')),
+        regions TEXT NOT NULL,
+        round INTEGER NOT NULL,
+        previous_id INTEGER REFERENCES request_v2 (id),
+        trigger TEXT NOT NULL CHECK (trigger IN ('derived')),
+        status TEXT NOT NULL CHECK (status IN ('draft', 'approved', 'sent')),
+        created_at TEXT NOT NULL,
+        approved_at TEXT,
+        approved_recipient TEXT,
+        approved_text_sha TEXT,
+        approved_broker_sha TEXT,
+        letter_id INTEGER,
+        CHECK ((round = 1) = (previous_id IS NULL)),
+        CHECK ((status = 'draft') = (approved_at IS NULL)),
+        CHECK ((status = 'draft') = (approved_recipient IS NULL)),
+        CHECK ((status = 'draft') = (approved_text_sha IS NULL)),
+        CHECK ((status = 'draft') = (approved_broker_sha IS NULL)),
+        CHECK (status <> 'draft' OR letter_id IS NULL),
+        CHECK (status <> 'sent' OR letter_id IS NOT NULL),
+        FOREIGN KEY (letter_id, person_id, broker_key)
+            REFERENCES letter (id, person_id, broker_key)
+    ) STRICT;
+    INSERT INTO request_v2 (id, person_id, broker_key, law, basis, regions, round,
+            previous_id, trigger, status, created_at)
+        SELECT id, person_id, broker_key, law, basis, regions, round,
+            previous_id, 'derived', 'draft', created_at
+        FROM request;
+    DROP TABLE request;
+    ALTER TABLE request_v2 RENAME TO request;
+
+    -- One open request per person, broker and law; a sent one leaves room for the next.
+    CREATE UNIQUE INDEX request_open ON request (person_id, broker_key, law)
+        WHERE status IN ('draft', 'approved');
+    CREATE INDEX request_letter ON request (letter_id);
+    """,
 )
+
+# Tables a migration rebuilds, by the version it raises the schema to. Each must
+# come out of it with as many rows as it went in with.
+_REBUILT_TABLES = {7: ("request",)}
 
 _RECORD_WRITES = {
     ChangeType.ADDED: "INSERT INTO upstream_record"
@@ -210,6 +321,13 @@ _RECORD_WRITES = {
 
 class SchemaTooNewError(Exception):
     """The database was written by a newer version of this app."""
+
+
+class MigrationError(sqlite3.DatabaseError):
+    """A migration left broken references or lost rows; none of it was committed.
+
+    A database error, so the app stops with its message like with any other.
+    """
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -322,8 +440,26 @@ def _migrate(conn: sqlite3.Connection) -> None:
     with transaction(conn):
         version = _user_version(conn)
         for number, script in enumerate(_MIGRATIONS[version:], start=version + 1):
+            counts = _row_counts(conn, _REBUILT_TABLES.get(number, ()))
             conn.executescript(script)
+            _verify_migration(conn, number, counts)
             conn.execute(f"PRAGMA user_version = {number}")
+
+
+def _row_counts(conn: sqlite3.Connection, tables: Iterable[str]) -> dict[str, int]:
+    return {table: conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table in tables}
+
+
+def _verify_migration(conn: sqlite3.Connection, number: int, counts: dict[str, int]) -> None:
+    """Raise inside the migration's transaction, so nothing of it is committed.
+
+    ``executescript`` drops a pragma's result rows, so the reference check runs here.
+    """
+    if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
+        raise MigrationError(f"the database has a broken reference after migration {number}")
+    after = _row_counts(conn, counts)
+    if after != counts:
+        raise MigrationError(f"migration {number} changed the row counts {counts} to {after}")
 
 
 def utc_iso(now: datetime) -> str:

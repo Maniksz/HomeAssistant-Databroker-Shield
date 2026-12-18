@@ -1,9 +1,10 @@
 """Request drafts: what one press drafts for a person, and the owner-scoped draft writes.
 
-A draft is a request in status draft, round 1, triggered by hand, to one broker
-under the one law it will cite. It holds no letter text and is never sent in this
-slice. A press drafts every entry on the ``brokers`` list that applies to one of
-the person's listed regions inside the first build-out (EU and US), once per law.
+A draft is a request in status draft, round 1, with the trigger ``derived``, to
+one broker under the one law it will cite. It holds no letter text; only an
+approved request goes out, as part of a letter. A press drafts every entry on the
+``brokers`` list that applies to one of the person's listed regions inside the
+first build-out (EU and US), once per law.
 Platforms and business data get none: a request to them is an account or company
 matter. ``applicable_brokers`` is that selection, so whatever counts the brokers
 that apply to a person counts exactly what a press drafts from.
@@ -29,10 +30,32 @@ from databroker_shield.upstream import RecordKey, RecordKind
 
 class RequestStatus(StrEnum):
     DRAFT = "draft"
+    APPROVED = "approved"
+    SENT = "sent"
 
 
 class Trigger(StrEnum):
-    MANUAL = "manual"
+    DERIVED = "derived"
+    """Drafted by the rule that keeps a person's drafts equal to their inputs."""
+
+
+class LetterState(StrEnum):
+    """Where one letter to a broker stands; ``letter.state`` holds the same list."""
+
+    SENDING = "sending"
+    """Claimed by the sender; at most one letter is in this state."""
+    SENT = "sent"
+    UNKNOWN = "unknown"
+    """Handed to the mail server without its confirmation; waits for the owner."""
+    REFUSED = "refused"
+    SUPERSEDED = "superseded"
+
+
+class CodeState(StrEnum):
+    """Where one address confirmation code stands; ``email_code.state`` holds the same list."""
+
+    QUEUED = "queued"
+    SENT = "sent"
 
 
 class DraftBasis(StrEnum):
@@ -129,7 +152,7 @@ def create_owned_drafts(
                     draft.law,
                     draft.basis.value,
                     canonical_json([region.code for region in draft.regions]),
-                    Trigger.MANUAL.value,
+                    Trigger.DERIVED.value,
                     RequestStatus.DRAFT.value,
                     created_at,
                 )
