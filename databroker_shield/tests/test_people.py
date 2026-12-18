@@ -142,6 +142,51 @@ class PostalAddressTest(unittest.TestCase):
         self.assertEqual(a.normalized, b.normalized)
 
 
+class UsableNameTest(unittest.TestCase):
+    """R10's name rule: a letter names the person, so nothing but a name goes in."""
+
+    def test_names_of_letters_marks_spaces_hyphens_periods_and_apostrophes_are_usable(
+        self,
+    ) -> None:
+        names = {
+            "plain": "Erika Muster",
+            "hyphen and straight apostrophe": "Jean-Luc O'Neil",
+            "typographic apostrophe": "O\u2019Neil",
+            "initials": "J. R. Ewing",
+            "precomposed": "Zo\u00eb \u00c5nstr\u00f6m",
+            "decomposed": "Zoe\u0308 A\u030anstro\u0308m",
+            "devanagari with vowel signs and virama": "\u0905\u0928\u0940\u0924\u093e"
+            " \u0936\u0930\u094d\u092e\u093e",
+            "mark after a mark": "Q\u0303\u0301uentin",
+            "one letter": "X",
+        }
+        for case, name in names.items():
+            with self.subTest(case):
+                self.assertTrue(people.usable_name(name))
+
+    def test_names_with_anything_else_are_not_usable(self) -> None:
+        names = {
+            "combining mark first": "\u0301Erika",
+            "combining mark after a space": "Erika \u0301Muster",
+            "digit": "Erika 2",
+            "markup": "<b>Ruf an</b>",
+            "phone number in brackets": "Erika (call +49 170 1234567)",
+            "mail address": "x@example.org",
+            "only spaces": "   ",
+            "only periods": "...",
+            "only spaces, periods and hyphens": ". - '",
+            "empty": "",
+            "tab": "Erika\tMuster",
+            "line break": "Erika\nMuster",
+            "no-break space": "Erika\u00a0Muster",
+            "backtick": "O`Neil",
+            "underscore": "Erika_Muster",
+        }
+        for case, name in names.items():
+            with self.subTest(case):
+                self.assertFalse(people.usable_name(name))
+
+
 class PeopleStoreTestCase(unittest.TestCase):
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()

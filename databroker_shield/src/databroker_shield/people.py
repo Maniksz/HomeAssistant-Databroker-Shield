@@ -23,6 +23,7 @@ import json
 import re
 import secrets
 import sqlite3
+import unicodedata
 from collections.abc import Sequence
 from datetime import datetime
 from enum import StrEnum
@@ -274,6 +275,32 @@ def _person_name(display_name: str) -> str:
     if not name:
         raise InvalidValue("a person needs a name")
     return name
+
+
+_NAME_PUNCTUATION = frozenset(" -.'\u2019")
+_COMBINING = frozenset({"Mn", "Mc"})
+
+
+def usable_name(name: str) -> bool:
+    """R10's name rule: whether a letter can name the person as ``name``.
+
+    After NFC, a usable name holds letters, combining marks directly after a
+    letter or another mark, spaces, hyphens, periods and the apostrophes ' and
+    \u2019, with at least one letter. Digits, brackets, ``@``, tabs and line
+    breaks are refused, so a name cannot carry text a broker should not read.
+    """
+    after_letter = False
+    for char in unicodedata.normalize("NFC", name):
+        if unicodedata.category(char) in _COMBINING:
+            if not after_letter:
+                return False
+        elif char.isalpha():
+            after_letter = True
+        elif char in _NAME_PUNCTUATION:
+            after_letter = False
+        else:
+            return False
+    return any(char.isalpha() for char in name)
 
 
 def delete_person(conn: sqlite3.Connection, person_id: int) -> None:

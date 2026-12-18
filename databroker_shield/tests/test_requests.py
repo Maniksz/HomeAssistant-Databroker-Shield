@@ -8,7 +8,7 @@ person in ``eu`` only that equals the number of applicable brokers.
 import tempfile
 import threading
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from databroker_shield import people, store
@@ -17,8 +17,11 @@ from databroker_shield.people import NotFound, PersonRegion
 from databroker_shield.requests import (
     Draft,
     DraftBasis,
+    LetterState,
     NothingToDraft,
     RequestStatus,
+    StoredLetter,
+    StoredRequest,
     Trigger,
     applicable_brokers,
     count_owned_drafts,
@@ -84,6 +87,7 @@ def _brokers() -> dict:
 
 
 RECORDS = _laws() | _brokers()
+NO_HISTORY = {"requests": (), "letters": ()}
 
 
 def _draft(broker_key: str, law: str, basis: DraftBasis, *codes: str) -> Draft:
@@ -95,13 +99,13 @@ class DraftsForTest(unittest.TestCase):
     def test_eu_person_gets_one_gdpr_draft_per_applicable_broker_list_entry(self) -> None:
         """Covers R9: no draft for platforms, business data or a broker for UK only."""
         self.assertEqual(
-            drafts_for([EU], RECORDS, NOW),
+            drafts_for([EU], RECORDS, NOW, **NO_HISTORY),
             (_draft("b-all", "gdpr", STATUTORY, "eu"), _draft("b-eu", "gdpr", STATUTORY, "eu")),
         )
 
     def test_eu_and_california_give_a_broker_without_only_one_draft_per_law(self) -> None:
         self.assertEqual(
-            drafts_for([EU, CALIFORNIA], RECORDS, NOW),
+            drafts_for([EU, CALIFORNIA], RECORDS, NOW, **NO_HISTORY),
             (
                 _draft("b-all", "ccpa", STATUTORY, "california"),
                 _draft("b-all", "gdpr", STATUTORY, "eu"),
@@ -112,19 +116,19 @@ class DraftsForTest(unittest.TestCase):
     def test_regions_sharing_a_law_give_one_draft_listing_both(self) -> None:
         records = RECORDS | {(RecordKind.PLACE, "norway"): _active({"label": "n", "law": "gdpr"})}
 
-        drafts = drafts_for([EU, NORWAY], records, NOW)
+        drafts = drafts_for([EU, NORWAY], records, NOW, **NO_HISTORY)
 
         self.assertEqual(drafts[0], _draft("b-all", "gdpr", STATUTORY, "eu", "norway"))
 
     def test_us_other_person_gets_voluntary_drafts_only(self) -> None:
         self.assertEqual(
-            drafts_for([US_OTHER], RECORDS, NOW),
+            drafts_for([US_OTHER], RECORDS, NOW, **NO_HISTORY),
             (_draft("b-all", "us_other", VOLUNTARY, "us_other"),),
         )
 
     def test_regions_outside_the_first_buildout_or_no_longer_listed_give_no_draft(self) -> None:
         self.assertEqual(
-            drafts_for([EU, UK, UNLISTED], RECORDS, NOW),
+            drafts_for([EU, UK, UNLISTED], RECORDS, NOW, **NO_HISTORY),
             (_draft("b-all", "gdpr", STATUTORY, "eu"), _draft("b-eu", "gdpr", STATUTORY, "eu")),
         )
 
@@ -142,9 +146,9 @@ class DraftsForTest(unittest.TestCase):
         }
         for name, (regions, records, reason) in cases.items():
             with self.subTest(name):
-                self.assertIs(drafts_for(regions, records, NOW), reason)
+                self.assertIs(drafts_for(regions, records, NOW, **NO_HISTORY), reason)
                 self.assertIs(applicable_brokers(regions, records, NOW), reason)
-        self.assertEqual(drafts_for([EU], laws_only, NOW), ())
+        self.assertEqual(drafts_for([EU], laws_only, NOW, **NO_HISTORY), ())
 
     def test_basis_of_a_date_gated_law_follows_the_given_instant(self) -> None:
         """No first-build-out law is date-gated today; if one were, ``now`` would decide."""
@@ -152,10 +156,12 @@ class DraftsForTest(unittest.TestCase):
             (RecordKind.PLACE, "eu"): _active({"label": "eu", "law": "dpdp"}),
             (RecordKind.LAW, "dpdp"): _active({"name": "dpdp request"}),
         }
-        in_force = datetime(2027, 5, 13, 12, 0, tzinfo=UTC)
+        # dpdp comes into force on 2027-05-13 in India (UTC+05:30).
+        day_before = datetime(2027, 5, 12, 12, 0, tzinfo=UTC)
+        day_after = datetime(2027, 5, 14, 12, 0, tzinfo=UTC)
 
-        before = drafts_for([EU], records, NOW)
-        after = drafts_for([EU], records, in_force)
+        before = drafts_for([EU], records, day_before, **NO_HISTORY)
+        after = drafts_for([EU], records, day_after, **NO_HISTORY)
 
         self.assertEqual(before[0], _draft("b-all", "dpdp", VOLUNTARY, "eu"))
         self.assertEqual(after[0], _draft("b-all", "dpdp", STATUTORY, "eu"))
@@ -181,6 +187,206 @@ class DraftsForTest(unittest.TestCase):
         )
 
 
+DRAFT = RequestStatus.DRAFT
+APPROVED = RequestStatus.APPROVED
+SENT = RequestStatus.SENT
+
+
+def _stored(
+    request_id: int,
+    broker_key: str,
+    law: str,
+    status: RequestStatus,
+    *,
+    round: int = 1,
+    previous_id: int | None = None,
+) -> StoredRequest:
+    return StoredRequest(
+        id=request_id,
+        broker_key=broker_key,
+        law=law,
+        status=status,
+        round=round,
+        previous_id=previous_id,
+    )
+
+
+def _letter(broker_key: str, age: timedelta, state: LetterState = LetterState.SENT) -> StoredLetter:
+    return StoredLetter(broker_key=broker_key, state=state, created_at=NOW - age)
+
+
+def _next(draft: Draft, previous_id: int | None, round: int = 2) -> Draft:
+    return Draft(
+        broker_key=draft.broker_key,
+        law=draft.law,
+        basis=draft.basis,
+        regions=draft.regions,
+        round=round,
+        previous_id=previous_id,
+    )
+
+
+DAYS = timedelta(days=1)
+B_ALL_CCPA = _draft("b-all", "ccpa", STATUTORY, "california")
+B_ALL_GDPR = _draft("b-all", "gdpr", STATUTORY, "eu")
+B_EU_GDPR = _draft("b-eu", "gdpr", STATUTORY, "eu")
+
+
+class DraftRuleTest(unittest.TestCase):
+    """KTD15's target draft set from the person's requests and letters."""
+
+    def derive(self, *, requests=(), letters=(), regions=(EU, CALIFORNIA), now=NOW):
+        return drafts_for(regions, RECORDS, now, requests=requests, letters=letters)
+
+    def test_an_approved_request_gets_no_draft_next_to_it(self) -> None:
+        approved = (_stored(1, "b-all", "gdpr", APPROVED), _stored(2, "b-eu", "gdpr", APPROVED))
+
+        self.assertEqual(self.derive(requests=approved), (B_ALL_CCPA,))
+
+    def test_a_stored_draft_stays_in_the_target_set(self) -> None:
+        stored = (_stored(1, "b-all", "gdpr", DRAFT),)
+
+        self.assertEqual(self.derive(requests=stored), (B_ALL_CCPA, B_ALL_GDPR, B_EU_GDPR))
+
+    def test_a_broker_mailed_200_days_ago_gets_round_2_naming_the_sent_request(self) -> None:
+        sent = (_stored(7, "b-eu", "gdpr", SENT),)
+        letters = (_letter("b-eu", 200 * DAYS),)
+
+        drafts = self.derive(requests=sent, letters=letters)
+
+        self.assertEqual(drafts, (B_ALL_CCPA, B_ALL_GDPR, _next(B_EU_GDPR, 7)))
+
+    def test_a_broker_mailed_10_days_ago_gets_no_new_draft(self) -> None:
+        sent = (_stored(7, "b-all", "gdpr", SENT),)
+        letters = (_letter("b-all", 10 * DAYS),)
+
+        self.assertEqual(self.derive(requests=sent, letters=letters), (B_EU_GDPR,))
+
+    def test_the_interval_ends_after_183_days(self) -> None:
+        sent = (_stored(7, "b-eu", "gdpr", SENT),)
+        cases = {
+            "one second before": (183 * DAYS - timedelta(seconds=1), (B_ALL_GDPR,)),
+            "exactly 183 days": (183 * DAYS, (B_ALL_GDPR, _next(B_EU_GDPR, 7))),
+        }
+        for case, (age, drafts) in cases.items():
+            with self.subTest(case):
+                letters = (_letter("b-eu", age),)
+                self.assertEqual(self.derive(requests=sent, letters=letters, regions=(EU,)), drafts)
+
+    def test_the_latest_letter_to_the_broker_sets_the_interval(self) -> None:
+        sent = (_stored(7, "b-eu", "gdpr", SENT),)
+        letters = (_letter("b-eu", 400 * DAYS), _letter("b-eu", 10 * DAYS))
+
+        self.assertEqual(self.derive(requests=sent, letters=letters, regions=(EU,)), (B_ALL_GDPR,))
+
+    def test_letters_that_may_have_gone_out_hold_and_others_do_not(self) -> None:
+        held = {LetterState.SENDING, LetterState.SENT, LetterState.UNKNOWN}
+        for state in LetterState:
+            with self.subTest(state):
+                letters = (_letter("b-eu", 10 * DAYS, state),)
+                drafts = self.derive(letters=letters, regions=(EU,))
+                expected = (B_ALL_GDPR,) if state in held else (B_ALL_GDPR, B_EU_GDPR)
+                self.assertEqual(drafts, expected)
+
+    def test_a_stored_draft_stays_inside_the_interval_and_no_other_law_is_added(self) -> None:
+        """A letter under one law holds the broker for every law that has no draft yet."""
+        requests = (_stored(3, "b-all", "ccpa", SENT), _stored(4, "b-all", "gdpr", DRAFT))
+        letters = (_letter("b-all", 10 * DAYS),)
+
+        drafts = self.derive(requests=requests, letters=letters)
+
+        self.assertEqual(drafts, (B_ALL_GDPR, B_EU_GDPR))
+
+    def test_a_stored_draft_keeps_its_round_and_previous_request(self) -> None:
+        requests = (
+            _stored(7, "b-eu", "gdpr", SENT),
+            _stored(8, "b-eu", "gdpr", SENT, round=2, previous_id=7),
+            _stored(9, "b-eu", "gdpr", DRAFT, round=2, previous_id=7),
+        )
+
+        drafts = self.derive(requests=requests, regions=(EU,))
+
+        self.assertEqual(drafts, (B_ALL_GDPR, _next(B_EU_GDPR, 7)))
+
+    def test_the_previous_request_is_a_sent_one_of_the_latest_round(self) -> None:
+        """Rounds count per broker; within a round the same law is named first."""
+        requests = (
+            _stored(1, "b-all", "gdpr", SENT),
+            _stored(2, "b-all", "ccpa", SENT, round=2, previous_id=1),
+            _stored(3, "b-all", "gdpr", SENT, round=2, previous_id=1),
+            _stored(4, "b-all", "ccpa", DRAFT, round=3, previous_id=2),
+            _stored(5, "b-eu", "gdpr", SENT),
+            _stored(6, "b-eu", "gdpr", SENT, round=2, previous_id=5),
+        )
+
+        drafts = self.derive(requests=requests)
+
+        self.assertEqual(
+            drafts, (_next(B_ALL_CCPA, 2, 3), _next(B_ALL_GDPR, 3, 3), _next(B_EU_GDPR, 6, 3))
+        )
+
+    def test_the_same_law_comes_first_also_with_a_lower_id(self) -> None:
+        requests = (
+            _stored(1, "b-eu", "ccpa", SENT),
+            _stored(2, "b-eu", "gdpr", SENT),
+            _stored(3, "b-eu", "ccpa", SENT),
+        )
+
+        drafts = self.derive(requests=requests, regions=(EU,))
+
+        self.assertEqual(drafts, (B_ALL_GDPR, _next(B_EU_GDPR, 2)))
+
+    def test_the_previous_request_of_another_law_counts_when_the_law_was_never_sent(
+        self,
+    ) -> None:
+        requests = (_stored(1, "b-all", "gdpr", SENT), _stored(2, "b-all", "gdpr", SENT))
+
+        drafts = self.derive(requests=requests)
+
+        self.assertEqual(drafts[0], _next(B_ALL_CCPA, 2))
+
+    def test_a_round_2_draft_never_names_a_draft_or_an_approved_request(self) -> None:
+        requests = (
+            _stored(1, "b-all", "gdpr", SENT),
+            _stored(5, "b-all", "ccpa", APPROVED),
+            _stored(9, "b-all", "gdpr", DRAFT),
+        )
+
+        drafts = self.derive(requests=requests, regions=(EU, CALIFORNIA))
+
+        self.assertEqual(drafts, (B_ALL_GDPR, B_EU_GDPR))
+        sent_ids = {request.id for request in requests if request.status is SENT}
+        self.assertEqual(
+            {draft.previous_id for draft in drafts if draft.previous_id is not None} - sent_ids,
+            set(),
+        )
+
+    def test_another_brokers_letter_does_not_hold(self) -> None:
+        letters = (_letter("b-other", 10 * DAYS),)
+
+        self.assertEqual(self.derive(letters=letters, regions=(EU,)), (B_ALL_GDPR, B_EU_GDPR))
+
+    def test_nothing_to_draft_ignores_the_history(self) -> None:
+        requests = (_stored(1, "b-all", "gdpr", SENT),)
+        letters = (_letter("b-all", 10 * DAYS),)
+
+        self.assertIs(
+            self.derive(requests=requests, letters=letters, regions=()), NothingToDraft.NO_REGION
+        )
+        self.assertIs(
+            self.derive(requests=requests, letters=letters, regions=(UK,)),
+            NothingToDraft.OUTSIDE_FIRST_BUILDOUT,
+        )
+
+    def test_round_and_previous_request_go_together(self) -> None:
+        for round, previous_id in ((1, 7), (2, None), (0, None)):
+            with (
+                self.subTest(round=round, previous_id=previous_id),
+                self.assertRaisesRegex(ValueError, "^round 1 has no previous request"),
+            ):
+                _next(B_ALL_GDPR, previous_id, round)
+
+
 class FixtureDraftsTest(unittest.TestCase):
     """Against the synced fixture upstream (``tests/fixtures/upstream/new``)."""
 
@@ -199,7 +405,7 @@ class FixtureDraftsTest(unittest.TestCase):
 
     def drafts(self, *regions: PersonRegion) -> dict[str, list[Draft]]:
         by_broker: dict[str, list[Draft]] = {}
-        for draft in drafts_for(regions, self.records, NOW):
+        for draft in drafts_for(regions, self.records, NOW, **NO_HISTORY):
             by_broker.setdefault(draft.broker_key, []).append(draft)
         return by_broker
 
@@ -222,7 +428,7 @@ class FixtureDraftsTest(unittest.TestCase):
 
     def test_eu_only_drafts_equal_the_number_of_applicable_brokers(self) -> None:
         """Covers AE1: the press drafts as many as the person sensor shows."""
-        drafts = drafts_for([EU], self.records, NOW)
+        drafts = drafts_for([EU], self.records, NOW, **NO_HISTORY)
         brokers = applicable_brokers([EU], self.records, NOW)
 
         self.assertEqual(len(drafts), len(brokers))
