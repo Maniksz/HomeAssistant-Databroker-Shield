@@ -1,0 +1,327 @@
+"""The request letter, its preview and the code mail, rendered from fixed templates.
+
+Pure module: plain values in, one ``EmailMessage`` or one text out. No
+database, no clock, no network. Randomness only where a value must be
+unguessable: ``new_reference`` and ``new_message_id`` take their random bytes
+from a function the caller may replace, and the renderers take the results as
+values, so the sender can store them before anything goes out.
+
+A letter goes to one broker in the person's voice and covers every law of the
+person's approved requests to it. It names the person and the person's
+confirmed addresses, current and former, and nothing else about them: a phone
+number, a postal address or an unconfirmed address never reaches this module's
+output, because ``data_subject`` keeps only confirmed email addresses. It names
+the work mailbox only as the address the mail comes from, so the preview needs
+no mail settings.
+
+The preview of a law is the same text as a letter covering that law alone,
+with placeholders for the broker part, the reference and an earlier round. Its
+SHA-256 (``text_sha``) and the SHA-256 of the broker part as rendered
+(``broker_sha``) let approval and the sender compare what the owner saw with
+what would go out.
+
+The code mail is a fixed German text whose only variable is the code.
+"""
+
+import base64
+import dataclasses
+import hashlib
+import re
+import secrets
+from collections.abc import Callable
+from datetime import date
+from email.message import EmailMessage
+
+from databroker_shield.people import Email, Person
+from databroker_shield.upstream import Law
+
+FIXED_SUBJECT = "Data protection request"
+PLACEHOLDER_BROKER = "<broker name>"
+PLACEHOLDER_REFERENCE = "<reference>"
+PLACEHOLDER_PREVIOUS = "<earlier request: its date and reference, for a broker written to before>"
+PLACEHOLDER_ADDRESSES = "<no confirmed address yet>"
+
+LINE_LIMIT = 120
+"""The longest broker name or subject from upstream that a letter uses."""
+_REFERENCE_MARK = "[DBS-"
+_REFERENCE = re.compile(r"[A-Z2-7]{10}")
+_BASE32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+_CODE = re.compile(r"[0-9]{6}")
+
+type RandomBytes = Callable[[int], bytes]
+
+_GDPR_ACCESS = (
+    "Under Article 15 of the General Data Protection Regulation, I request access to the"
+    " personal data you process about me: a copy of the data, the purposes of the"
+    " processing, the categories of data, the recipients to whom the data have been or will"
+    " be disclosed, and the period for which the data will be stored. Under Article"
+    " 15(1)(g), I also request all available information about the source from which you"
+    " obtained my data."
+)
+_CCPA = (
+    "Under the California Consumer Privacy Act, Cal. Civ. Code sections 1798.110 and"
+    " 1798.115, I request to know the categories and specific pieces of personal"
+    " information you have collected about me, the categories of sources from which you"
+    " collected it, the business or commercial purpose for collecting, selling or sharing"
+    " it, and the categories of third parties to whom you disclosed it. Under section"
+    " 1798.105, I request that you delete the personal information you hold about me and"
+    " direct your service providers and contractors to do the same. Under sections"
+    " 1798.120 and 1798.135, I opt out of the sale and sharing of my personal information."
+)
+_OPENING = (
+    "To {broker},\n"
+    "\n"
+    "I am writing to you about the personal data you hold about me. I chose the address"
+    " this email comes from for this correspondence; please send your reply there.\n"
+    "\n"
+    "My name is {name}. You may hold personal data about me under these email addresses:\n"
+    "{addresses}"
+)
+_PREVIOUS = "This request follows my earlier request of {sent_on}, reference DBS-{reference}."
+_SECTION = "{heading}\n\n{text}\n\nPlease respond within {days} days of receiving this request."
+_CLOSING = (
+    "If you need to verify my identity, please write to one of the email addresses above;"
+    " I will confirm this request from there. Please do not ask for an identity document.\n"
+    "\n"
+    "Reference: [DBS-{reference}]. Please quote it in your reply.\n"
+    "\n"
+    "Kind regards,\n"
+    "{name}\n"
+)
+
+_CODE_SUBJECT = "Dein Bestätigungscode"
+_CODE_BODY = (
+    "Hallo,\n"
+    "\n"
+    "dein Bestätigungscode lautet:\n"
+    "\n"
+    "{code}\n"
+    "\n"
+    "Mit diesem Code bestätigst du, dass diese Mail-Adresse dir gehört. Danach schickt das"
+    " Arbeitspostfach deines Haushalts in deinem Namen Datenschutzanfragen an"
+    " Datenhändler: Auskunft, Löschung und Widerspruch. Wenn du den Code an die Person"
+    " weitergibst, die ihn angefordert hat, stimmst du dem zu.\n"
+    "\n"
+    "Der Code gilt 24 Stunden und nur einmal. Hast du keinen Code erwartet, gib ihn nicht"
+    " weiter und lösche diese Mail.\n"
+)
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class DataSubject:
+    """The person as a letter names them. Create with ``data_subject``."""
+
+    name: str
+    """One line without control characters."""
+    addresses: tuple[str, ...]
+    """Confirmed email addresses, current and former, sorted."""
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class LawPart:
+    """One law a letter covers, with its law-table entry."""
+
+    key: str
+    law: Law
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class Recipient:
+    """The broker as upstream lists it, with the address its letter goes to."""
+
+    key: str
+    name: str | None
+    address: str
+    request_subject: str | None
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class PreviousRound:
+    """The broker's letter of the round before. Raises ``ValueError`` on a malformed reference."""
+
+    reference: str
+    sent_on: date
+
+    def __post_init__(self) -> None:
+        _check_reference(self.reference)
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class Letter:
+    """Everything one letter is rendered from.
+
+    Raises ``ValueError`` without a law, with a law twice, without a confirmed
+    address or with a malformed reference.
+    """
+
+    person: DataSubject
+    recipient: Recipient
+    laws: tuple[LawPart, ...]
+    reference: str
+    previous: PreviousRound | None
+    work_address: str
+    message_id: str
+
+    def __post_init__(self) -> None:
+        keys = [part.key for part in self.laws]
+        if not keys or len(set(keys)) != len(keys):
+            raise ValueError("a letter covers at least one law, each once")
+        if not self.person.addresses:
+            raise ValueError("a letter names at least one confirmed address")
+        _check_reference(self.reference)
+
+
+def data_subject(person: Person) -> DataSubject:
+    """The person's name on one line and confirmed email addresses, and nothing else."""
+    addresses = {
+        identity.value.address
+        for identity in person.identities
+        if isinstance(identity.value, Email) and identity.verified_at is not None
+    }
+    return DataSubject(name=_one_line(person.display_name), addresses=tuple(sorted(addresses)))
+
+
+def new_reference(randbytes: RandomBytes = secrets.token_bytes) -> str:
+    """Ten random base32 characters; never derived from a row ID, which SQLite reuses."""
+    return "".join(_BASE32[byte % len(_BASE32)] for byte in randbytes(10))
+
+
+def new_message_id(work_address: str, randbytes: RandomBytes = secrets.token_bytes) -> str:
+    """A random Message-ID at the work address's domain, without process ID or time."""
+    token = base64.b32encode(randbytes(16)).decode().rstrip("=").lower()
+    return f"<{token}@{work_address.rpartition('@')[2]}>"
+
+
+def letter_message(letter: Letter) -> EmailMessage:
+    """The letter as a plain-text UTF-8 mail from the work address to the broker."""
+    previous = letter.previous
+    body = _body(
+        letter.person,
+        letter.laws,
+        broker=_broker_name(letter.recipient),
+        reference=letter.reference,
+        previous=None
+        if previous is None
+        else _PREVIOUS.format(sent_on=previous.sent_on.isoformat(), reference=previous.reference),
+    )
+    return _message(
+        sender=letter.work_address,
+        recipient=letter.recipient.address,
+        subject=f"{_subject(letter.recipient)} [DBS-{letter.reference}]",
+        message_id=letter.message_id,
+        body=body,
+    )
+
+
+def preview(person: DataSubject, part: LawPart) -> str:
+    """The letter of one law as any broker would get it, with placeholders for the broker part."""
+    return _body(
+        person,
+        (part,),
+        broker=PLACEHOLDER_BROKER,
+        reference=PLACEHOLDER_REFERENCE,
+        previous=PLACEHOLDER_PREVIOUS,
+    )
+
+
+def text_sha(person: DataSubject, part: LawPart) -> str:
+    """SHA-256 of the law's preview: what the owner saw, compared again at sending."""
+    return hashlib.sha256(preview(person, part).encode()).hexdigest()
+
+
+def broker_sha(recipient: Recipient) -> str:
+    """SHA-256 of the broker name and subject as a letter renders them.
+
+    The address is left out: approval stores it and the sender compares it on its own.
+    """
+    rendered = f"{_broker_name(recipient)}\n{_subject(recipient)}"
+    return hashlib.sha256(rendered.encode()).hexdigest()
+
+
+def code_message(code: str, *, recipient: str, work_address: str, message_id: str) -> EmailMessage:
+    """The fixed German code mail. Raises ``ValueError`` unless ``code`` is six ASCII digits."""
+    if not _CODE.fullmatch(code):
+        raise ValueError("a confirmation code is six digits")
+    return _message(
+        sender=work_address,
+        recipient=recipient,
+        subject=_CODE_SUBJECT,
+        message_id=message_id,
+        body=_CODE_BODY.format(code=code),
+    )
+
+
+def _body(
+    person: DataSubject,
+    laws: tuple[LawPart, ...],
+    *,
+    broker: str,
+    reference: str,
+    previous: str | None,
+) -> str:
+    addresses = person.addresses or (PLACEHOLDER_ADDRESSES,)
+    opening = _OPENING.format(
+        broker=broker,
+        name=person.name,
+        addresses="".join(f"- {address}\n" for address in addresses),
+    )
+    blocks = [opening if previous is None else f"{opening}\n{previous}\n"]
+    blocks += [_section(part) for part in sorted(laws, key=lambda part: part.key)]
+    blocks.append(_CLOSING.format(reference=reference, name=person.name))
+    return "\n".join(blocks)
+
+
+def _section(part: LawPart) -> str:
+    """One law's request: own text for GDPR access and CCPA, upstream's text for every other."""
+    match part.key:
+        case "gdpr":
+            heading = "Request under the General Data Protection Regulation (GDPR)"
+            text = f"{_GDPR_ACCESS}\n\n{part.law.text}"
+        case "ccpa":
+            heading = "Request under the California Consumer Privacy Act (CCPA)"
+            text = _CCPA
+        case _:
+            heading, text = part.law.name, part.law.text
+    return _SECTION.format(heading=heading, text=text, days=part.law.deadline_days) + "\n"
+
+
+def _message(
+    *, sender: str, recipient: str, subject: str, message_id: str, body: str
+) -> EmailMessage:
+    message = EmailMessage()
+    message["From"] = sender
+    message["To"] = recipient
+    message["Subject"] = subject
+    message["Message-ID"] = message_id
+    message.set_content(body, charset="utf-8", cte="quoted-printable")
+    return message
+
+
+def _broker_name(recipient: Recipient) -> str:
+    return recipient.name if _usable_line(recipient.name) else recipient.key
+
+
+def _subject(recipient: Recipient) -> str:
+    subject = recipient.request_subject
+    return subject if _usable_line(subject) else FIXED_SUBJECT
+
+
+def _usable_line(text: str | None) -> bool:
+    """Whether untrusted upstream text fits a letter: one printable line, not too long."""
+    return (
+        text is not None
+        and text.isprintable()
+        and len(text) <= LINE_LIMIT
+        and _REFERENCE_MARK not in text
+    )
+
+
+def _one_line(name: str) -> str:
+    """The name without control characters, line breaks or runs of spaces."""
+    printable = "".join(char for char in name if char.isspace() or char.isprintable())
+    return " ".join(printable.split())
+
+
+def _check_reference(reference: str) -> None:
+    if not _REFERENCE.fullmatch(reference):
+        raise ValueError("a reference is ten base32 characters")
