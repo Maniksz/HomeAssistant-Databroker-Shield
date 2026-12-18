@@ -7,6 +7,8 @@ product_contract_source: ce-plan-bootstrap
 execution: code
 ---
 
+> **Status: parked (2026-12-18).** The user chose an own dashboard card instead (docs/plans/2026-12-18-0230-feat-dashboard-card-plan.md). The first four units are on branch `feat/mqtt-discovery`. Version and scope statements below are not current.
+
 # Sensors as a Home Assistant Device through MQTT Discovery - Plan
 
 ## Goal Capsule
