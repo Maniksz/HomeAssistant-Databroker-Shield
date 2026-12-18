@@ -977,7 +977,8 @@ U1 first. U2 and U3 need U1. U12 needs U2 and comes right after it, so the draft
 - `contacted_broker.first_sent_at` is the first letter's claim time and never moves later.
 - After every scenario, an invariant query finds no sent request whose letter is not sent, and no link across persons or brokers.
 - An unexpected exception in a pass logs `send: unexpected <Class>` and the next pass runs.
-- With the sentinel password, no log line, letter row, `send_log` row or database file contains it.
+- With the sentinel password and an invented `SUPERVISOR_TOKEN` sentinel, no log line, mail, letter row, `send_log` row or database file contains either.
+- A code sent with a fixed value appears in the code mail only: not in captured stdout or stderr, any `ha_state` body, any letter, the `email_code` or `send_log` rows, or the database file's bytes.
 - Without `SmtpSettings`, `serve` starts no sender and logs nothing about sending.
 
 **Verification:** both runners green; coverage at least 95 % branch on `sender.py` and `sending.py`.
@@ -1044,7 +1045,7 @@ U1 first. U2 and U3 need U1. U12 needs U2 and comes right after it, so the draft
 - The work mailbox sensor shows `sending: off` without SMTP settings, `ready` when idle, `paused` during a pause and `blocked` after a refused login.
 - `sent_24h` counts codes and letters.
 - No state or attribute contains an address, a broker key, a reference or a region.
-- Covers AE8 (part). The sentinel appears in no state body.
+- Covers AE8 (part). Neither the password sentinel nor the `SUPERVISOR_TOKEN` sentinel appears in any state body or in the built card module, and a fixed confirmation code appears in no state body.
 - A person sensor still carries `friendly_name` with the suffix ": zutreffende Broker", `regions` and `drafts` with their 0.5.0 meaning. The node tests that pin the three tiles and the dash values grow to five tiles, and the "unknown attributes change nothing" test switches to attribute names the card does not read, because `approved` and `sending` become known.
 - Card: a person with `approved: 3`, `sent: 2`, `needs_attention: 0` shows the tiles Regionen, zutreffende Broker, Entwürfe, freigegeben 3 and gesendet 2 in that order, and no warn badge.
 - Card: `needs_attention: 1` adds the warn badge "Zustellung unklar oder abgelehnt: 1"; a missing or non-numeric `approved` shows "–".
@@ -1075,7 +1076,7 @@ U1 first. U2 and U3 need U1. U12 needs U2 and comes right after it, so the draft
 4. Wait for two letters (the step-1 code mail counts toward the limit, KTD7), then check that a third is not sent.
 5. Restart the app container with `daily_send_limit` at 10, script `550 5.4.5` for the next letter, and check the `paused` attribute on the fake Core.
 6. Restart the app container again and check that the pause holds.
-7. Grep every recorded mail, log line, panel response, Core request and `/data` file for the sentinel. The SMTP and IMAP login exchanges are the only places it may appear.
+7. Grep every recorded mail, log line, panel response, Core request and `/data` file for the password sentinel, the `SUPERVISOR_TOKEN` sentinel and the step-1 confirmation code. The password may appear only in the SMTP and IMAP login exchanges, the token only in the requests to the fake Core's API, and the code only in the code mail and the panel post that confirmed it.
 
 **Execution note:** packaging and integration; prove it with the smoke run, not unit tests.
 
@@ -1151,7 +1152,7 @@ All commands run from `databroker_shield/` with the pinned Python 3.14, except t
 | Duplication | `uv run pylint --disable=all --enable=duplicate-code src` | U1–U9, U12 | 10.00/10 |
 | Mutation | `uv run mutmut run` with `contacts.py`, `sending.py`, `letters.py`, `confirmation.py`, `ha_state.py` and the touched parts of `requests.py`, `service.py`, `scan.py`, `ui_forms.py` and `ui_pages.py` in scope | U1–U9, U12 | no surviving mutants, or each survivor justified in the commit message |
 | Isolation | the cross-owner scenarios of U5 and U6 | U5, U6 | every foreign ID answers like a missing one |
-| Secret leak | the sentinel scenarios of U4, U5, U7, U9 and U10 | those units | the password appears only in login exchanges with the fake servers |
+| Secret leak | the sentinel scenarios of U4, U5, U7, U9 and U10 | those units | the password appears only in login exchanges with the fake servers, the `SUPERVISOR_TOKEN` only in requests to the fake Core, and a confirmation code only in its code mail and the confirming post |
 | No real mail | every SMTP and IMAP host in tests and smoke is a local fake (`127.0.0.1`, `*.test`) | every unit | a structural test finds no other mail host in `tests/` or `scripts/` |
 | Packaging contract | `tests/test_app_package.py` under both runners | U4, U11 | green |
 | Docker smoke | `scripts/docker_smoke.sh` on the dev Mac | U10, re-run after U11 | exits 0 and cleans up |
