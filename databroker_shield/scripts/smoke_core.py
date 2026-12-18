@@ -64,6 +64,8 @@ PENDING_SECONDS = 45
 """After the 502 window ends, the next tick sends the pending notice."""
 WOKEN_SECONDS = 15
 """After the cycle's status block, its pass reaches the fake within this time."""
+# The card constants are written out, not imported from card_resource, so this
+# check proves the shipped encoding independently of the code that builds it.
 CARD_HEADER = "data:text/javascript;charset=utf-8,"
 CARD_MARKER = "/* databroker-shield-card */"
 CARD_PREFIX = CARD_HEADER + urllib.parse.quote(CARD_MARKER, safe="")

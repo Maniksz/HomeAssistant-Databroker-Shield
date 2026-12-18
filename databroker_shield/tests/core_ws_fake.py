@@ -231,7 +231,8 @@ class FakeCoreWs:
 
     def commands(self) -> list[dict]:
         """Every message after the ``auth`` message, parsed."""
-        return [json.loads(text) for text in self.texts() if json.loads(text).get("type") != "auth"]
+        parsed = (json.loads(text) for text in self.texts())
+        return [message for message in parsed if message.get("type") != "auth"]
 
     def serve(self, sock: socket.socket, key: str) -> None:
         """Answer one connection whose upgrade request carried ``key``; return when it ends."""
