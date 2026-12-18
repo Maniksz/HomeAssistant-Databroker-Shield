@@ -31,7 +31,7 @@ from databroker_shield.ha_state import (
 from databroker_shield.ha_store import pending_notices, read_snapshot, record_sent
 from databroker_shield.matching import FolderRole, MatchKind
 from databroker_shield.people import IdentityStatus
-from databroker_shield.requests import create_owned_drafts
+from databroker_shield.requests import derive_drafts
 from tests.upstream_fixture import sync_fixture
 
 NOW = datetime(2026, 12, 17, 9, 0, tzinfo=UTC)
@@ -160,12 +160,12 @@ class PersonScopeTest(HaStoreTestCase):
 
 
 class SnapshotTest(HaStoreTestCase):
-    def test_person_state_counts_the_brokers_a_press_drafts_from(self) -> None:
-        """Covers R1 and AE1: for eu only, one press drafts one GDPR draft per broker."""
+    def test_person_state_counts_the_brokers_the_drafts_come_from(self) -> None:
+        """Covers R1 and AE1: for eu only, the derivation drafts one GDPR draft per broker."""
         self.add_region(self.erika, "eu")
         before = self.person_facts(self.erika)
 
-        created = create_owned_drafts(self.conn, self.a, self.erika, now=NOW)
+        created = derive_drafts(self.conn, now=NOW, person_id=self.erika).added
 
         after = self.person_facts(self.erika)
         self.assertGreater(created, 0)
@@ -180,13 +180,13 @@ class SnapshotTest(HaStoreTestCase):
         records = store.load_current(self.conn)
         expected = len(applicable_entries(["california", "eu"], records, NOW).brokers)
 
-        create_owned_drafts(self.conn, self.a, self.erika, now=NOW)
+        derive_drafts(self.conn, now=NOW, person_id=self.erika)
 
         facts = self.person_facts(self.erika)
         self.assertEqual(facts.applicable, expected)
         self.assertGreater(facts.drafts, facts.applicable)
 
-    def test_a_date_gated_law_counts_what_a_press_drafts_at_the_given_instant(self) -> None:
+    def test_a_date_gated_law_counts_what_the_derivation_drafts_at_the_given_instant(self) -> None:
         """No first-build-out law is date-gated today; if one were, ``now`` would decide."""
         self.add_region(self.erika, "eu")
         self.conn.execute(
@@ -194,7 +194,7 @@ class SnapshotTest(HaStoreTestCase):
             " WHERE kind = 'place' AND key = 'eu'"
         )
 
-        created = create_owned_drafts(self.conn, self.a, self.erika, now=NOW)
+        created = derive_drafts(self.conn, now=NOW, person_id=self.erika).added
 
         self.assertEqual(self.person_facts(self.erika).applicable, created)
 
@@ -272,7 +272,7 @@ class NoLeakTest(HaStoreTestCase):
 
     def test_nothing_sent_to_ha_names_an_address_region_broker_or_user(self) -> None:
         self.add_region(self.erika, "california")
-        create_owned_drafts(self.conn, self.a, self.erika, now=NOW)
+        derive_drafts(self.conn, now=NOW, person_id=self.erika)
         self.confirm(self.erika, ERIKA_ADDRESS)
         self.observe(ERIKA_ADDRESS, "ca-1000")
         self.observe(WORK_ADDRESS, "ca-1001")

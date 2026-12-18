@@ -1,12 +1,15 @@
-"""Tests for request drafts: what one press drafts, and the owner-scoped draft writes.
+"""Tests for request drafts: the rule which drafts a person should have, and its derivation.
 
-The relation every press keeps: it creates one draft per applicable broker and law,
-so its number of drafts is the sum over the applicable brokers of their laws. For a
-person in ``eu`` only that equals the number of applicable brokers.
+The relation every derivation keeps: a person has one draft per applicable broker
+and law without an open request, so the number of drafts is at most the sum over
+the applicable brokers of their laws. For a person in ``eu`` only, with no request
+yet, that equals the number of applicable brokers.
 """
 
+import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -15,6 +18,7 @@ from databroker_shield import people, store
 from databroker_shield.applicability import Entry, applicable_entries
 from databroker_shield.people import NotFound, PersonRegion
 from databroker_shield.requests import (
+    Derived,
     Draft,
     DraftBasis,
     LetterState,
@@ -25,9 +29,9 @@ from databroker_shield.requests import (
     Trigger,
     applicable_brokers,
     count_owned_drafts,
-    create_owned_drafts,
-    discard_owned_drafts,
+    derive_drafts,
     drafts_for,
+    interval_ends,
 )
 from databroker_shield.sync import PLATFORM_SOURCE, StoredRecord
 from databroker_shield.upstream import RecordKind
@@ -75,7 +79,7 @@ def _laws() -> dict:
 
 
 def _brokers() -> dict:
-    """One entry of each kind a press must tell apart."""
+    """One entry of each kind the draft rule must tell apart."""
     entries = {
         "b-all": _broker("Everywhere"),
         "b-eu": _broker("EU only", only=["eu"]),
@@ -175,7 +179,7 @@ class DraftsForTest(unittest.TestCase):
                 Draft(broker_key="b-all", law="gdpr", basis=STATUTORY, regions=regions)
 
     def test_applicable_brokers_are_the_entries_the_drafts_come_from(self) -> None:
-        """The person sensor counts these; a press drafts each of their laws."""
+        """The person sensor counts these; each of their laws gets a draft."""
         brokers = applicable_brokers([EU, CALIFORNIA, UK], RECORDS, NOW)
 
         self.assertIsInstance(brokers, tuple)
@@ -427,7 +431,7 @@ class FixtureDraftsTest(unittest.TestCase):
         self.assertEqual({draft.basis for group in drafts.values() for draft in group}, {STATUTORY})
 
     def test_eu_only_drafts_equal_the_number_of_applicable_brokers(self) -> None:
-        """Covers AE1: the press drafts as many as the person sensor shows."""
+        """Covers AE1: a person in eu only gets as many drafts as the person sensor shows."""
         drafts = drafts_for([EU], self.records, NOW, **NO_HISTORY)
         brokers = applicable_brokers([EU], self.records, NOW)
 
@@ -473,6 +477,7 @@ class DraftStoreTestCase(unittest.TestCase):
         self.b = people.parse_ha_user(["user-b"])
         self.erika = self.add_person(self.a, "Erika Muster", "erika@example.org")
         self.max = self.add_person(self.b, "Max Muster", "max@example.org")
+        self.letters = 0
 
     def add_person(self, owner: people.HaUser, name: str, email: str) -> int:
         return people.add_owned_person(self.conn, owner, name, people.parse_email(email), now=NOW)
@@ -481,8 +486,11 @@ class DraftStoreTestCase(unittest.TestCase):
         region = people.parse_region_code(code)
         people.add_owned_region(self.conn, owner, person_id, region, now=NOW)
 
-    def press(self, person_id: int | None = None) -> int | NothingToDraft:
-        return create_owned_drafts(self.conn, self.a, person_id or self.erika, now=NOW)
+    def remove_region(self, owner: people.HaUser, person_id: int, code: str) -> None:
+        people.remove_owned_region(self.conn, owner, person_id, people.parse_region_code(code))
+
+    def derive(self, person_id: int | None = None, now: datetime = NOW) -> Derived:
+        return derive_drafts(self.conn, now=now, person_id=person_id)
 
     def rows(self, person_id: int) -> list[tuple]:
         return self.conn.execute(
@@ -494,33 +502,121 @@ class DraftStoreTestCase(unittest.TestCase):
     def all_rows(self) -> list[tuple]:
         return self.conn.execute("SELECT * FROM request ORDER BY id").fetchall()
 
+    def non_drafts(self) -> list[tuple]:
+        return self.conn.execute(
+            "SELECT * FROM request WHERE status <> 'draft' ORDER BY id"
+        ).fetchall()
 
-class CreateDraftsTest(DraftStoreTestCase):
-    def test_press_stores_one_derived_first_round_draft_per_broker_and_law(self) -> None:
-        """Covers R8 and AE1."""
+    def request_id(self, person_id: int, broker_key: str, law: str, status: str = "draft") -> int:
+        (request_id,) = self.conn.execute(
+            "SELECT id FROM request WHERE person_id = ? AND broker_key = ? AND law = ?"
+            " AND status = ?",
+            (person_id, broker_key, law, status),
+        ).fetchone()
+        return request_id
+
+    def approve(self, person_id: int, broker_key: str | None = None) -> None:
+        """What a later approval writes; here plain SQL, since approval is not built yet."""
+        self.conn.execute(
+            "UPDATE request SET status = 'approved', approved_at = ?,"
+            " approved_recipient = 'privacy@broker.example', approved_text_sha = ?,"
+            " approved_broker_sha = ? WHERE person_id = ? AND status = 'draft'"
+            " AND (? IS NULL OR broker_key = ?)",
+            (store.utc_iso(NOW), "0" * 64, "1" * 64, person_id, broker_key, broker_key),
+        )
+
+    def send(self, request_id: int, *, age: timedelta) -> None:
+        """Approve the request if needed and link it to a sent letter created ``age`` before NOW."""
+        person_id, broker_key = self.conn.execute(
+            "SELECT person_id, broker_key FROM request WHERE id = ?", (request_id,)
+        ).fetchone()
+        self.conn.execute(
+            "UPDATE request SET status = 'approved', approved_at = ?,"
+            " approved_recipient = 'privacy@broker.example', approved_text_sha = ?,"
+            " approved_broker_sha = ? WHERE id = ? AND status = 'draft'",
+            (store.utc_iso(NOW), "0" * 64, "1" * 64, request_id),
+        )
+        self.letters += 1
+        created_at = store.utc_iso(NOW - age)
+        letter_id = self.conn.execute(
+            "INSERT INTO letter (person_id, broker_key, recipient, sender, laws, reference,"
+            " message_id, state, created_at, sent_at) VALUES (?, ?, 'privacy@broker.example',"
+            " 'shield@mail.example.org', '[]', ?, ?, 'sent', ?, ?)",
+            (
+                person_id,
+                broker_key,
+                f"ref-{self.letters}",
+                f"<{self.letters}@mail.example.org>",
+                created_at,
+                created_at,
+            ),
+        ).lastrowid
+        self.conn.execute(
+            "UPDATE request SET status = 'sent', letter_id = ? WHERE id = ?",
+            (letter_id, request_id),
+        )
+
+    def stored_letters(self, person_id: int) -> list[StoredLetter]:
+        rows = self.conn.execute(
+            "SELECT broker_key, state, created_at FROM letter WHERE person_id = ?", (person_id,)
+        )
+        return [
+            StoredLetter(
+                broker_key=broker_key,
+                state=LetterState(state),
+                created_at=datetime.fromisoformat(created_at),
+            )
+            for broker_key, state, created_at in rows
+        ]
+
+
+class DeriveDraftsTest(DraftStoreTestCase):
+    def test_deriving_twice_with_unchanged_inputs_changes_nothing_the_second_time(self) -> None:
+        """Covers R12: the derivation is idempotent."""
+        self.add_region(self.a, self.erika, "eu")
+        self.add_region(self.a, self.erika, "california")
+        first = self.derive(self.erika)
+        before = self.all_rows()
+
+        second = self.derive(self.erika)
+
+        self.assertGreater(first.added, 0)
+        self.assertEqual((first.changed, first.removed), (0, 0))
+        self.assertEqual(second, Derived())
+        self.assertEqual(self.all_rows(), before)
+
+    def test_derivation_never_touches_an_approved_or_sent_request(self) -> None:
+        """Covers R12: every statement is limited to drafts, whatever the inputs do."""
+        self.add_region(self.a, self.erika, "eu")
+        self.derive(self.erika)
+        self.approve(self.erika, "ca-1000")
+        self.send(self.request_id(self.erika, "ca-1001", "gdpr"), age=10 * DAYS)
+        self.conn.execute(
+            "UPDATE upstream_record SET removed_run = 1"
+            " WHERE kind = 'broker' AND key IN ('ca-1000', 'ca-1001')"
+        )
+        non_drafts = self.non_drafts()
+        self.assertEqual(len(non_drafts), 2)
+
+        derived = self.derive(self.erika)
+        self.remove_region(self.a, self.erika, "eu")
+        emptied = self.derive(self.erika)
+
+        self.assertEqual(derived, Derived())
+        self.assertGreater(emptied.removed, 0)
+        self.assertEqual(self.all_rows(), non_drafts)
+
+    def test_derivation_stores_one_derived_first_round_draft_per_broker_and_law(self) -> None:
+        """Covers R12 and AE1."""
         self.add_region(self.a, self.erika, "eu")
         expected = len(applicable_entries(["eu"], self.records, NOW).brokers)
 
-        created = self.press()
+        derived = self.derive(self.erika)
 
-        self.assertEqual(created, expected)
+        self.assertEqual(derived, Derived(added=expected))
         self.assertEqual(count_owned_drafts(self.conn, self.a, self.erika), expected)
         rows = self.rows(self.erika)
         self.assertEqual(len(rows), expected)
-        self.assertIn(
-            (
-                "ca-1000",
-                "gdpr",
-                "statutory",
-                '["eu"]',
-                1,
-                None,
-                "derived",
-                "draft",
-                store.utc_iso(NOW),
-            ),
-            rows,
-        )
         self.assertEqual(
             {row[2:] for row in rows},
             {
@@ -535,163 +631,320 @@ class CreateDraftsTest(DraftStoreTestCase):
                 )
             },
         )
+        self.assertIn("ca-1000", {row[0] for row in rows})
 
-    def test_second_press_creates_nothing(self) -> None:
-        """Covers R10 and AE1."""
+    def test_adding_a_region_adds_only_the_missing_drafts(self) -> None:
         self.add_region(self.a, self.erika, "eu")
-        first = self.press()
-        before = self.all_rows()
-
-        second = self.press()
-
-        self.assertGreater(first, 0)
-        self.assertEqual(second, 0)
-        self.assertEqual(self.all_rows(), before)
-
-    def test_press_after_a_new_region_adds_only_the_missing_drafts(self) -> None:
-        self.add_region(self.a, self.erika, "eu")
-        self.press()
+        self.derive(self.erika)
         self.add_region(self.a, self.erika, "california")
         california_brokers = applicable_entries(["california"], self.records, NOW).brokers
 
-        created = self.press()
+        derived = self.derive(self.erika)
 
-        self.assertEqual(created, len(california_brokers))
+        self.assertEqual(derived, Derived(added=len(california_brokers)))
         self.assertEqual({law for _, law, *_ in self.rows(self.erika)}, {"gdpr", "ccpa"})
 
-    def test_press_with_nothing_to_draft_says_why_and_writes_nothing(self) -> None:
-        """Covers R11."""
-        self.assertIs(self.press(), NothingToDraft.NO_REGION)
-        self.add_region(self.a, self.erika, "uk")
-        self.assertIs(self.press(), NothingToDraft.OUTSIDE_FIRST_BUILDOUT)
-        self.assertEqual(self.all_rows(), [])
+    def test_removing_eu_deletes_the_gdpr_drafts_and_keeps_approved_and_sent_ones(self) -> None:
+        """Covers AE9: the GDPR drafts disappear at once; nothing past draft changes."""
+        self.add_region(self.a, self.erika, "eu")
+        self.add_region(self.a, self.erika, "california")
+        self.derive(self.erika)
+        self.approve(self.erika, "ca-1000")
+        self.send(self.request_id(self.erika, "ca-1001", "gdpr"), age=10 * DAYS)
+        gdpr_drafts = self.conn.execute(
+            "SELECT count(*) FROM request WHERE law = 'gdpr' AND status = 'draft'"
+        ).fetchone()[0]
+        non_drafts = self.non_drafts()
+        ccpa = [row for row in self.rows(self.erika) if row[1] == "ccpa" and row[7] == "draft"]
 
-    def test_press_cites_a_date_gated_law_as_it_stands_at_the_given_instant(self) -> None:
+        self.remove_region(self.a, self.erika, "eu")
+        derived = self.derive(self.erika)
+
+        self.assertEqual(derived, Derived(removed=gdpr_drafts))
+        self.assertEqual(self.non_drafts(), non_drafts)
+        self.assertEqual(
+            [row for row in self.rows(self.erika) if row[7] == "draft"],
+            ccpa,
+        )
+
+    def test_removing_the_last_region_deletes_every_draft(self) -> None:
+        """Nothing to draft is an empty target set, so no stale draft stays."""
+        self.add_region(self.a, self.erika, "eu")
+        drafted = self.derive(self.erika).added
+        self.remove_region(self.a, self.erika, "eu")
+
+        self.assertEqual(self.derive(self.erika), Derived(removed=drafted))
+        self.assertEqual(self.rows(self.erika), [])
+
+    def test_a_broker_removed_upstream_loses_its_draft_and_one_added_gains_one(self) -> None:
+        self.add_region(self.a, self.erika, "eu")
+        self.derive(self.erika)
+        self.conn.execute(
+            "UPDATE upstream_record SET removed_run = 1 WHERE kind = 'broker' AND key = 'ca-1000'"
+        )
+        self.conn.execute(
+            "INSERT INTO upstream_record (kind, key, fields, first_seen_run, last_changed_run)"
+            " SELECT kind, 'newco', json_set(fields, '$.name', 'Newco'), first_seen_run,"
+            " last_changed_run FROM upstream_record WHERE kind = 'broker' AND key = 'ca-1001'"
+        )
+
+        derived = self.derive(self.erika)
+
+        self.assertEqual(derived, Derived(added=1, removed=1))
+        brokers = {row[0] for row in self.rows(self.erika)}
+        self.assertIn("newco", brokers)
+        self.assertNotIn("ca-1000", brokers)
+
+    def test_a_date_gate_passing_updates_the_basis_of_drafts_and_no_approved_request(self) -> None:
         """No first-build-out law is date-gated today; if one were, ``now`` would decide."""
         self.add_region(self.a, self.erika, "eu")
         self.conn.execute(
             "UPDATE upstream_record SET fields = json_set(fields, '$.law', 'dpdp')"
             " WHERE kind = 'place' AND key = 'eu'"
         )
+        # dpdp comes into force on 2027-05-13 in India (UTC+05:30).
+        day_before = datetime(2027, 5, 12, 12, 0, tzinfo=UTC)
+        day_after = datetime(2027, 5, 14, 12, 0, tzinfo=UTC)
+        drafted = self.derive(self.erika, now=day_before).added
+        self.approve(self.erika, "ca-1000")
+        approved = self.non_drafts()
 
-        self.press()
+        derived = self.derive(self.erika, now=day_after)
 
-        self.assertIn(("ca-1000", "dpdp", "voluntary"), [row[:3] for row in self.rows(self.erika)])
+        self.assertEqual(derived, Derived(changed=drafted - 1))
+        self.assertEqual(self.non_drafts(), approved)
+        self.assertEqual(approved[0][4], "voluntary")
+        self.assertEqual(
+            {row[2] for row in self.rows(self.erika) if row[7] == "draft"}, {"statutory"}
+        )
+        self.assertEqual(self.derive(self.erika, now=day_after), Derived())
 
-    def test_region_upstream_no_longer_lists_gives_no_draft(self) -> None:
+    def test_a_letter_sent_183_days_ago_brings_a_round_2_draft(self) -> None:
+        self.add_region(self.a, self.erika, "eu")
+        self.derive(self.erika)
+        sent_id = self.request_id(self.erika, "ca-1000", "gdpr")
+        self.send(sent_id, age=183 * DAYS)
+
+        held = self.derive(self.erika, now=NOW - DAYS)
+        derived = self.derive(self.erika)
+
+        self.assertEqual(held, Derived())
+        self.assertEqual(derived, Derived(added=1))
+        (row,) = [row for row in self.rows(self.erika) if row[0] == "ca-1000" and row[7] == "draft"]
+        self.assertEqual(row[4:6], (2, sent_id))
+        self.assertEqual(self.derive(self.erika), Derived())
+
+    def test_a_draft_a_withdraw_left_inside_the_interval_survives(self) -> None:
+        """Covers AE6 and KTD2: a stored draft stays whatever the interval."""
+        self.add_region(self.a, self.erika, "eu")
+        self.add_region(self.a, self.erika, "california")
+        self.derive(self.erika)
+        self.send(self.request_id(self.erika, "ca-1000", "ccpa"), age=10 * DAYS)
+        self.approve(self.erika, "ca-1000")
+        # A withdraw returns the approved, unsent request to draft.
+        self.conn.execute(
+            "UPDATE request SET status = 'draft', approved_at = NULL, approved_recipient = NULL,"
+            " approved_text_sha = NULL, approved_broker_sha = NULL WHERE status = 'approved'"
+        )
+        before = self.all_rows()
+
+        self.assertEqual(self.derive(self.erika), Derived())
+        self.assertEqual(self.all_rows(), before)
+        withdrawn = self.request_id(self.erika, "ca-1000", "gdpr")
+        self.assertIn(withdrawn, [row[0] for row in before])
+
+    def test_a_new_regions_draft_stays_after_the_queued_letter_to_its_broker_goes_out(
+        self,
+    ) -> None:
+        """A letter under GDPR leaves the broker's CCPA draft in place, held by the interval."""
+        self.add_region(self.a, self.erika, "eu")
+        self.derive(self.erika)
+        self.approve(self.erika)
+        self.add_region(self.a, self.erika, "california")
+        self.assertGreater(self.derive(self.erika).added, 0)
+        ccpa = self.request_id(self.erika, "ca-1000", "ccpa")
+
+        self.send(self.request_id(self.erika, "ca-1000", "gdpr", "approved"), age=timedelta())
+        later = [self.derive(self.erika), self.derive(self.erika, now=NOW + 30 * DAYS)]
+
+        self.assertEqual(later, [Derived(), Derived()])
+        self.assertEqual(self.request_id(self.erika, "ca-1000", "ccpa"), ccpa)
+        self.assertIn("ca-1000", interval_ends(self.stored_letters(self.erika), NOW + 30 * DAYS))
+
+    def test_an_approved_request_and_a_draft_never_share_a_broker_and_law(self) -> None:
+        """Covers R12: the open-request index refuses a draft next to an approved request."""
+        self.add_region(self.a, self.erika, "eu")
+        self.derive(self.erika)
+        self.approve(self.erika, "ca-1000")
+
+        self.assertEqual(self.derive(self.erika), Derived())
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.conn.execute(
+                "INSERT INTO request (person_id, broker_key, law, basis, regions, round,"
+                " trigger, status, created_at) VALUES (?, 'ca-1000', 'gdpr', 'statutory',"
+                " '[\"eu\"]', 1, 'derived', 'draft', ?)",
+                (self.erika, store.utc_iso(NOW)),
+            )
+
+    def test_derivation_while_an_approval_commits_leaves_one_open_request_per_pair(self) -> None:
+        """Covers R12: the derivation waits for the approval and keeps what it wrote."""
+        self.add_region(self.a, self.erika, "eu")
+        self.add_region(self.a, self.erika, "california")
+        self.derive(self.erika)
+        approval = store.connect(self.path)
+        self.addCleanup(approval.close)
+        approval.execute("BEGIN IMMEDIATE")
+        approval.execute(
+            "UPDATE request SET status = 'approved', approved_at = ?,"
+            " approved_recipient = 'privacy@broker.example', approved_text_sha = ?,"
+            " approved_broker_sha = ? WHERE person_id = ?",
+            (store.utc_iso(NOW), "0" * 64, "1" * 64, self.erika),
+        )
+        results: list[Derived] = []
+        started = threading.Event()
+
+        def derive() -> None:
+            conn = store.connect(self.path)
+            try:
+                started.set()
+                results.append(derive_drafts(conn, now=NOW, person_id=self.erika))
+            finally:
+                conn.close()
+
+        thread = threading.Thread(target=derive)
+        thread.start()
+        started.wait()
+        time.sleep(0.1)
+        approval.execute("COMMIT")
+        thread.join()
+
+        self.assertEqual(results, [Derived()])
+        self.assertEqual(count_owned_drafts(self.conn, self.a, self.erika), 0)
+        pairs = self.conn.execute(
+            "SELECT broker_key, law, count(*) FROM request WHERE person_id = ?"
+            " AND status IN ('draft', 'approved') GROUP BY broker_key, law HAVING count(*) > 1",
+            (self.erika,),
+        ).fetchall()
+        self.assertEqual(pairs, [])
+
+    def test_a_region_change_for_one_person_leaves_every_other_person_as_they_were(self) -> None:
+        self.add_region(self.a, self.erika, "eu")
+        self.add_region(self.b, self.max, "eu")
+        self.derive()
+        max_rows = self.rows(self.max)
+        self.add_region(self.a, self.erika, "california")
+
+        self.derive(self.erika)
+        self.remove_region(self.a, self.erika, "eu")
+        self.derive(self.erika)
+
+        self.assertEqual(self.rows(self.max), max_rows)
+        self.assertEqual({row[1] for row in self.rows(self.erika)}, {"ccpa"})
+
+    def test_an_interval_for_another_person_does_not_block(self) -> None:
+        self.add_region(self.a, self.erika, "eu")
+        self.add_region(self.b, self.max, "eu")
+        self.derive(self.max)
+        self.send(self.request_id(self.max, "ca-1000", "gdpr"), age=10 * DAYS)
+
+        self.derive(self.erika)
+
+        self.assertIn("ca-1000", {row[0] for row in self.rows(self.erika)})
+
+    def test_every_person_is_derived_with_or_without_an_owner(self) -> None:
+        cli = people.add_person(self.conn, "Cli Person", now=NOW)
+        people.add_region(self.conn, cli, "eu", now=NOW)
+        self.add_region(self.a, self.erika, "eu")
+        self.add_region(self.b, self.max, "california")
+
+        derived = self.derive()
+
+        counts = [len(self.rows(person_id)) for person_id in (self.erika, self.max, cli)]
+        self.assertTrue(all(counts), counts)
+        self.assertEqual(derived, Derived(added=sum(counts)))
+        self.assertEqual(self.derive(), Derived())
+
+    def test_a_missing_person_derives_nothing(self) -> None:
+        self.assertEqual(self.derive(999), Derived())
+
+    def test_a_region_upstream_no_longer_lists_gives_no_draft(self) -> None:
         """Covers R9."""
         self.add_region(self.a, self.erika, "eu")
         self.add_region(self.a, self.erika, "california")
         sync_fixture(self.conn, now=NOW, without="eu")
 
-        self.press()
+        self.derive(self.erika)
 
         self.assertEqual({law for _, law, *_ in self.rows(self.erika)}, {"ccpa"})
 
-    def test_before_the_first_sync_the_reason_is_no_broker_list(self) -> None:
+    def test_before_the_first_sync_nothing_is_drafted(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             conn = store.connect(Path(folder) / "fresh.sqlite3")
             try:
-                person_id = people.add_owned_person(
-                    conn, self.a, "Erika Muster", people.parse_email("erika@example.org"), now=NOW
-                )
+                person_id = people.add_person(conn, "Erika Muster", now=NOW)
                 conn.execute(
                     "INSERT INTO person_region (person_id, code, added_at) VALUES (?, 'eu', ?)",
                     (person_id, store.utc_iso(NOW)),
                 )
 
-                reason = create_owned_drafts(conn, self.a, person_id, now=NOW)
-
-                self.assertIs(reason, NothingToDraft.NO_BROKER_LIST)
+                self.assertEqual(derive_drafts(conn, now=NOW), Derived())
                 self.assertEqual(conn.execute("SELECT count(*) FROM request").fetchone(), (0,))
             finally:
                 conn.close()
 
-    def test_two_connections_pressing_at_once_create_each_draft_once(self) -> None:
-        """Covers R10 for a double press."""
+    def test_two_connections_deriving_at_once_create_each_draft_once(self) -> None:
+        """Covers R12 for two writes deriving at the same moment."""
         self.add_region(self.a, self.erika, "eu")
         expected = len(applicable_entries(["eu"], self.records, NOW).brokers)
         barrier = threading.Barrier(2)
-        results: list[int | NothingToDraft] = []
+        results: list[Derived] = []
 
-        def press() -> None:
+        def derive() -> None:
             conn = store.connect(self.path)
             try:
                 barrier.wait()
-                results.append(create_owned_drafts(conn, self.a, self.erika, now=NOW))
+                results.append(derive_drafts(conn, now=NOW, person_id=self.erika))
             finally:
                 conn.close()
 
-        threads = [threading.Thread(target=press) for _ in range(2)]
+        threads = [threading.Thread(target=derive) for _ in range(2)]
         for thread in threads:
             thread.start()
         for thread in threads:
             thread.join()
 
-        self.assertEqual(sorted(results), [0, expected])
+        self.assertEqual(
+            sorted(results, key=lambda derived: derived.added), [Derived(), Derived(added=expected)]
+        )
         self.assertEqual(count_owned_drafts(self.conn, self.a, self.erika), expected)
-
-
-class DiscardDraftsTest(DraftStoreTestCase):
-    def setUp(self) -> None:
-        super().setUp()
-        self.add_region(self.a, self.erika, "eu")
-        self.add_region(self.b, self.max, "eu")
-        self.drafted = self.press()
-        create_owned_drafts(self.conn, self.b, self.max, now=NOW)
-
-    def test_discard_removes_all_of_the_persons_drafts_and_no_others(self) -> None:
-        """Covers R12."""
-        max_rows = self.rows(self.max)
-
-        discarded = discard_owned_drafts(self.conn, self.a, self.erika)
-
-        self.assertEqual(discarded, self.drafted)
-        self.assertEqual(count_owned_drafts(self.conn, self.a, self.erika), 0)
-        self.assertEqual(self.rows(self.erika), [])
-        self.assertEqual(self.rows(self.max), max_rows)
-
-    def test_press_after_discard_drafts_again(self) -> None:
-        discard_owned_drafts(self.conn, self.a, self.erika)
-
-        self.assertEqual(self.press(), self.drafted)
 
     def test_deleting_the_person_deletes_their_drafts(self) -> None:
         """Covers R12."""
+        self.add_region(self.a, self.erika, "eu")
+        self.add_region(self.b, self.max, "eu")
+        self.derive()
+        drafted = len(self.rows(self.max))
+
         people.delete_owned_person(self.conn, self.a, self.erika)
 
         self.assertEqual(self.rows(self.erika), [])
-        self.assertEqual(len(self.rows(self.max)), self.drafted)
+        self.assertEqual(len(self.rows(self.max)), drafted)
 
 
 class CrossOwnerDraftsTest(DraftStoreTestCase):
-    def test_foreign_owner_less_and_missing_ids_raise_the_same_not_found(self) -> None:
-        """Covers the isolation gate: B's calls on A's person equal a missing ID."""
+    def test_foreign_owner_less_and_missing_ids_count_with_the_same_not_found(self) -> None:
+        """Covers the isolation gate: B's count of A's person equals a missing ID."""
         self.add_region(self.a, self.erika, "eu")
-        self.press()
         cli = people.add_person(self.conn, "Cli Person", now=NOW)
-        self.conn.execute(
-            "INSERT INTO person_region (person_id, code, added_at) VALUES (?, 'eu', ?)",
-            (cli, store.utc_iso(NOW)),
-        )
-        before = self.all_rows()
-        calls = {
-            "create": lambda person_id: create_owned_drafts(self.conn, self.b, person_id, now=NOW),
-            "discard": lambda person_id: discard_owned_drafts(self.conn, self.b, person_id),
-            "count": lambda person_id: count_owned_drafts(self.conn, self.b, person_id),
-        }
+        people.add_region(self.conn, cli, "eu", now=NOW)
+        self.derive()
         messages = set()
-        for name, call in calls.items():
-            for person_id in (self.erika, cli, 999):
-                with (
-                    self.subTest(call=name, person=person_id),
-                    self.assertRaises(NotFound) as raised,
-                ):
-                    call(person_id)
-                messages.add(str(raised.exception))
+        for person_id in (self.erika, cli, 999):
+            with self.subTest(person=person_id), self.assertRaises(NotFound) as raised:
+                count_owned_drafts(self.conn, self.b, person_id)
+            messages.add(str(raised.exception))
 
         self.assertEqual(messages, {str(NotFound())})
-        self.assertEqual(self.all_rows(), before)
         self.assertEqual(count_owned_drafts(self.conn, self.b, self.max), 0)
 
 

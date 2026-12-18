@@ -13,8 +13,8 @@ Modes:
   checks   AE1, AE3 and AE4 for two users, with leak and relative-URL checks on every reply
   foreign  from another address: the connection is closed without a byte
   hold     open one idle connection and keep it until the app closes it
-  ha       AE1 and AE2 against the fake Core: a person's sensor through region,
-           draft presses and discard, and a deleted person's sensor removed
+  ha       AE1 and AE2 against the fake Core: a person's sensor and drafts following
+           the region on their own, and a deleted person's sensor removed
 
 Prints one ``ok`` line per check; the first violation prints ``FAIL`` and exits 1.
 The sentinel password comes in ``SMOKE_SENTINEL``, the sentinel token in
@@ -387,55 +387,65 @@ def checks(proxy: Proxy, args: argparse.Namespace) -> None:
     ok(f"no sentinel in {proxy.replies} replies; {proxy.urls} links and Locations are relative")
 
 
-def press(proxy: Proxy, user: str, person: int, form: Form, notice: Notice) -> Page:
-    """Post the one ``form`` on the person's page; the redirect carries ``notice``."""
-    fields = proxy.get(user, f"person?id={person}").page().hidden(form)
-    pressed = proxy.post(user, form, fields)
+def change_region(proxy: Proxy, user: str, person: int, form: Form, notice: Notice) -> Page:
+    """Add or remove ``REGION`` on the person's page; the redirect carries ``notice``."""
+    page = proxy.get(user, f"person?id={person}").page()
+    if form is Form.ADD_REGION:
+        fields = {**page.hidden(form), Field.REGION: REGION}
+    else:
+        fields = page.hidden(form, region=REGION)
+    changed = proxy.post(user, form, fields)
     expected = f"person?id={person}&done={notice}"
-    check(pressed.location() == expected, f"{form} went to {pressed.location()}")
-    return proxy.follow(user, pressed).page()
+    check(changed.location() == expected, f"{form} went to {changed.location()}")
+    return proxy.follow(user, changed).page()
 
 
-def sensor_shows(control: smoke_core.Control, name: str, state: str | None, drafts: int) -> dict:
-    """Wait until the person's sensor shows ``state`` (None: any but 0) and ``drafts``."""
+def sensor_shows(
+    control: smoke_core.Control, name: str, state: str | None, drafts: int | None
+) -> dict:
+    """Wait until the person's sensor shows ``state`` and ``drafts``.
+
+    A ``state`` of None means any count but 0; ``drafts`` of None means as many as the state.
+    """
 
     def shows(dump: smoke_core.Dump) -> bool:
         sensor = dump.person(name)
-        if sensor is None or sensor["attributes"]["drafts"] != drafts:
+        if sensor is None:
             return False
-        return sensor["state"] != "0" if state is None else sensor["state"] == state
+        count = sensor["state"]
+        if (count != "0") if state is None else (count == state):
+            return sensor["attributes"]["drafts"] == (int(count) if drafts is None else drafts)
+        return False
 
     wanted = "a count above 0" if state is None else state
-    what = f"{name}'s sensor with {wanted} and drafts {drafts}"
+    what = f"{name}'s sensor with {wanted} and drafts {'equal' if drafts is None else drafts}"
     dump = control.wait(shows, SENSOR_SECONDS, what)
     return dump.person(name)
 
 
 def ae1_sensor_and_drafts(proxy: Proxy, control: smoke_core.Control, user: str) -> None:
-    """A person in ``eu`` only: drafts 0, then equal to the count, unchanged, 0, equal again."""
+    """A person in ``eu`` only: the drafts follow the region on their own, without a button."""
     person, page = add_person(proxy, user, ERIKA_NAME, ERIKA_MAIL)
     sensor_shows(control, ERIKA_NAME, "0", 0)
     ok("AE1: a new person's sensor shows 0 brokers and 0 drafts")
     check(REGION in page.page().options, f"region {REGION} is not offered")
-    fields = page.page().hidden(Form.ADD_REGION)
-    added = proxy.post(user, Form.ADD_REGION, {**fields, Field.REGION: REGION})
-    check(added.location() == f"person?id={person}&done={Notice.ADDED}", "region not added")
-    sensor = sensor_shows(control, ERIKA_NAME, None, 0)
+    draft_forms = [action for action, _ in page.page().forms if "drafts" in action]
+    check(not draft_forms, f"the person's page offers draft forms {draft_forms}")
+    shown = change_region(proxy, user, person, Form.ADD_REGION, Notice.ADDED)
+    # The derivation drafts one request per applicable broker and law (KTD15), so in general
+    # drafts are the sum of the laws over the applicable brokers. Every broker that applies to
+    # eu cites one law there, so for a person in eu only the drafts equal the sensor's count.
+    sensor = sensor_shows(control, ERIKA_NAME, None, None)
     applicable = int(sensor["state"])
     entity_id = sensor["entity_id"]
-    ok(f"AE1: with region {REGION} the sensor shows {applicable} brokers, drafts 0")
-    # A press drafts one request per applicable broker and law (KTD9), so in general drafts
-    # are the sum of the laws over the applicable brokers. Every broker that applies to eu
-    # cites one law there, so for a person in eu only the drafts equal the sensor's count.
-    shown = press(proxy, user, person, Form.CREATE_DRAFTS, Notice.DRAFTED)
     check(f"{applicable} {ui_text.STAT_DRAFTS}" in shown.text, "the page shows another draft count")
     check(
         f"{applicable} {ui_text.STAT_BROKERS}" in shown.text, "the page shows another broker count"
     )
-    sensor_shows(control, ERIKA_NAME, str(applicable), applicable)
-    ok(f"AE1: the first press makes drafts {applicable}, on the page and the sensor")
+    check(ui_text.DRAFTS_FOLLOW_REGIONS in shown.text, "the page does not say drafts follow")
+    ok(f"AE1: region {REGION} brings {applicable} brokers and drafts, on the page and the sensor")
     mark = len(control.dump().requests)
-    press(proxy, user, person, Form.CREATE_DRAFTS, Notice.UNCHANGED)
+    change_region(proxy, user, person, Form.ADD_REGION, Notice.UNCHANGED)
     time.sleep(2)
     sensor_shows(control, ERIKA_NAME, str(applicable), applicable)
     posts = [
@@ -443,14 +453,14 @@ def ae1_sensor_and_drafts(proxy: Proxy, control: smoke_core.Control, user: str) 
         for request in control.dump().since(mark)
         if request["method"] == "POST" and request["path"].endswith(entity_id)
     ]
-    check(not posts, f"{len(posts)} posts of the sensor after the second press")
-    ok("AE1: the second press changes nothing; the sensor is not posted again")
-    press(proxy, user, person, Form.DISCARD_DRAFTS, Notice.DISCARDED)
-    sensor_shows(control, ERIKA_NAME, str(applicable), 0)
-    ok("AE1: discarding sets drafts to 0")
-    press(proxy, user, person, Form.CREATE_DRAFTS, Notice.DRAFTED)
+    check(not posts, f"{len(posts)} posts of the sensor after adding the region again")
+    ok("AE1: adding the region again changes nothing; the sensor is not posted again")
+    change_region(proxy, user, person, Form.REMOVE_REGION, Notice.REMOVED)
+    sensor_shows(control, ERIKA_NAME, "0", 0)
+    ok("AE1: removing the region removes the drafts")
+    change_region(proxy, user, person, Form.ADD_REGION, Notice.ADDED)
     sensor_shows(control, ERIKA_NAME, str(applicable), applicable)
-    ok(f"AE1: pressing again makes drafts {applicable}")
+    ok(f"AE1: adding it again brings back {applicable} drafts")
 
 
 def ae2_deleted_person(proxy: Proxy, control: smoke_core.Control, user: str) -> None:

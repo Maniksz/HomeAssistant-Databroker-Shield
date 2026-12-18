@@ -324,8 +324,6 @@ class ParseNoticeTest(unittest.TestCase):
                 "busy",
                 "cooling",
                 "blocked",
-                "drafted",
-                "discarded",
             ],
         )
 
@@ -999,7 +997,7 @@ DRAFTS_HEADING = "Stand"
 
 
 def drafts_section(page: bytes) -> tuple[str, Parsed]:
-    """The status card's text, with the drafts and their buttons, and the page parsed."""
+    """The status card's text, with the counts and the draft lines, and the page parsed."""
     parsed = Parsed(page)
     (section,) = [
         element for element in parsed.by_tag("section") if element.text.startswith(DRAFTS_HEADING)
@@ -1008,82 +1006,54 @@ def drafts_section(page: bytes) -> tuple[str, Parsed]:
 
 
 def draft_forms(parsed: Parsed) -> list[str]:
+    """The forms posting to a drafts path; none since drafts follow their inputs."""
     return [form.attrs["action"] for form in parsed.forms if "drafts" in form.attrs["action"]]
 
 
+DRAFTS_FOLLOW = (
+    "Entwürfe folgen den Regionen der Person von selbst. Gesendet wird erst, wenn du sie freigibst."
+)
+
+
 class DraftsSectionTest(unittest.TestCase):
-    def test_without_drafts_it_shows_zero_the_hint_and_the_create_button_only(self) -> None:
+    def test_without_drafts_it_shows_zero_and_that_drafts_follow_without_any_form(self) -> None:
+        """Covers R27: the panel has no button to create or discard drafts."""
         text, parsed = drafts_section(person_page())
 
-        self.assertEqual(
-            text,
-            "Stand0 Regionen0 zutreffende Broker0 Entwürfe"
-            "Entwürfe werden noch nicht gesendet.Entwürfe anlegen",
-        )
-        self.assertEqual(draft_forms(parsed), ["create-drafts"])
-        form = parsed.form("create-drafts")
-        self.assertEqual(form.attrs["method"], "post")
-        self.assertEqual(form.value("person"), "7")
-        self.assertEqual(form.value("csrf"), TOKENS[Form.CREATE_DRAFTS])
-        (button,) = form.by_tag("button")
-        self.assertEqual((button.attrs, button.text), ({"class": "button"}, "Entwürfe anlegen"))
+        self.assertEqual(text, f"Stand0 Regionen0 zutreffende Broker0 Entwürfe{DRAFTS_FOLLOW}")
+        self.assertEqual(draft_forms(parsed), [])
+        self.assertEqual(parsed.by_class("card-actions"), [])
+        self.assertNotIn("create-drafts", list(Form))
+        self.assertNotIn("discard-drafts", list(Form))
 
-    def test_with_drafts_it_shows_their_count_and_the_discard_button(self) -> None:
+    def test_with_drafts_it_shows_their_count_and_no_form(self) -> None:
         text, parsed = drafts_section(person_page(drafts=231))
 
-        self.assertEqual(
-            text,
-            "Stand0 Regionen0 zutreffende Broker231 Entwürfe"
-            "Entwürfe werden noch nicht gesendet."
-            "Alle Entwürfe verwerfen"
-            "Entwürfe anlegen",
-        )
-        self.assertEqual(draft_forms(parsed), ["discard-drafts", "create-drafts"])
-        form = parsed.form("discard-drafts")
-        self.assertEqual(form.value("person"), "7")
-        self.assertEqual(form.value("csrf"), TOKENS[Form.DISCARD_DRAFTS])
-        (button,) = form.by_tag("button")
-        self.assertEqual(
-            (button.attrs, button.text), ({"class": "button danger"}, "Alle Entwürfe verwerfen")
-        )
+        self.assertEqual(text, f"Stand0 Regionen0 zutreffende Broker231 Entwürfe{DRAFTS_FOLLOW}")
+        self.assertEqual(draft_forms(parsed), [])
 
-    def test_nothing_to_draft_shows_why_instead_of_the_create_button(self) -> None:
+    def test_nothing_to_draft_shows_why(self) -> None:
         reasons = {
             NothingToDraft.NO_BROKER_LIST: (
                 "Regionen stehen nach der ersten erfolgreichen Synchronisierung der"
                 " Broker-Liste zur Wahl."
             ),
-            NothingToDraft.NO_REGION: (
-                "Wähle zuerst eine Region; dann lassen sich Entwürfe anlegen."
-            ),
+            NothingToDraft.NO_REGION: "Wähle eine Region; dann entstehen die Entwürfe von selbst.",
             NothingToDraft.OUTSIDE_FIRST_BUILDOUT: "noch keine Anträge (Erstausbau EU/USA)",
         }
         for reason, why in reasons.items():
-            with self.subTest(reason=reason):
-                text, parsed = drafts_section(person_page(nothing_to_draft=reason))
+            for drafts in (0, 3):
+                with self.subTest(reason=reason, drafts=drafts):
+                    page = person_page(drafts=drafts, nothing_to_draft=reason)
+                    text, parsed = drafts_section(page)
 
-                self.assertEqual(
-                    text,
-                    "Stand0 Regionen0 zutreffende Broker0 Entwürfe"
-                    f"Entwürfe werden noch nicht gesendet.{why}",
-                )
-                self.assertEqual(parsed.by_class("card-actions"), [])
-                self.assertEqual(draft_forms(parsed), [])
-                (shown,) = [e for e in parsed.by_class("empty") if e.text == why]
-                self.assertEqual(shown.tag, "p")
-
-    def test_drafts_left_after_the_reason_appeared_can_still_be_discarded(self) -> None:
-        reason = NothingToDraft.OUTSIDE_FIRST_BUILDOUT
-        text, parsed = drafts_section(person_page(drafts=3, nothing_to_draft=reason))
-
-        self.assertEqual(
-            text,
-            "Stand0 Regionen0 zutreffende Broker3 Entwürfe"
-            "Entwürfe werden noch nicht gesendet."
-            "noch keine Anträge (Erstausbau EU/USA)"
-            "Alle Entwürfe verwerfen",
-        )
-        self.assertEqual(draft_forms(parsed), ["discard-drafts"])
+                    self.assertEqual(
+                        text,
+                        f"Stand0 Regionen0 zutreffende Broker{drafts} Entwürfe{DRAFTS_FOLLOW}{why}",
+                    )
+                    self.assertEqual(parsed.by_class("card-actions"), [])
+                    (shown,) = [e for e in parsed.by_class("empty") if e.text == why]
+                    self.assertEqual(shown.tag, "p")
 
     def test_status_card_counts_regions_brokers_and_drafts_before_the_details(self) -> None:
         regions = (
@@ -1108,16 +1078,6 @@ class DraftsSectionTest(unittest.TestCase):
             " Regionen und Antrags-Entwürfen.",
             Parsed(person_page()).text,
         )
-
-    def test_draft_notices_are_worded(self) -> None:
-        cases = {
-            Notice.DRAFTED: "Entwürfe angelegt; nichts wurde gesendet.",
-            Notice.DISCARDED: "Alle Entwürfe verworfen.",
-        }
-        for notice, text in cases.items():
-            with self.subTest(notice=notice):
-                (shown,) = Parsed(person_page(notice=notice)).by_class("notice")
-                self.assertEqual(shown.text, text)
 
 
 class MailboxPageTest(unittest.TestCase):
@@ -1320,12 +1280,12 @@ def every_page() -> dict[str, bytes]:
         "person without places": person_page(
             places=(), nothing_to_draft=NothingToDraft.NO_BROKER_LIST
         ),
-        "person with drafts": person_page(drafts=12, notice=Notice.DRAFTED),
+        "person with drafts": person_page(drafts=12, notice=Notice.ADDED),
         "person with drafts outside the first build-out": person_page(
             drafts=2, nothing_to_draft=NothingToDraft.OUTSIDE_FIRST_BUILDOUT
         ),
         "person without region": person_page(
-            nothing_to_draft=NothingToDraft.NO_REGION, notice=Notice.DISCARDED
+            nothing_to_draft=NothingToDraft.NO_REGION, notice=Notice.REMOVED
         ),
         "mailbox": mailbox_page(last=LastCheck(outcome=Ok(roles=()), at=AT)),
         "mailbox cooling": mailbox_page(
@@ -1677,11 +1637,6 @@ class OutlineTest(unittest.TestCase):
                 *stat * 3,
                 "p.hint",
                 "p.empty",
-                "div.card-actions",
-                "form",
-                "input",
-                "input",
-                "button.button.danger",
                 "div.columns",
                 "section.card",
                 "h2",

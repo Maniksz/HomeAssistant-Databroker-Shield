@@ -36,7 +36,7 @@ from databroker_shield.ha_publisher import Publisher, PublisherThread
 from databroker_shield.ha_state import WORK_MAILBOX_ENTITY, desired_states, next_cycle
 from databroker_shield.ha_store import read_snapshot
 from databroker_shield.matching import FolderRole, MatchKind
-from databroker_shield.requests import create_owned_drafts
+from databroker_shield.requests import Derived, derive_drafts
 from databroker_shield.scan import ScanResult
 from databroker_shield.service import CycleReport, ScanNotRun, StepFailed
 from databroker_shield.settings import NotifyEntity
@@ -49,7 +49,9 @@ OWNER = "sentinel-user-a"
 NOTIFY = NotifyEntity(entity_id="notify.mobile_app_example_phone")
 STALE = "sensor.databroker_shield_person_0123456789ab"
 OTHER = "sensor.other_thing"
-CYCLE = CycleReport(started=NOW, sync=StepFailed("sync"), scan=ScanResult(counts={}, rows=()))
+CYCLE = CycleReport(
+    started=NOW, sync=StepFailed("sync"), drafts=Derived(), scan=ScanResult(counts={}, rows=())
+)
 DOWN_LINE = "ha: Home Assistant does not answer (unavailable HTTP 502); sensors follow when it does"
 AGAIN_LINE = "ha: Home Assistant answers again"
 MISSING_LINE = "ha: notify entity not found or unavailable; notifications wait"
@@ -183,9 +185,9 @@ class PublisherTestCase(unittest.TestCase):
             (key,) = conn.execute("SELECT ha_key FROM person WHERE id = ?", (person_id,)).fetchone()
         return f"sensor.databroker_shield_person_{key}"
 
-    def press(self, person_id: int) -> int:
+    def derive(self, person_id: int) -> int:
         with self.database() as conn:
-            return create_owned_drafts(conn, self.owner, person_id, now=NOW)
+            return derive_drafts(conn, now=NOW, person_id=person_id).added
 
     def observe(self, *broker_keys: str) -> None:
         with self.database() as conn, store.transaction(conn):
@@ -310,14 +312,14 @@ class FirstPassTest(PublisherTestCase):
 
 
 class DirtyPassTest(PublisherTestCase):
-    def test_dirty_pass_after_a_draft_press_posts_only_the_changed_person_sensor(self) -> None:
+    def test_dirty_pass_after_a_derivation_posts_only_the_changed_person_sensor(self) -> None:
         """Covers AE1 for eu only, where every broker has one law: drafts equal the state."""
         max_id = self.add_person("Max Muster", "eu")
         self.publisher.run_pass()
         self.core.take_calls()
         self.assertEqual(self.core.bodies[self.entity(self.erika)]["attributes"]["drafts"], 0)
 
-        drafted = self.press(self.erika)
+        drafted = self.derive(self.erika)
         self.publisher.changed()
         self.publisher.run_pass()
 
@@ -330,14 +332,14 @@ class DirtyPassTest(PublisherTestCase):
         self.assertEqual(self.core.shield_bodies(), self.expected())
 
     def test_person_sensor_counts_at_the_publishers_clock(self) -> None:
-        """A date-gated law counts at the instant the clock gives, as a press would draft."""
+        """A date-gated law counts at the instant the clock gives, as the derivation drafts."""
         with self.database() as conn:
             conn.execute(
                 "UPDATE upstream_record SET fields = json_set(fields, '$.law', 'dpdp')"
                 " WHERE kind = 'place' AND key = 'eu'"
             )
 
-        drafted = self.press(self.erika)
+        drafted = self.derive(self.erika)
 
         self.publisher.run_pass()
 
@@ -348,7 +350,7 @@ class DirtyPassTest(PublisherTestCase):
 
     def test_a_panel_write_and_a_cycle_between_two_passes_are_both_read(self) -> None:
         self.publisher.run_pass()
-        drafted = self.press(self.erika)
+        drafted = self.derive(self.erika)
 
         self.publisher.changed()
         self.publisher.cycle_done(CYCLE)
@@ -434,7 +436,9 @@ class DirtyPassTest(PublisherTestCase):
     def test_a_later_cycle_keeps_a_finished_scan_from_an_earlier_one(self) -> None:
         self.observe("ca-1000")
         self.cycle_done()
-        later = CycleReport(started=NOW, sync=StepFailed("sync"), scan=ScanNotRun.NO_SYNC)
+        later = CycleReport(
+            started=NOW, sync=StepFailed("sync"), drafts=Derived(), scan=ScanNotRun.NO_SYNC
+        )
         self.cycle = next_cycle(self.cycle, later)
         self.publisher.cycle_done(later)
 
@@ -859,7 +863,7 @@ class EntityFailureTest(PublisherTestCase):
         del self.core.failing[("post", erika)]
         self.publisher.run_pass()
 
-        self.press(self.erika)
+        self.derive(self.erika)
         self.core.failing[("post", erika)] = Rejected(status=400)
         self.publisher.changed()
         self.publisher.run_pass()
@@ -901,7 +905,7 @@ class EntityFailureTest(PublisherTestCase):
         """Core still holds the older state with the name; the delete must reach it."""
         self.publisher.run_pass()
         erika = self.entity(self.erika)
-        self.press(self.erika)
+        self.derive(self.erika)
         self.core.failing[("post", erika)] = Rejected(status=400)
         self.publisher.changed()
         self.publisher.run_pass()

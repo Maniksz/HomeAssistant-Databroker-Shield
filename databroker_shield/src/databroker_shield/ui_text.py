@@ -30,8 +30,6 @@ class Notice(StrEnum):
     BUSY = "busy"
     COOLING = "cooling"
     BLOCKED = "blocked"
-    DRAFTED = "drafted"
-    DISCARDED = "discarded"
 
 
 class Banner(StrEnum):
@@ -100,8 +98,6 @@ NOTICES: Mapping[Notice, str] = {
         "Der letzte Test ist weniger als 60 Sekunden her. Bitte warte kurz und teste erneut."
     ),
     Notice.BLOCKED: "Kein weiterer Test bis zum Neustart der App.",
-    Notice.DRAFTED: "Entwürfe angelegt; nichts wurde gesendet.",
-    Notice.DISCARDED: "Alle Entwürfe verworfen.",
 }
 
 BANNERS: Mapping[Banner, str] = {
@@ -190,16 +186,16 @@ STATUS_HEADING = "Stand"
 STAT_REGIONS = "Regionen"
 STAT_BROKERS = "zutreffende Broker"
 STAT_DRAFTS = "Entwürfe"
-DRAFTS_NOT_SENT = "Entwürfe werden noch nicht gesendet."
-CREATE_DRAFTS_BUTTON = "Entwürfe anlegen"
-DISCARD_DRAFTS_BUTTON = "Alle Entwürfe verwerfen"
-NO_REGION_FOR_DRAFTS = "Wähle zuerst eine Region; dann lassen sich Entwürfe anlegen."
+DRAFTS_FOLLOW_REGIONS = (
+    "Entwürfe folgen den Regionen der Person von selbst. Gesendet wird erst, wenn du sie freigibst."
+)
+NO_REGION_FOR_DRAFTS = "Wähle eine Region; dann entstehen die Entwürfe von selbst."
 NOTHING_TO_DRAFT: Mapping[NothingToDraft, str] = {
     NothingToDraft.NO_BROKER_LIST: REGIONS_AFTER_SYNC,
     NothingToDraft.NO_REGION: NO_REGION_FOR_DRAFTS,
     NothingToDraft.OUTSIDE_FIRST_BUILDOUT: NO_REQUESTS_YET,
 }
-"""Why a press can draft nothing; shown instead of the create button."""
+"""Why the person gets no draft now; shown below the counts."""
 
 
 DELETE_PERSON_HEADING = "Person löschen"

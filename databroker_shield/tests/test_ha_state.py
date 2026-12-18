@@ -28,6 +28,7 @@ from databroker_shield.ha_state import (
     next_cycle,
 )
 from databroker_shield.matching import FolderRole
+from databroker_shield.requests import Derived
 from databroker_shield.service import CycleReport, ScanNotRun, StepFailed, SyncDone
 from databroker_shield.sync import Totals
 
@@ -60,7 +61,7 @@ def _snapshot(*persons: PersonFacts, work: int | None = 2, cycle=DONE) -> Snapsh
 
 
 def _report(sync, scanned) -> CycleReport:
-    return CycleReport(started=STARTED, sync=sync, scan=scanned)
+    return CycleReport(started=STARTED, sync=sync, drafts=Derived(), scan=scanned)
 
 
 class PersonSensorTest(unittest.TestCase):
@@ -246,7 +247,8 @@ class NextCycleTest(unittest.TestCase):
         first = next_cycle(None, _report(SYNC_DONE, SCAN_DONE))
         later = STARTED + timedelta(hours=6)
 
-        second = next_cycle(first, CycleReport(started=later, sync=SECRET_LINE, scan=SECRET_LINE))
+        failed = CycleReport(started=later, sync=SECRET_LINE, drafts=SECRET_LINE, scan=SECRET_LINE)
+        second = next_cycle(first, failed)
 
         self.assertEqual(
             second,
@@ -277,10 +279,10 @@ class DiffTest(unittest.TestCase):
         self.assertEqual(diff(desired_states(_snapshot(ERIKA, MAX)), self.sent), Changes((), ()))
 
     def test_a_changed_draft_count_posts_only_that_sensor(self) -> None:
-        pressed = PersonFacts(
+        drafted = PersonFacts(
             ha_key=ERIKA.ha_key, name=ERIKA.name, regions=2, applicable=42, drafts=42
         )
-        desired = desired_states(_snapshot(pressed, MAX))
+        desired = desired_states(_snapshot(drafted, MAX))
 
         self.assertEqual(
             diff(desired, self.sent),

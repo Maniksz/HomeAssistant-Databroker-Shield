@@ -2,7 +2,8 @@
 
 Thin I/O around the pure core: ``ui_forms`` parses a submission, the owned
 functions of ``people`` and ``requests`` read and write, ``ui_pages`` renders.
-Each submission carried out calls ``on_change`` once. A connection
+After each person-scoped write the person's drafts are derived again. Each
+submission carried out calls ``on_change`` once. A connection
 from any peer but the trusted one is closed before a handler thread starts
 and before a byte is sent. Every answer, the stdlib's own refusals included,
 is one of the shell's pages with the policy headers; nothing is logged per
@@ -48,10 +49,8 @@ from databroker_shield.ui_forms import (
     AddRegion,
     BadForm,
     Command,
-    CreateDrafts,
     DeleteIdentity,
     DeletePerson,
-    DiscardDrafts,
     Field,
     FieldError,
     Form,
@@ -117,7 +116,7 @@ class Panel:
     on_change: Callable[[], None] = _nothing
     """Called once after each submission carried out, before its redirect is sent.
 
-    Also when it changed nothing, such as a second press; never after a refused,
+    Also when it changed nothing, such as a region added twice; never after a refused,
     forbidden, not-found or failed submission, a connection test or a page view.
     """
 
@@ -307,8 +306,9 @@ def _submit(
     if isinstance(command, FormErrors):
         page = _form_page(conn, panel, user, command.person_id, refill=command)
         return Answer(status=HTTPStatus.BAD_REQUEST, body=page)
+    now = panel.clock()
     try:
-        location = _execute(conn, user, command, panel.clock())
+        location, person_id = _execute(conn, user, command, now)
     except people.LastCurrentEmail:
         page = _form_page(conn, panel, user, command.person_id, banner=Banner.LAST_CURRENT_EMAIL)
         return Answer(status=HTTPStatus.BAD_REQUEST, body=page)
@@ -333,55 +333,58 @@ def _submit(
         )
         page = _form_page(conn, panel, user, refill.person_id, refill=refill, banner=Banner.BUSY)
         return Answer(status=HTTPStatus.SERVICE_UNAVAILABLE, body=page)
+    if person_id is not None:
+        _derive_after_write(conn, person_id, now)
     panel.on_change()
     return _redirect(location)
 
 
-def _execute(conn: sqlite3.Connection, user: HaUser, command: Command, now: datetime) -> str:
-    """Carry out one owned write; return the relative URL to show next."""
+def _execute(
+    conn: sqlite3.Connection, user: HaUser, command: Command, now: datetime
+) -> tuple[str, int | None]:
+    """Carry out one owned write; return the relative URL to show next and whose drafts follow.
+
+    The person is None after the person was deleted: there is nobody to derive for.
+    """
     match command:
         case AddPerson(name=name, email=email):
             person_id = people.add_owned_person(conn, user, name, email, now=now)
-            return _person_url(person_id, Notice.ADDED)
+            return _person_url(person_id, Notice.ADDED), person_id
         case AddIdentity(person_id=person_id, value=value, status=status):
             created = people.add_owned_identity(conn, user, person_id, value, status, now=now)
-            return _person_url(person_id, _added(created))
+            return _person_url(person_id, _added(created)), person_id
         case SetIdentityStatus(person_id=person_id, identity_id=identity_id, status=status):
             people.set_owned_identity_status(conn, user, identity_id, status)
-            return _person_url(person_id, Notice.SAVED)
+            return _person_url(person_id, Notice.SAVED), person_id
         case DeleteIdentity(person_id=person_id, identity_id=identity_id):
             people.delete_owned_identity(conn, user, identity_id)
-            return _person_url(person_id, Notice.DELETED)
+            return _person_url(person_id, Notice.DELETED), person_id
         case AddRegion(person_id=person_id, region=region):
             created = people.add_owned_region(conn, user, person_id, region, now=now)
-            return _person_url(person_id, _added(created))
+            return _person_url(person_id, _added(created)), person_id
         case RemoveRegion(person_id=person_id, region=region):
             people.remove_owned_region(conn, user, person_id, region)
-            return _person_url(person_id, Notice.REMOVED)
+            return _person_url(person_id, Notice.REMOVED), person_id
         case DeletePerson(person_id=person_id):
             people.delete_owned_person(conn, user, person_id)
-            return f"./?done={Notice.DELETED}"
-        case CreateDrafts(person_id=person_id):
-            created = requests.create_owned_drafts(conn, user, person_id, now=now)
-            return _drafted_url(person_id, created)
-        case DiscardDrafts(person_id=person_id):
-            requests.discard_owned_drafts(conn, user, person_id)
-            return _person_url(person_id, Notice.DISCARDED)
+            return f"./?done={Notice.DELETED}", None
+
+
+def _derive_after_write(conn: sqlite3.Connection, person_id: int, now: datetime) -> None:
+    """Derive the person's drafts once their write committed (KTD15).
+
+    A busy database does not fail the answer: the write stands, and the next
+    derivation, at the latest the next cycle's, catches up.
+    """
+    try:
+        requests.derive_drafts(conn, now=now, person_id=person_id)
+    except sqlite3.OperationalError as error:
+        if not _is_busy(error):
+            raise
 
 
 def _added(created: bool) -> Notice:
     return Notice.ADDED if created else Notice.UNCHANGED
-
-
-def _drafted_url(person_id: int, created: int | NothingToDraft) -> str:
-    match created:
-        case NothingToDraft():
-            # A page older than the reason; the page itself says why, so no notice.
-            return f"person?id={person_id}"
-        case 0:
-            return _person_url(person_id, Notice.UNCHANGED)
-        case _:
-            return _person_url(person_id, Notice.DRAFTED)
 
 
 def _person_url(person_id: int, notice: Notice) -> str:

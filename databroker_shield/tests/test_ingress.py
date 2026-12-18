@@ -19,8 +19,9 @@ import urllib.parse
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest import mock
 
-from databroker_shield import ingress, people, store, ui_pages, ui_text
+from databroker_shield import ingress, people, requests, store, ui_pages, ui_text
 from databroker_shield.applicability import applicable_entries
 from databroker_shield.people import HaUser
 from databroker_shield.settings import MailboxSettings, Secret
@@ -320,7 +321,6 @@ class IsolationTest(PanelTestCase):
         person = str(self.add_person())
         (identity,) = map(str, self.identity_ids(int(person)))
         self.assertEqual(self.post(Form.ADD_REGION, {"person": person, "region": "eu"}).status, 303)
-        self.assertEqual(self.post(Form.CREATE_DRAFTS, {"person": person}).status, 303)
         self.assertGreater(self.drafts(), 0)
         before = self.dump()
 
@@ -353,12 +353,6 @@ class IsolationTest(PanelTestCase):
                 "delete-unconfirmed": lambda: self.post(
                     Form.DELETE_PERSON, {"person": person_id}, USER_B
                 ),
-                Form.CREATE_DRAFTS: lambda: self.post(
-                    Form.CREATE_DRAFTS, {"person": person_id}, USER_B
-                ),
-                Form.DISCARD_DRAFTS: lambda: self.post(
-                    Form.DISCARD_DRAFTS, {"person": person_id}, USER_B
-                ),
             }
 
         foreign = requests(person, identity)
@@ -372,63 +366,156 @@ class IsolationTest(PanelTestCase):
 
 
 class DraftsTest(PanelTestCase):
-    def eu_person(self) -> str:
-        self.sync()
-        person = str(self.add_person())
-        self.assertEqual(self.post(Form.ADD_REGION, {"person": person, "region": "eu"}).status, 303)
+    def eu_person(self, user: str = USER_A, name: str = "Erika Muster") -> str:
+        person = str(self.add_person(user, name))
+        reply = self.post(Form.ADD_REGION, {"person": person, "region": "eu"}, user)
+        self.assertEqual(reply.status, 303)
         return person
 
-    def test_two_presses_draft_every_applicable_broker_once(self) -> None:
-        """Covers AE1, R8, R10, R11.
+    def rows(self, person: str) -> list[tuple]:
+        return self.query("SELECT * FROM request WHERE person_id = ? ORDER BY id", (int(person),))
 
-        A press drafts one request per applicable broker and law, so the count is
-        the sum of the laws over the applicable brokers; in ``eu`` alone every
-        broker has exactly one law (GDPR), so it equals the number of brokers.
+    def test_adding_eu_leaves_one_draft_per_applicable_broker_with_no_other_form(self) -> None:
+        """Covers R12, R27 and AE1.
+
+        In ``eu`` alone every broker has exactly one law (GDPR), so the number of
+        drafts equals the number of applicable brokers.
         """
-        person = self.eu_person()
+        self.sync()
+        person = str(self.add_person())
+        self.assertEqual(self.shown_drafts(person)[0], 0)
         with contextlib.closing(store.connect(self.db)) as conn:
             brokers = applicable_entries(["eu"], store.load_current(conn), NOW).brokers
         expected = sum(len(entry.bases) for entry in brokers)
         self.assertEqual(expected, len(brokers))
         self.assertGreater(expected, 0)
-        self.assertEqual(self.shown_drafts(person)[0], 0)
-        brokers_shown = self.shown_drafts(person)[1]
-        self.assertIn(f"{len(brokers)} zutreffende Broker", brokers_shown)
 
-        first = self.post(Form.CREATE_DRAFTS, {"person": person})
+        reply = self.post(Form.ADD_REGION, {"person": person, "region": "eu"})
 
         self.assertEqual(
-            (first.status, first.header("Location")), (303, f"person?id={person}&done=drafted")
+            (reply.status, reply.header("Location")), (303, f"person?id={person}&done=added")
         )
         count, text, forms = self.shown_drafts(person)
-        self.assertEqual(count, expected)
-        self.assertIn(ui_text.DRAFTS_NOT_SENT, text)
-        self.assertEqual(forms, [Form.DISCARD_DRAFTS, Form.CREATE_DRAFTS])
+        self.assertEqual((count, forms), (expected, []))
+        self.assertIn(f"{len(brokers)} zutreffende Broker", text)
+        self.assertIn(ui_text.DRAFTS_FOLLOW_REGIONS, text)
         self.assertEqual(self.drafts(), expected)
-        drafted = self.get(f"/{first.header('Location')}")
-        (notice,) = Parsed(drafted.body).by_class("notice")
-        self.assertEqual(notice.text, ui_text.NOTICES[Notice.DRAFTED])
-
-        second = self.post(Form.CREATE_DRAFTS, {"person": person})
-
         self.assertEqual(
-            (second.status, second.header("Location")), (303, f"person?id={person}&done=unchanged")
+            self.query("SELECT DISTINCT law, status FROM request"), [("gdpr", "draft")]
         )
-        self.assertEqual(self.shown_drafts(person)[0], expected)
-        self.assertEqual(self.drafts(), expected)
 
-    def test_discard_removes_the_drafts_and_the_discard_button(self) -> None:
+    def test_removing_eu_deletes_the_drafts_at_once(self) -> None:
+        """Covers AE9."""
+        self.sync()
         person = self.eu_person()
-        self.assertEqual(self.post(Form.CREATE_DRAFTS, {"person": person}).status, 303)
+        self.assertGreater(self.drafts(), 0)
 
-        reply = self.post(Form.DISCARD_DRAFTS, {"person": person})
+        reply = self.post(Form.REMOVE_REGION, {"person": person, "region": "eu"})
+
+        self.assertEqual(reply.status, 303)
+        count, text, forms = self.shown_drafts(person)
+        self.assertEqual((count, forms), (0, []))
+        self.assertTrue(text.endswith(ui_text.NO_REGION_FOR_DRAFTS), text)
+        self.assertEqual(self.drafts(), 0)
+
+    def test_a_region_change_for_one_person_leaves_every_other_person_as_they_were(self) -> None:
+        self.sync()
+        erika = self.eu_person()
+        other = self.eu_person(USER_B, "Max Muster")
+        before = self.rows(other)
+        self.assertGreater(len(before), 0)
+
+        for form, region in ((Form.ADD_REGION, "california"), (Form.REMOVE_REGION, "eu")):
+            reply = self.post(form, {"person": erika, "region": region})
+            self.assertEqual(reply.status, 303)
+
+        self.assertEqual(self.rows(other), before)
+        self.assertEqual({row[3] for row in self.rows(erika)}, {"ccpa"})
+
+    def test_every_person_scoped_write_derives_for_its_person_afterwards(self) -> None:
+        """Covers R27: the derivation follows each write; deleting the person needs none."""
+        self.sync()
+        with mock.patch.object(requests, "derive_drafts", wraps=requests.derive_drafts) as spy:
+            person = str(self.add_person())
+            (first,) = self.identity_ids(int(person))
+            email = {"kind": "email", "status": "current", "email": "e2@example.org"}
+            pair = {"person": person, "identity": str(first)}
+            writes = [
+                (Form.ADD_IDENTITY, {"person": person} | email),
+                (Form.SET_IDENTITY_STATUS, pair | {"status": "former"}),
+                (Form.DELETE_IDENTITY, pair),
+                (Form.ADD_REGION, {"person": person, "region": "eu"}),
+                (Form.REMOVE_REGION, {"person": person, "region": "eu"}),
+            ]
+            for form, fields in writes:
+                with self.subTest(form=form):
+                    self.assertEqual(self.post(form, fields).status, 303)
+            self.assertEqual(
+                self.post(Form.DELETE_PERSON, {"person": person, "confirm": "yes"}).status, 303
+            )
 
         self.assertEqual(
-            (reply.status, reply.header("Location")), (303, f"person?id={person}&done=discarded")
+            [call.kwargs["person_id"] for call in spy.call_args_list], [int(person)] * 6
         )
-        count, _, forms = self.shown_drafts(person)
-        self.assertEqual((count, forms), (0, [Form.CREATE_DRAFTS]))
-        self.assertEqual(self.drafts(), 0)
+        self.assertEqual({call.kwargs["now"] for call in spy.call_args_list}, {NOW})
+
+    def test_a_busy_database_during_the_derivation_still_answers_the_write(self) -> None:
+        """The write stands; the next derivation catches up."""
+        calls: list[None] = []
+        self.start(
+            on_change=lambda: calls.append(None),
+            open_database=lambda: _quick(store.connect(self.db)),
+        )
+        self.sync()
+        person = str(self.add_person())
+        derive = requests.derive_drafts
+
+        def locked(conn: sqlite3.Connection, **kwargs) -> requests.Derived:
+            with contextlib.closing(store.connect(self.db)) as holder:
+                holder.execute("BEGIN IMMEDIATE")
+                try:
+                    return derive(conn, **kwargs)
+                finally:
+                    holder.execute("ROLLBACK")
+
+        with mock.patch.object(requests, "derive_drafts", locked):
+            reply = self.post(Form.ADD_REGION, {"person": person, "region": "eu"})
+
+        self.assertEqual(
+            (reply.status, reply.header("Location")), (303, f"person?id={person}&done=added")
+        )
+        self.assertEqual(self.query("SELECT code FROM person_region"), [("eu",)])
+        self.assertEqual((self.drafts(), len(calls)), (0, 2))
+        self.assertEqual(self.err.getvalue(), "")
+        self.assertEqual(
+            self.post(Form.ADD_REGION, {"person": person, "region": "california"}).status, 303
+        )
+        self.assertEqual(
+            {law for (law,) in self.query("SELECT DISTINCT law FROM request")}, {"gdpr", "ccpa"}
+        )
+
+    def test_the_draft_forms_are_gone_and_answer_like_an_unknown_form(self) -> None:
+        """Covers R27: no form creates or discards drafts any more."""
+        self.sync()
+        person = self.eu_person()
+        before = self.dump()
+
+        def post(path: str) -> Reply:
+            token = mint_token(KEY, HaUser(id=USER_A), path)
+            body = urllib.parse.urlencode({"csrf": token, "person": person}).encode()
+            headers = [
+                ("X-Remote-User-Id", USER_A),
+                ("Content-Type", FORM_TYPE),
+                ("Content-Length", str(len(body))),
+            ]
+            return self.request("POST", f"/{path}", headers, body)
+
+        unknown = post("no-such-form")
+        self.assert_fixed(unknown, 404, FixedPage.NOT_FOUND)
+        for path in ("create-drafts", "discard-drafts"):
+            with self.subTest(path):
+                self.assertEqual(post(path), unknown)
+        self.assertEqual(self.dump(), before)
 
     def test_a_region_without_requests_is_refused_at_the_picker(self) -> None:
         self.sync()
@@ -440,7 +527,7 @@ class DraftsTest(PanelTestCase):
         self.assertIn("Diese Region steht nicht zur Wahl.", reply.body.decode())
         self.assertEqual(self.query("SELECT code FROM person_region"), [])
 
-    def test_page_says_why_nothing_can_be_drafted_and_a_press_writes_nothing(self) -> None:
+    def test_page_says_why_nothing_can_be_drafted(self) -> None:
         unsynced = str(self.add_person(name="Before Sync"))
         before_sync = self.shown_drafts(unsynced)
         self.sync()
@@ -458,40 +545,7 @@ class DraftsTest(PanelTestCase):
             with self.subTest(name):
                 self.assertEqual((count, forms), (0, []))
                 self.assertTrue(text.endswith(why), text)
-
-        for person in (no_region, uk_only):
-            with self.subTest(press=person):
-                reply = self.post(Form.CREATE_DRAFTS, {"person": person})
-                self.assertEqual(
-                    (reply.status, reply.header("Location")), (303, f"person?id={person}")
-                )
         self.assertEqual(self.drafts(), 0)
-
-    def test_drafts_left_after_the_region_went_can_still_be_discarded(self) -> None:
-        person = self.eu_person()
-        self.assertEqual(self.post(Form.CREATE_DRAFTS, {"person": person}).status, 303)
-        drafted = self.drafts()
-        self.assertEqual(
-            self.post(Form.REMOVE_REGION, {"person": person, "region": "eu"}).status, 303
-        )
-
-        count, text, forms = self.shown_drafts(person)
-
-        self.assertEqual((count, forms), (drafted, [Form.DISCARD_DRAFTS]))
-        self.assertTrue(text.endswith(ui_text.NO_REGION_FOR_DRAFTS + ui_text.DISCARD_DRAFTS_BUTTON))
-
-    def test_missing_or_another_forms_token_gets_the_fixed_forbidden_page(self) -> None:
-        person = self.eu_person()
-        self.assertEqual(self.post(Form.CREATE_DRAFTS, {"person": person}).status, 303)
-        before = self.dump()
-        other = {Form.CREATE_DRAFTS: Form.DISCARD_DRAFTS, Form.DISCARD_DRAFTS: Form.CREATE_DRAFTS}
-        for form, foreign in other.items():
-            tokens = {"missing": None, "other form": mint_token(KEY, HaUser(id=USER_A), foreign)}
-            for name, token in tokens.items():
-                with self.subTest(form=form, token=name):
-                    reply = self.post(form, {"person": person}, token=token)
-                    self.assert_fixed(reply, 403, FixedPage.FORBIDDEN)
-        self.assertEqual(self.dump(), before)
 
 
 class OnChangeTest(PanelTestCase):
@@ -511,11 +565,8 @@ class OnChangeTest(PanelTestCase):
             (Form.ADD_IDENTITY, email),
             (Form.ADD_IDENTITY, email),
             (Form.ADD_REGION, {"person": person, "region": "eu"}),
-            (Form.CREATE_DRAFTS, {"person": person}),
-            (Form.CREATE_DRAFTS, {"person": person}),
-            (Form.DISCARD_DRAFTS, {"person": person}),
+            (Form.ADD_REGION, {"person": person, "region": "eu"}),
             (Form.REMOVE_REGION, {"person": person, "region": "eu"}),
-            (Form.CREATE_DRAFTS, {"person": person}),
             (Form.SET_IDENTITY_STATUS, pair | {"status": "former"}),
             (Form.DELETE_IDENTITY, pair),
         ]
@@ -528,22 +579,25 @@ class OnChangeTest(PanelTestCase):
         holder = store.connect(self.db)
         self.addCleanup(holder.close)
         holder.execute("BEGIN IMMEDIATE")
-        busy = self.post(Form.CREATE_DRAFTS, {"person": person})
+        busy = self.post(Form.ADD_REGION, {"person": person, "region": "eu"})
         holder.execute("ROLLBACK")
         only = str(self.identity_ids(int(person))[0])
+        region = {"person": person, "region": "eu"}
         refused = {
             "busy": lambda: busy,
-            "missing token": lambda: self.post(Form.CREATE_DRAFTS, {"person": person}, token=None),
+            "missing token": lambda: self.post(Form.ADD_REGION, region, token=None),
             "cross-site": lambda: self.post(
-                Form.DISCARD_DRAFTS, {"person": person}, headers=[("Sec-Fetch-Site", "cross-site")]
+                Form.ADD_REGION, region, headers=[("Sec-Fetch-Site", "cross-site")]
             ),
-            "foreign person": lambda: self.post(Form.CREATE_DRAFTS, {"person": person}, USER_B),
-            "missing person": lambda: self.post(Form.DISCARD_DRAFTS, {"person": MISSING}),
+            "foreign person": lambda: self.post(Form.ADD_REGION, region, USER_B),
+            "missing person": lambda: self.post(
+                Form.ADD_REGION, {"person": MISSING, "region": "eu"}
+            ),
             "field error": lambda: self.post(Form.ADD_PERSON, {"name": "", "email": "x"}),
             "last current mail": lambda: self.post(
                 Form.DELETE_IDENTITY, {"person": person, "identity": only}
             ),
-            "bad form": lambda: self.post(Form.CREATE_DRAFTS, {"person": "0"}),
+            "bad form": lambda: self.post(Form.ADD_REGION, {"person": "0", "region": "eu"}),
             "mailbox test": lambda: self.post(Form.MAILBOX_TEST, {}),
             "view": lambda: self.get(f"/person?id={person}"),
         }
@@ -885,6 +939,19 @@ class ErrorTest(PanelTestCase):
         self.assert_fixed(reply, 500, FixedPage.ERROR)
         self.assertEqual(self.err.getvalue(), "ui: unexpected OperationalError\n")
 
+    def test_database_error_other_than_busy_in_the_derivation_is_unexpected(self) -> None:
+        """Only a busy database is let pass after a write; any other error is unexpected."""
+        self.sync()
+        person = str(self.add_person())
+        failing = mock.Mock(side_effect=sqlite3.OperationalError("disk I/O error"))
+
+        with mock.patch.object(requests, "derive_drafts", failing):
+            reply = self.post(Form.ADD_REGION, {"person": person, "region": "eu"})
+
+        self.assert_fixed(reply, 500, FixedPage.ERROR)
+        self.assertEqual(self.err.getvalue(), "ui: unexpected OperationalError\n")
+        self.assertEqual(failing.call_count, 1)
+
     def test_database_error_without_an_sqlite_code_is_unexpected(self) -> None:
         """Not every OperationalError carries ``sqlite_errorcode``; one built in Python lacks it."""
 
@@ -1056,8 +1123,7 @@ class WalTest(PanelTestCase):
             Form.ADD_IDENTITY: {"person": person, "kind": "email", "status": "former"}
             | {"email": "old@example.org"},
             Form.ADD_REGION: {"person": person, "region": "eu"},
-            Form.CREATE_DRAFTS: {"person": person},
-            Form.DISCARD_DRAFTS: {"person": person},
+            Form.REMOVE_REGION: {"person": person, "region": "eu"},
             Form.DELETE_PERSON: {"person": person, "confirm": "yes"},
         }
         for form, fields in writes.items():

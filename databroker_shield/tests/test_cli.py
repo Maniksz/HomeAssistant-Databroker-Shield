@@ -17,8 +17,9 @@ import unittest
 import urllib.parse
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest import mock
 
-from databroker_shield import __version__, people, store, ui_text
+from databroker_shield import __version__, people, requests, store, ui_text
 from databroker_shield.card_install import NO_TOKEN_LINE as CARD_NO_TOKEN_LINE
 from databroker_shield.card_install import THREAD_NAME as CARD_THREAD
 from databroker_shield.card_resource import DATA_HEADER, OWN_PREFIX
@@ -355,6 +356,54 @@ class RegionCommandTest(CliTestCase):
         self.assertIn(
             "1  Test Person\n    no HA user\n    no legal region: gets no requests\n", after
         )
+
+    def drafts(self, person_id: int) -> list[str]:
+        with contextlib.closing(sqlite3.connect(self.db)) as conn:
+            rows = conn.execute(
+                "SELECT broker_key FROM request WHERE person_id = ? AND status = 'draft'",
+                (person_id,),
+            )
+            return sorted(key for (key,) in rows)
+
+    def eu_brokers(self) -> list[str]:
+        with contextlib.closing(store.connect(self.db)) as conn:
+            regions = (people.PersonRegion(code="eu", listed=True, first_buildout=True),)
+            entries = requests.applicable_brokers(regions, store.load_current(conn), NOW)
+        return sorted(entry.key for entry in entries)
+
+    def test_region_add_and_remove_leave_the_persons_drafts_derived(self) -> None:
+        """Covers R27 for the command line."""
+        self.sync("new")
+        self.run_cli("person", "add", "Test Person")
+        self.run_cli("person", "add", "Other Person")
+
+        self.run_cli("region", "add", "1", "eu")
+        added = self.drafts(1)
+        self.run_cli("region", "remove", "1", "eu")
+
+        self.assertEqual(added, self.eu_brokers())
+        self.assertGreater(len(added), 0)
+        self.assertEqual((self.drafts(1), self.drafts(2)), ([], []))
+
+    def test_sync_derives_every_persons_drafts(self) -> None:
+        """Covers R27: brokers added upstream gain drafts, removed ones lose them."""
+        self.sync("old")
+        self.run_cli("person", "add", "Test Person")
+        self.run_cli("region", "add", "1", "eu")
+        old = self.drafts(1)
+
+        code, _, _ = self.sync("new")
+
+        self.assertEqual(code, 0)
+        self.assertEqual(self.drafts(1), self.eu_brokers())
+        self.assertNotEqual(self.drafts(1), old)
+
+    def test_person_add_derives_for_the_new_person(self) -> None:
+        self.sync("new")
+        with mock.patch.object(requests, "derive_drafts", wraps=requests.derive_drafts) as spy:
+            self.run_cli("person", "add", "Test Person")
+
+        self.assertEqual([call.kwargs["person_id"] for call in spy.call_args_list], [1])
 
     def test_region_add_before_sync_exits_1(self) -> None:
         self.run_cli("person", "add", "Test Person")

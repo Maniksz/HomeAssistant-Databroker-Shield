@@ -32,6 +32,7 @@ from databroker_shield import (
     ingress,
     people,
     report,
+    requests,
     scan,
     service,
     store,
@@ -339,6 +340,7 @@ def _sync(args: argparse.Namespace, conn: sqlite3.Connection, env: _Env) -> int:
     print(report.totals_line(result.totals), file=env.out)
     for orphan in result.orphaned:
         print(report.shown(report.orphan_line(orphan)), file=env.err)
+    requests.derive_drafts(conn, now=env.clock())
     return 0
 
 
@@ -358,6 +360,7 @@ def _change_line(change: Change) -> str:
 def _person_add(args: argparse.Namespace, conn: sqlite3.Connection, env: _Env) -> int:
     person_id = people.add_person(conn, args.name, now=env.clock())
     print(f"Added person {person_id}: {args.name.strip()}", file=env.out)
+    requests.derive_drafts(conn, now=env.clock(), person_id=person_id)
     return 0
 
 
@@ -485,6 +488,7 @@ def _region_add(args: argparse.Namespace, conn: sqlite3.Connection, env: _Env) -
         print(f"Added region {code} to person {args.person_id}", file=env.out)
     else:
         print(f"Person {args.person_id} already has region {code}", file=env.out)
+    requests.derive_drafts(conn, now=env.clock(), person_id=args.person_id)
     return 0
 
 
@@ -492,6 +496,7 @@ def _region_remove(args: argparse.Namespace, conn: sqlite3.Connection, env: _Env
     code = people.parse_region_code(args.code).code
     people.remove_region(conn, args.person_id, code)
     print(f"Removed region {code} from person {args.person_id}", file=env.out)
+    requests.derive_drafts(conn, now=env.clock(), person_id=args.person_id)
     return 0
 
 

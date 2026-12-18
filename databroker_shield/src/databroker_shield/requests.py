@@ -1,9 +1,14 @@
-"""Request drafts: which drafts a person should have, and the owner-scoped draft writes.
+"""Request drafts: which drafts a person should have, and the derivation that keeps them so.
 
 A draft is a request in status draft, with the trigger ``derived``, to one
 broker under the one law it will cite. It holds no letter text; only an approved
-request goes out, as part of a letter. ``drafts_for`` is the rule: every entry on
-the ``brokers`` list that applies to one of the person's listed regions inside
+request goes out, as part of a letter. Nobody creates or discards a draft by
+hand: ``derive_drafts`` keeps the stored drafts equal to the rule after every
+change to a person, every sync and every cycle, and touches no request past
+draft.
+
+``drafts_for`` is the rule: every entry on the ``brokers`` list that applies to
+one of the person's listed regions inside
 the first build-out (EU and US), once per law, unless an approved request is open
 for it or a letter to the broker may have gone out in the last 183 days. A stored
 draft stays whatever the interval. A broker written to before gets the next
@@ -12,9 +17,10 @@ Platforms and business data get none: a request to them is an account or company
 matter. ``applicable_brokers`` is that selection, so whatever counts the brokers
 that apply to a person counts exactly what the drafts come from.
 
-The write functions carry the owner inside their SQL, like ``people``'s owned
+``count_owned_drafts`` carries the owner inside its SQL, like ``people``'s owned
 functions: a person the user does not own raises the same ``NotFound`` as one
-that does not exist.
+that does not exist. The derivation is not owner-scoped: it writes only what
+the rule derives from a person's own data.
 """
 
 import dataclasses
@@ -75,7 +81,7 @@ class DraftBasis(StrEnum):
 
 
 class NothingToDraft(StrEnum):
-    """Why a press can draft nothing for a person."""
+    """Why a person gets no draft now."""
 
     NO_BROKER_LIST = "no_broker_list"
     """No upstream sync has stored the broker list and its law table yet."""
@@ -219,54 +225,136 @@ def _next_round(sent: Sequence[StoredRequest], law: str) -> tuple[int, int | Non
     return previous.round + 1, previous.id
 
 
-def create_owned_drafts(
-    conn: sqlite3.Connection, owner: HaUser, person_id: int, *, now: datetime
-) -> int | NothingToDraft:
-    """Draft every applicable broker and law the person lacks an open draft for.
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class Derived:
+    """How many drafts one derivation added, changed and removed."""
 
-    Returns the number of new drafts, 0 when every one exists already, or why
-    nothing can be drafted.
+    added: int = 0
+    changed: int = 0
+    """Drafts whose basis or regions it updated."""
+    removed: int = 0
+
+    def __add__(self, other: Derived) -> Derived:
+        return Derived(
+            added=self.added + other.added,
+            changed=self.changed + other.changed,
+            removed=self.removed + other.removed,
+        )
+
+
+def derive_drafts(
+    conn: sqlite3.Connection, *, now: datetime, person_id: int | None = None
+) -> Derived:
+    """Make the stored drafts of one person, or of every person when None, equal ``drafts_for``.
+
+    Each person gets one short ``BEGIN IMMEDIATE`` transaction, so the caller
+    must not hold one. A person that does not exist derives nothing.
     """
+    if person_id is None:
+        person_ids = [row_id for (row_id,) in conn.execute("SELECT id FROM person ORDER BY id")]
+    else:
+        person_ids = [person_id]
+    derived = Derived()
+    for row_id in person_ids:
+        with transaction(conn):
+            derived += _derive_person(conn, row_id, now)
+    return derived
+
+
+def _derive_person(conn: sqlite3.Connection, person_id: int, now: datetime) -> Derived:
+    """Insert missing drafts, update changed ones and delete gone ones; never a non-draft."""
+    person = people.find_person(conn, person_id)
+    if person is None:
+        return Derived()
+    stored = _stored_requests(conn, person_id)
+    target = drafts_for(
+        person.regions,
+        load_current(conn),
+        now,
+        requests=stored,
+        letters=_stored_letters(conn, person_id),
+    )
+    # Nothing to draft leaves no draft standing.
+    wanted = {} if isinstance(target, NothingToDraft) else {_pair(d): d for d in target}
+    drafts = {_pair(r): r.id for r in stored if r.status is RequestStatus.DRAFT}
     created_at = utc_iso(now)
-    with transaction(conn):
-        person = people.owned_person(conn, owner, person_id)
-        # Letters and sent requests exist only from the sender on, which comes after
-        # this function is gone; ON CONFLICT keeps open requests as they are.
-        drafts = drafts_for(person.regions, load_current(conn), now, requests=(), letters=())
-        if isinstance(drafts, NothingToDraft):
-            return drafts
-        cursor = conn.executemany(
-            "INSERT INTO request (person_id, broker_key, law, basis, regions, round,"
-            " previous_id, trigger, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-            " ON CONFLICT DO NOTHING",
-            [
-                (
-                    person_id,
-                    draft.broker_key,
-                    draft.law,
-                    draft.basis.value,
-                    canonical_json([region.code for region in draft.regions]),
-                    draft.round,
-                    draft.previous_id,
-                    Trigger.DERIVED.value,
-                    RequestStatus.DRAFT.value,
-                    created_at,
-                )
-                for draft in drafts
-            ],
-        )
-        return cursor.rowcount
+    # ON CONFLICT keeps an open request as it is, should one be there after all.
+    added = conn.executemany(
+        "INSERT INTO request (person_id, broker_key, law, basis, regions, round,"
+        " previous_id, trigger, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        " ON CONFLICT DO NOTHING",
+        [
+            (
+                person_id,
+                draft.broker_key,
+                draft.law,
+                draft.basis.value,
+                _regions_json(draft),
+                draft.round,
+                draft.previous_id,
+                Trigger.DERIVED.value,
+                RequestStatus.DRAFT.value,
+                created_at,
+            )
+            for pair, draft in wanted.items()
+            if pair not in drafts
+        ],
+    )
+    changed = conn.executemany(
+        "UPDATE request SET basis = :basis, regions = :regions"
+        " WHERE id = :id AND status = 'draft' AND (basis <> :basis OR regions <> :regions)",
+        [
+            {"id": drafts[pair], "basis": draft.basis.value, "regions": _regions_json(draft)}
+            for pair, draft in wanted.items()
+            if pair in drafts
+        ],
+    )
+    removed = conn.executemany(
+        "DELETE FROM request WHERE id = ? AND status = 'draft'",
+        [(request_id,) for pair, request_id in drafts.items() if pair not in wanted],
+    )
+    return Derived(added=added.rowcount, changed=changed.rowcount, removed=removed.rowcount)
 
 
-def discard_owned_drafts(conn: sqlite3.Connection, owner: HaUser, person_id: int) -> int:
-    """Delete every draft of the person; returns how many there were."""
-    with transaction(conn):
-        count_owned_drafts(conn, owner, person_id)
-        cursor = conn.execute(
-            "DELETE FROM request WHERE person_id = ? AND status = ?",
-            (person_id, RequestStatus.DRAFT.value),
+def _pair(request: Draft | StoredRequest) -> tuple[str, str]:
+    return request.broker_key, request.law
+
+
+def _regions_json(draft: Draft) -> str:
+    return canonical_json([region.code for region in draft.regions])
+
+
+def _stored_requests(conn: sqlite3.Connection, person_id: int) -> tuple[StoredRequest, ...]:
+    rows = conn.execute(
+        "SELECT id, broker_key, law, status, round, previous_id FROM request"
+        " WHERE person_id = ? ORDER BY id",
+        (person_id,),
+    )
+    return tuple(
+        StoredRequest(
+            id=request_id,
+            broker_key=broker_key,
+            law=law,
+            status=RequestStatus(status),
+            round=round,
+            previous_id=previous_id,
         )
-        return cursor.rowcount
+        for request_id, broker_key, law, status, round, previous_id in rows
+    )
+
+
+def _stored_letters(conn: sqlite3.Connection, person_id: int) -> tuple[StoredLetter, ...]:
+    rows = conn.execute(
+        "SELECT broker_key, state, created_at FROM letter WHERE person_id = ?", (person_id,)
+    )
+    return tuple(
+        StoredLetter(
+            broker_key=broker_key,
+            state=LetterState(state),
+            created_at=datetime.fromisoformat(created_at),
+        )
+        for broker_key, state, created_at in rows
+    )
 
 
 def count_owned_drafts(conn: sqlite3.Connection, owner: HaUser, person_id: int) -> int:

@@ -419,6 +419,12 @@ def list_persons(conn: sqlite3.Connection) -> list[Person]:
     return _load_persons(conn, "TRUE", ())
 
 
+def find_person(conn: sqlite3.Connection, person_id: int) -> Person | None:
+    """One person, with or without an owner; None when there is none with this ID."""
+    persons = _load_persons(conn, "p.id = ?", (person_id,))
+    return persons[0] if persons else None
+
+
 def listed_places(conn: sqlite3.Connection) -> tuple[ListedPlace, ...]:
     """Every place upstream lists, in code order; empty before the first sync."""
     # A place stored before first_buildout existed lacks the field until the next sync.

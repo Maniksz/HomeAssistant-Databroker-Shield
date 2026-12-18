@@ -1,8 +1,9 @@
-"""The unattended app: a cycle of broker sync and inbox scan, repeated forever.
+"""The unattended app: a cycle of broker sync, draft derivation and inbox scan, repeated forever.
 
-A cycle opens the database, syncs the broker list from upstream, scans the
-mailbox when one is configured, and closes the database again, so no WAL
-file remains during the sleep. Each step ends in exactly one outcome, and a
+A cycle opens the database, syncs the broker list from upstream, derives every
+person's drafts whether the sync worked or not, scans the mailbox when one is
+configured, and closes the database again, so no WAL file remains during the
+sleep. Each step ends in exactly one outcome, and a
 failed step never stops the loop: an expected error keeps its one-line
 message, any other error is named by its class only, because its text could
 carry a secret. ``status_text`` turns a cycle's report into the status block.
@@ -16,7 +17,7 @@ from datetime import UTC, datetime, timedelta
 from enum import Enum
 from typing import NoReturn, TextIO
 
-from databroker_shield import fetch, report, scan, store
+from databroker_shield import fetch, report, requests, scan, store
 from databroker_shield.imap_client import Factory, MailboxError
 from databroker_shield.settings import AppOptions, MailboxSettings, Upstream
 from databroker_shield.upstream import ParseError
@@ -26,6 +27,7 @@ MAX_WARNINGS = 20
 _DATABASE_ERRORS = (sqlite3.Error, store.SchemaTooNewError)
 _SYNC_ERRORS = (fetch.FetchError, ParseError, sqlite3.Error)
 _SCAN_ERRORS = (MailboxError, sqlite3.Error)
+_DRAFT_ERRORS = (sqlite3.Error,)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -49,6 +51,7 @@ class ScanNotRun(Enum):
 
 
 type SyncOutcome = SyncDone | StepFailed
+type DraftsOutcome = requests.Derived | StepFailed
 type ScanOutcome = scan.ScanResult | ScanNotRun | StepFailed
 
 
@@ -56,6 +59,7 @@ type ScanOutcome = scan.ScanResult | ScanNotRun | StepFailed
 class CycleReport:
     started: datetime
     sync: SyncOutcome
+    drafts: DraftsOutcome
     scan: ScanOutcome
 
 
@@ -94,11 +98,13 @@ def run_cycle(
     started = clock()
     opened = _guarded(lambda: store.connect(db_path), _DATABASE_ERRORS)
     if isinstance(opened, StepFailed):
-        return CycleReport(started=started, sync=opened, scan=opened)
+        return CycleReport(started=started, sync=opened, drafts=opened, scan=opened)
     with closing(opened) as conn:
         synced = _guarded(lambda: _sync(conn, options.upstream, opener, clock), _SYNC_ERRORS)
+        # After the sync whatever its outcome: a date gate or an ended interval counts too.
+        drafted = _guarded(lambda: requests.derive_drafts(conn, now=clock()), _DRAFT_ERRORS)
         scanned = _scan(conn, options.mailbox, imap_factory)
-    return CycleReport(started=started, sync=synced, scan=scanned)
+    return CycleReport(started=started, sync=synced, drafts=drafted, scan=scanned)
 
 
 def _sync(
@@ -141,6 +147,7 @@ def status_text(cycle: CycleReport, next_cycle: datetime) -> str:
     lines = [
         f"Cycle started {_time(cycle.started)}",
         *_sync_lines(cycle.sync),
+        *_drafts_lines(cycle.drafts),
         *_scan_lines(cycle.scan),
         f"Next cycle: {_time(next_cycle)}",
     ]
@@ -179,6 +186,15 @@ def _capped(warnings: list[str]) -> list[str]:
     if rest <= 0:
         return warnings
     return [*warnings[:MAX_WARNINGS], f"... and {rest} more warnings"]
+
+
+def _drafts_lines(outcome: DraftsOutcome) -> list[str]:
+    """One line when drafts changed or the step failed; none when nothing changed."""
+    if isinstance(outcome, StepFailed):
+        return [f"Drafts failed: {outcome.line}"]
+    if outcome == requests.Derived():
+        return []
+    return [f"Drafts: {outcome.added} added, {outcome.changed} changed, {outcome.removed} removed"]
 
 
 def _scan_lines(outcome: ScanOutcome) -> list[str]:

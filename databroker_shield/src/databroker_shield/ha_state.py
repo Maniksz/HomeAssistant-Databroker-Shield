@@ -6,7 +6,8 @@ address, region, broker or HA user: a person appears by display name and a
 random key, the work mailbox by fixed words.
 
 A person's sensor counts the brokers that apply to the person's first-build-out
-regions; its attributes count the person's legal regions and open drafts. The
+regions; its attributes count the person's legal regions and drafts, which
+follow the regions, the broker list and the date on their own. The
 work mailbox sensor counts the brokers with evidence for the configured mailbox
 address and gives the last cycle's outcome as fixed words.
 """

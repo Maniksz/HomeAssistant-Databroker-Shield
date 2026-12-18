@@ -62,9 +62,9 @@ class PersonView:
     brokers: int
     """How many brokers apply to the person's regions; 0 when nothing can be drafted."""
     drafts: int
-    """How many drafts the person has."""
+    """How many drafts the person has, as the last derivation left them."""
     nothing_to_draft: NothingToDraft | None
-    """Why a press would draft nothing now; None when it can draft. Drafts may exist either way."""
+    """Why the person gets no draft now; None when drafts follow the regions."""
     refill: FormErrors | None = None
     """One form of this page as posted, with its errors; empty errors only refill the values."""
     banner: Banner | None = None
@@ -404,8 +404,7 @@ _OTHER_STATUS = {
 
 
 def _status_section(view: PersonView) -> Markup:
-    """The counts, that nothing is sent, why nothing can be drafted, then the draft buttons."""
-    person_id = view.person.id
+    """The counts, that drafts follow the regions and wait for approval, and why there are none."""
     stats = _el(
         "div",
         _stat(len(view.person.regions), ui_text.STAT_REGIONS),
@@ -413,38 +412,16 @@ def _status_section(view: PersonView) -> Markup:
         _stat(view.drafts, ui_text.STAT_DRAFTS),
         class_="stats",
     )
-    discard = (
-        _form(
-            Form.DISCARD_DRAFTS,
-            view.tokens,
-            _button(ui_text.DISCARD_DRAFTS_BUTTON, "danger"),
-            person=person_id,
-        )
-        if view.drafts
-        else None
-    )
-    create = (
-        _form(
-            Form.CREATE_DRAFTS,
-            view.tokens,
-            _button(ui_text.CREATE_DRAFTS_BUTTON),
-            person=person_id,
-        )
-        if view.nothing_to_draft is None
-        else None
-    )
     why = (
         None
         if view.nothing_to_draft is None
         else _empty(ui_text.NOTHING_TO_DRAFT[view.nothing_to_draft])
     )
-    actions = _el("div", discard, create, class_="card-actions") if discard or create else None
     return _card(
         ui_text.STATUS_HEADING,
         stats,
-        _el("p", ui_text.DRAFTS_NOT_SENT, class_="hint"),
+        _el("p", ui_text.DRAFTS_FOLLOW_REGIONS, class_="hint"),
         why,
-        actions,
     )
 
 

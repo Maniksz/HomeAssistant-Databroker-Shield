@@ -12,10 +12,8 @@ from databroker_shield.ui_forms import (
     AddPerson,
     AddRegion,
     BadForm,
-    CreateDrafts,
     DeleteIdentity,
     DeletePerson,
-    DiscardDrafts,
     Field,
     FieldError,
     Form,
@@ -470,18 +468,6 @@ class DeletePersonTest(unittest.TestCase):
                 )
 
 
-class DraftsTest(unittest.TestCase):
-    def test_create_and_discard_carry_only_the_person(self) -> None:
-        self.assertEqual(parse(Form.CREATE_DRAFTS, person="3"), CreateDrafts(person_id=3))
-        self.assertEqual(parse(Form.DISCARD_DRAFTS, person="3"), DiscardDrafts(person_id=3))
-
-    def test_missing_or_malformed_person_is_a_bad_form(self) -> None:
-        for form in (Form.CREATE_DRAFTS, Form.DISCARD_DRAFTS):
-            for fields in ({}, {"person": "0"}, {"person": "x"}):
-                with self.subTest(form=form, fields=fields), self.assertRaises(BadForm):
-                    parse(form, **fields)
-
-
 class MailboxTestFormTest(unittest.TestCase):
     def test_mailbox_test_has_no_command_to_parse(self) -> None:
         """The shell runs the test itself; a mailbox test reaching the parser is refused."""
@@ -501,8 +487,6 @@ class FormPathTest(unittest.TestCase):
             "add-region": Form.ADD_REGION,
             "remove-region": Form.REMOVE_REGION,
             "delete-person": Form.DELETE_PERSON,
-            "create-drafts": Form.CREATE_DRAFTS,
-            "discard-drafts": Form.DISCARD_DRAFTS,
             "mailbox-test": Form.MAILBOX_TEST,
         }
         self.assertEqual(len(paths), len(Form))
@@ -511,7 +495,9 @@ class FormPathTest(unittest.TestCase):
                 self.assertIs(ui_forms.form_for_path(path), form)
 
     def test_other_paths_have_no_form(self) -> None:
-        for path in ("", "./", "person", "/add-person", "add-person/", "ADD-PERSON", "add_person"):
+        others = ("", "./", "person", "/add-person", "add-person/", "ADD-PERSON", "add_person")
+        # The draft buttons went away: drafts follow their inputs (R27).
+        for path in (*others, "create-drafts", "discard-drafts"):
             with self.subTest(path):
                 self.assertIsNone(ui_forms.form_for_path(path))
 

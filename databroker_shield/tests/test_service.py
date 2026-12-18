@@ -7,12 +7,14 @@ from the loopback fake IMAP server; nothing touches the network.
 import contextlib
 import io
 import shutil
+import sqlite3
 import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest import mock
 
-from databroker_shield import scan, service, store
+from databroker_shield import people, requests, scan, service, store
 from databroker_shield.evidence import Evidence, GradedEvidence, Outcome
 from databroker_shield.matching import FolderRole, MatchKind, Strength
 from databroker_shield.settings import AppOptions, MailboxSettings, Secret, Upstream
@@ -387,7 +389,7 @@ class CycleTest(ServiceTestCase):
         self.assertEqual(block[0], "Sync failed: unexpected RuntimeError")
         self.assertEqual(block[1], "Scan: done")
 
-    def test_database_that_cannot_be_opened_fails_both_steps_and_the_loop_continues(self) -> None:
+    def test_database_that_cannot_be_opened_fails_every_step_and_the_loop_continues(self) -> None:
         folder = self.tmp / "not-a-file.sqlite3"
         folder.mkdir()
 
@@ -397,7 +399,9 @@ class CycleTest(ServiceTestCase):
 
         line = "unable to open database file"
         for block in self.blocks(text):
-            self.assertEqual(block, [f"Sync failed: {line}", f"Scan failed: {line}"])
+            self.assertEqual(
+                block, [f"Sync failed: {line}", f"Drafts failed: {line}", f"Scan failed: {line}"]
+            )
         self.assertEqual(len(clock.slept), 2)
 
     def test_sleep_and_next_cycle_follow_the_interval_after_the_cycle_ends(self) -> None:
@@ -449,6 +453,186 @@ class CycleTest(ServiceTestCase):
         self.assertEqual(len(self.blocks(text)[0]), 2)
 
 
+def _person_in(conn: sqlite3.Connection, *codes: str) -> int:
+    """A CLI person holding ``codes``; written by SQL, so also before the first sync."""
+    person_id = people.add_person(conn, "Erika Muster", now=START)
+    for code in codes:
+        conn.execute(
+            "INSERT INTO person_region (person_id, code, added_at) VALUES (?, ?, ?)",
+            (person_id, code, store.utc_iso(START)),
+        )
+    return person_id
+
+
+def _approve_all(conn: sqlite3.Connection) -> None:
+    """What a later approval writes; here plain SQL, since approval is not built yet."""
+    conn.execute(
+        "UPDATE request SET status = 'approved', approved_at = ?,"
+        " approved_recipient = 'privacy@broker.example', approved_text_sha = ?,"
+        " approved_broker_sha = ? WHERE status = 'draft'",
+        (store.utc_iso(START), "0" * 64, "1" * 64),
+    )
+
+
+class DraftCycleTest(ServiceTestCase):
+    """KTD15: every cycle derives every person's drafts after the sync step."""
+
+    def connect(self) -> sqlite3.Connection:
+        conn = store.connect(self.db)
+        self.addCleanup(conn.close)
+        return conn
+
+    def count(self, status: str) -> int:
+        with contextlib.closing(store.connect(self.db)) as conn:
+            sql = "SELECT count(*) FROM request WHERE status = ?"
+            return conn.execute(sql, (status,)).fetchone()[0]
+
+    def test_a_cycle_derives_every_persons_drafts_after_the_sync(self) -> None:
+        """Covers R27."""
+        with contextlib.closing(store.connect(self.db)) as conn:
+            _person_in(conn, "eu")
+            _person_in(conn, "california")
+
+        text, _ = self.run_serve(self.options(), cycles=2)
+
+        drafts = self.count("draft")
+        self.assertGreater(drafts, 0)
+        first, second = self.blocks(text)
+        self.assertEqual(
+            first[len(COUNT_LINES) + 1 :],
+            [
+                f"Drafts: {drafts} added, 0 changed, 0 removed",
+                "Scan skipped: no mailbox is configured",
+            ],
+        )
+        self.assertNotIn("Drafts", "\n".join(second))
+
+    def test_a_cycle_whose_sync_fails_still_derives(self) -> None:
+        self.run_serve(self.options())
+        with contextlib.closing(store.connect(self.db)) as conn:
+            _person_in(conn, "eu")
+
+        text, _ = self.run_serve(
+            self.options(), opener=failing_opener(OSError("Network is unreachable"))
+        )
+
+        (block,) = self.blocks(text)
+        self.assertTrue(block[0].startswith("Sync failed: "))
+        self.assertEqual(block[1], f"Drafts: {self.count('draft')} added, 0 changed, 0 removed")
+        self.assertGreater(self.count("draft"), 0)
+
+    def test_a_busy_database_fails_the_step_with_one_line_and_the_next_cycle_derives(self) -> None:
+        self.run_serve(self.options())
+        with contextlib.closing(store.connect(self.db)) as conn:
+            _person_in(conn, "eu")
+        real = requests.derive_drafts
+        calls = []
+
+        def busy_once(conn, **kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return real(conn, **kwargs)
+
+        with mock.patch.object(requests, "derive_drafts", busy_once):
+            text, _ = self.run_serve(self.options(), cycles=2)
+
+        first, second = self.blocks(text)
+        self.assertEqual(
+            [line for line in first if line.startswith("Drafts")],
+            ["Drafts failed: database is locked"],
+        )
+        self.assertIn(f"Drafts: {self.count('draft')} added, 0 changed, 0 removed", second)
+        self.assertEqual([call.get("person_id") for call in calls], [None, None])
+
+    def test_a_sync_adding_a_broker_drafts_it_and_approves_nothing(self) -> None:
+        """Covers AE9: after the owner approved every draft, a new broker gets a draft only."""
+        with contextlib.closing(store.connect(self.db)) as conn:
+            _person_in(conn, "eu")
+        self.run_serve(self.options(), opener=serve_folder(FIXTURES / "old"))
+        with contextlib.closing(store.connect(self.db)) as conn:
+            _approve_all(conn)
+            approved = conn.execute(
+                "SELECT * FROM request WHERE status = 'approved' ORDER BY id"
+            ).fetchall()
+            old = applicable_keys(conn)
+
+        text, _ = self.run_serve(self.options(), opener=serve_folder(FIXTURES / "new"))
+
+        with contextlib.closing(store.connect(self.db)) as conn:
+            added = applicable_keys(conn) - old
+            drafts = conn.execute(
+                "SELECT broker_key FROM request WHERE status = 'draft' ORDER BY broker_key"
+            ).fetchall()
+            self.assertEqual(
+                conn.execute(
+                    "SELECT * FROM request WHERE status = 'approved' ORDER BY id"
+                ).fetchall(),
+                approved,
+            )
+        self.assertGreater(len(added), 0)
+        self.assertEqual({key for (key,) in drafts}, added)
+        self.assertEqual(len(drafts), len(added))
+        self.assertIn(f"Drafts: {len(added)} added, 0 changed, 0 removed", self.blocks(text)[0])
+
+    def test_a_cycle_past_a_date_gate_updates_the_drafts_basis_and_no_approved_request(
+        self,
+    ) -> None:
+        """No first-build-out law is date-gated today; if one were, the cycle's clock decides."""
+        self.run_serve(self.options())
+        with contextlib.closing(store.connect(self.db)) as conn:
+            _person_in(conn, "eu")
+            conn.execute(
+                "UPDATE upstream_record SET fields = json_set(fields, '$.law', 'dpdp')"
+                " WHERE kind = 'place' AND key = 'eu'"
+            )
+        # dpdp comes into force on 2027-05-13 in India (UTC+05:30).
+        day_before = datetime(2027, 5, 12, 12, 0, tzinfo=UTC)
+        day_after = datetime(2027, 5, 14, 12, 0, tzinfo=UTC)
+        opener = failing_opener(OSError("Network is unreachable"))
+        cycle = service.run_cycle(
+            str(self.db),
+            self.options(),
+            opener=opener,
+            imap_factory=never_called,
+            clock=lambda: day_before,
+        )
+        with contextlib.closing(store.connect(self.db)) as conn:
+            conn.execute(
+                "UPDATE request SET status = 'approved', approved_at = ?,"
+                " approved_recipient = 'privacy@broker.example', approved_text_sha = ?,"
+                " approved_broker_sha = ? WHERE broker_key = 'ca-1000'",
+                (store.utc_iso(START), "0" * 64, "1" * 64),
+            )
+            approved = conn.execute("SELECT * FROM request WHERE status = 'approved'").fetchall()
+
+        later = service.run_cycle(
+            str(self.db),
+            self.options(),
+            opener=opener,
+            imap_factory=never_called,
+            clock=lambda: day_after,
+        )
+
+        self.assertEqual(later.drafts, requests.Derived(changed=cycle.drafts.added - 1))
+        with contextlib.closing(store.connect(self.db)) as conn:
+            self.assertEqual(
+                conn.execute("SELECT * FROM request WHERE status = 'approved'").fetchall(),
+                approved,
+            )
+            bases = conn.execute(
+                "SELECT DISTINCT basis FROM request WHERE status = 'draft'"
+            ).fetchall()
+        self.assertEqual(bases, [("statutory",)])
+        self.assertEqual(approved[0][4], "voluntary")
+
+
+def applicable_keys(conn: sqlite3.Connection) -> set[str]:
+    regions = (people.PersonRegion(code="eu", listed=True, first_buildout=True),)
+    entries = requests.applicable_brokers(regions, store.load_current(conn), START)
+    return {entry.key for entry in entries}
+
+
 def _sync_result(warnings: tuple[str, ...] = (), **changes) -> store.SyncResult:
     return store.SyncResult(
         **{
@@ -488,6 +672,7 @@ class StatusTextTest(unittest.TestCase):
         return service.CycleReport(
             started=START,
             sync=service.SyncDone(source="dir:/up", commit_sha=None, result=result),
+            drafts=requests.Derived(),
             scan=service.ScanNotRun.NO_MAILBOX,
         )
 
@@ -555,7 +740,9 @@ class StatusTextTest(unittest.TestCase):
 
     def test_unnamed_and_unlisted_evidence_is_marked(self) -> None:
         result = scan.ScanResult(counts={}, rows=(_reported(name=None, listed=False),))
-        cycle = service.CycleReport(started=START, sync=service.StepFailed("x"), scan=result)
+        cycle = service.CycleReport(
+            started=START, sync=service.StepFailed("x"), drafts=requests.Derived(), scan=result
+        )
 
         self.assertEqual(
             self.lines(cycle)[2:4],
@@ -582,6 +769,28 @@ class StatusTextTest(unittest.TestCase):
 
         self.assertIn("warning: bad\\nkey\\x1b[2J\n", text)
         self.assertNotIn("\x1b", text)
+
+    def test_drafts_print_one_line_when_they_changed_or_failed_and_none_otherwise(self) -> None:
+        failed = service.StepFailed("database is locked")
+        cases = {
+            "unchanged": (requests.Derived(), []),
+            "added": (requests.Derived(added=3), ["Drafts: 3 added, 0 changed, 0 removed"]),
+            "changed": (requests.Derived(changed=2), ["Drafts: 0 added, 2 changed, 0 removed"]),
+            "removed": (requests.Derived(removed=1), ["Drafts: 0 added, 0 changed, 1 removed"]),
+            "failed": (failed, ["Drafts failed: database is locked"]),
+        }
+        for name, (drafts, expected) in cases.items():
+            with self.subTest(name):
+                cycle = service.CycleReport(
+                    started=START,
+                    sync=service.StepFailed("x"),
+                    drafts=drafts,
+                    scan=service.ScanNotRun.NO_MAILBOX,
+                )
+                self.assertEqual(
+                    self.lines(cycle)[1:-1],
+                    ["Sync failed: x", *expected, "Scan skipped: no mailbox is configured"],
+                )
 
 
 if __name__ == "__main__":

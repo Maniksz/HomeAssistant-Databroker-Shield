@@ -43,8 +43,6 @@ class Form(StrEnum):
     ADD_REGION = "add-region"
     REMOVE_REGION = "remove-region"
     DELETE_PERSON = "delete-person"
-    CREATE_DRAFTS = "create-drafts"
-    DISCARD_DRAFTS = "discard-drafts"
     MAILBOX_TEST = "mailbox-test"
 
 
@@ -141,16 +139,6 @@ class DeletePerson:
     person_id: int
 
 
-@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
-class CreateDrafts:
-    person_id: int
-
-
-@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
-class DiscardDrafts:
-    person_id: int
-
-
 type Command = (
     AddPerson
     | AddIdentity
@@ -159,8 +147,6 @@ type Command = (
     | AddRegion
     | RemoveRegion
     | DeletePerson
-    | CreateDrafts
-    | DiscardDrafts
 )
 
 
@@ -384,14 +370,6 @@ def _delete_person(reader: _Reader) -> DeletePerson | None:
     return None if confirmed is None else DeletePerson(person_id=person_id)
 
 
-def _create_drafts(reader: _Reader) -> CreateDrafts:
-    return CreateDrafts(person_id=reader.person())
-
-
-def _discard_drafts(reader: _Reader) -> DiscardDrafts:
-    return DiscardDrafts(person_id=reader.person())
-
-
 _PARSERS: Mapping[Form, Callable[[_Reader], Command | None]] = {
     # Every form but the mailbox test, which the shell runs before parsing.
     Form.ADD_PERSON: _add_person,
@@ -401,8 +379,6 @@ _PARSERS: Mapping[Form, Callable[[_Reader], Command | None]] = {
     Form.ADD_REGION: _add_region,
     Form.REMOVE_REGION: _remove_region,
     Form.DELETE_PERSON: _delete_person,
-    Form.CREATE_DRAFTS: _create_drafts,
-    Form.DISCARD_DRAFTS: _discard_drafts,
 }
 
 
