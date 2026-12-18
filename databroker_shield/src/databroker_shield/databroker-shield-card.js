@@ -127,7 +127,12 @@ function when(value, locale) {
   return new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(moment);
 }
 
-/** The slug the button opens: the app's own, else the sidebar panel's, else null. */
+/** The panel path the button opens, from the app's own slug, else the sidebar panel's; null for no button. */
+export function panelPath(app, panels) {
+  const slug = appSlug(app, panels);
+  return slug === null ? null : `/app/${slug}`;
+}
+
 function appSlug(app, panels) {
   if (typeof app.slug === "string") return app.slug;
   const panel = Object.values(panels ?? {}).find(
@@ -327,8 +332,8 @@ function defineCard() {
       this._view = view;
       const card = document.createElement("ha-card");
       card.append(content(view));
-      const slug = appSlug(APP, hass.panels);
-      if (slug !== null) card.append(this._actions(`/app/${slug}`));
+      const path = panelPath(APP, hass.panels);
+      if (path !== null) card.append(this._actions(path));
       const style = document.createElement("style");
       style.textContent = STYLE;
       const root = this.shadowRoot ?? this.attachShadow({ mode: "open" });

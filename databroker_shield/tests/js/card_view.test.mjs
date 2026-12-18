@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 const CARD = new URL("../../src/databroker_shield/databroker-shield-card.js", import.meta.url);
-const { cardView } = await import(CARD.href);
+const { cardView, panelPath } = await import(CARD.href);
 
 const PERSON = "sensor.databroker_shield_person_";
 const MAILBOX = "sensor.databroker_shield_work_mailbox";
@@ -165,6 +165,38 @@ test("show_work_mailbox false leaves out the work mailbox", () => {
 test("the title is the configured one, else the app's name", () => {
   assert.equal(cardView(states(), {}, "de").title, "Databroker Shield");
   assert.equal(cardView(states(), { title: "Datenschutz" }, "de").title, "Datenschutz");
+});
+
+// The sidebar entry Home Assistant lists for an app panel (hass.panels).
+function appPanel(addon) {
+  return { component_name: "app", url_path: `app_${addon}`, config: { addon } };
+}
+
+test("the button opens the app's own panel when the app knows its slug", () => {
+  const panels = { other: appPanel("a0b1c2d3_databroker_shield") };
+  assert.equal(panelPath({ slug: "local_databroker_shield" }, panels), "/app/local_databroker_shield");
+  assert.equal(panelPath({ slug: "local_databroker_shield" }, undefined), "/app/local_databroker_shield");
+});
+
+test("without a slug the button opens the sidebar panel of an app ending in the app's name", () => {
+  const panels = {
+    lovelace: { component_name: "lovelace", config: null },
+    other: appPanel("core_mosquitto"),
+    ours: appPanel("a0b1c2d3_databroker_shield"),
+  };
+  assert.equal(panelPath({ slug: null }, panels), "/app/a0b1c2d3_databroker_shield");
+});
+
+test("without a slug and without a matching panel there is no button", () => {
+  assert.equal(panelPath({ slug: null }, undefined), null);
+  assert.equal(panelPath({ slug: null }, {}), null);
+  const near = {
+    other: appPanel("core_mosquitto"),
+    iframe: { component_name: "iframe", config: { addon: "local_databroker_shield" } },
+    bare: { component_name: "app" },
+    numeric: { component_name: "app", config: { addon: 7 } },
+  };
+  assert.equal(panelPath({ slug: null }, near), null);
 });
 
 // The element, against minimal stand-ins for the browser globals. The import at the
