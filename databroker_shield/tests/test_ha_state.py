@@ -33,8 +33,8 @@ from databroker_shield.sync import Totals
 
 STARTED = datetime(2026, 12, 17, 10, 30, 5, 123456, tzinfo=timezone(timedelta(hours=1)))
 WORK = "sensor.databroker_shield_work_mailbox"
-ERIKA = PersonFacts(ha_key="0a1b2c3d4e5f", name="Erika Muster", applicable=42, drafts=0)
-MAX = PersonFacts(ha_key="f5e4d3c2b1a0", name="Max Muster", applicable=0, drafts=3)
+ERIKA = PersonFacts(ha_key="0a1b2c3d4e5f", name="Erika Muster", regions=2, applicable=42, drafts=0)
+MAX = PersonFacts(ha_key="f5e4d3c2b1a0", name="Max Muster", regions=0, applicable=0, drafts=3)
 DONE = CycleOutcome(started=STARTED, sync=SyncWord.OK, scan=ScanWord.DONE, scan_finished=True)
 
 SYNC_DONE = SyncDone(
@@ -64,8 +64,8 @@ def _report(sync, scanned) -> CycleReport:
 
 
 class PersonSensorTest(unittest.TestCase):
-    def test_person_sensor_shows_applicable_brokers_with_the_draft_count(self) -> None:
-        """Covers R1 and KTD3: random-key entity ID, German name, no state_class."""
+    def test_person_sensor_shows_applicable_brokers_with_the_region_and_draft_counts(self) -> None:
+        """Covers R1, R13 and KTD3: random-key entity ID, German name, no state_class."""
         states = desired_states(_snapshot(ERIKA))
 
         self.assertEqual(
@@ -77,6 +77,7 @@ class PersonSensorTest(unittest.TestCase):
                     "friendly_name": "Erika Muster: zutreffende Broker",
                     "unit_of_measurement": "Broker",
                     "icon": "mdi:account-search",
+                    "regions": 2,
                     "drafts": 0,
                 },
             ),
@@ -115,6 +116,7 @@ class PersonSensorTest(unittest.TestCase):
                     "friendly_name": "Max Muster: zutreffende Broker",
                     "unit_of_measurement": "Broker",
                     "icon": "mdi:account-search",
+                    "regions": 0,
                     "drafts": 3,
                 },
             },
@@ -139,7 +141,9 @@ class CleanNameTest(unittest.TestCase):
         self.assertEqual(clean_name("x" * 119 + " yz"), "x" * 119)
 
     def test_a_long_name_is_cut_in_the_display_name(self) -> None:
-        person = PersonFacts(ha_key="0a1b2c3d4e5f", name="E" * 200, applicable=1, drafts=0)
+        person = PersonFacts(
+            ha_key="0a1b2c3d4e5f", name="E" * 200, regions=1, applicable=1, drafts=0
+        )
 
         state = desired_states(_snapshot(person))["sensor.databroker_shield_person_0a1b2c3d4e5f"]
 
@@ -273,12 +277,24 @@ class DiffTest(unittest.TestCase):
         self.assertEqual(diff(desired_states(_snapshot(ERIKA, MAX)), self.sent), Changes((), ()))
 
     def test_a_changed_draft_count_posts_only_that_sensor(self) -> None:
-        pressed = PersonFacts(ha_key=ERIKA.ha_key, name=ERIKA.name, applicable=42, drafts=42)
+        pressed = PersonFacts(
+            ha_key=ERIKA.ha_key, name=ERIKA.name, regions=2, applicable=42, drafts=42
+        )
         desired = desired_states(_snapshot(pressed, MAX))
 
         self.assertEqual(
             diff(desired, self.sent),
             Changes(posts=(desired["sensor.databroker_shield_person_0a1b2c3d4e5f"],), deletes=()),
+        )
+
+    def test_a_changed_region_count_posts_only_that_sensor(self) -> None:
+        """Covers R13."""
+        added = PersonFacts(ha_key=MAX.ha_key, name=MAX.name, regions=1, applicable=0, drafts=3)
+        desired = desired_states(_snapshot(ERIKA, added))
+
+        self.assertEqual(
+            diff(desired, self.sent),
+            Changes(posts=(desired["sensor.databroker_shield_person_f5e4d3c2b1a0"],), deletes=()),
         )
 
     def test_a_removed_person_deletes_only_that_sensor(self) -> None:

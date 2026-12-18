@@ -32,7 +32,7 @@ def read_snapshot(
     last_cycle: CycleOutcome | None,
     now: datetime,
 ) -> Snapshot:
-    """Every person with its applicable brokers and drafts, and the work mailbox count."""
+    """Every person with its regions, applicable brokers and drafts, and the work mailbox count."""
     with transaction(conn):
         persons = people.list_persons(conn)
         records = load_current(conn)
@@ -51,6 +51,7 @@ def read_snapshot(
             PersonFacts(
                 ha_key=keys[person.id],
                 name=person.display_name,
+                regions=len(person.regions),
                 applicable=_count(applicable_brokers(person.regions, records, now)),
                 drafts=drafts.get(person.id, 0),
             )

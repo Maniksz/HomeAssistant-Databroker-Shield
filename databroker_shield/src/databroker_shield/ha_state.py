@@ -6,9 +6,9 @@ address, region, broker or HA user: a person appears by display name and a
 random key, the work mailbox by fixed words.
 
 A person's sensor counts the brokers that apply to the person's first-build-out
-regions; its one attribute counts the person's open drafts. The work mailbox
-sensor counts the brokers with evidence for the configured mailbox address and
-gives the last cycle's outcome as fixed words.
+regions; its attributes count the person's legal regions and open drafts. The
+work mailbox sensor counts the brokers with evidence for the configured mailbox
+address and gives the last cycle's outcome as fixed words.
 """
 
 import dataclasses
@@ -57,6 +57,8 @@ class PersonFacts:
     ha_key: str
     """12 lowercase hex characters, random per person."""
     name: str
+    regions: int
+    """How many legal regions the person holds; a count, never a region name."""
     applicable: int
     """The brokers on the broker list that apply to the person's first-build-out regions."""
     drafts: int
@@ -176,6 +178,7 @@ def _person_state(person: PersonFacts) -> EntityState:
             "friendly_name": f"{clean_name(person.name)}: zutreffende Broker",
             "unit_of_measurement": "Broker",
             "icon": "mdi:account-search",
+            "regions": person.regions,
             "drafts": person.drafts,
         },
     )

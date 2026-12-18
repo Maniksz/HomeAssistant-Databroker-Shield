@@ -24,7 +24,9 @@ from databroker_shield.ha_state import (
     Snapshot,
     SyncWord,
     desired_states,
+    diff,
     digest,
+    person_entity_id,
 )
 from databroker_shield.ha_store import pending_notices, read_snapshot, record_sent
 from databroker_shield.matching import FolderRole, MatchKind
@@ -207,6 +209,32 @@ class SnapshotTest(HaStoreTestCase):
         }
 
         self.assertEqual(counts, {self.erika: 0, uk: 0, cli: 0})
+
+    def test_a_person_sensor_counts_the_persons_regions(self) -> None:
+        """Covers R13: a count, never a region name."""
+        self.add_region(self.erika, "eu")
+        self.add_region(self.erika, "california")
+        max_id = self.add_person("Max Muster", "max@example.org")
+
+        states = desired_states(self.snapshot())
+        counts = {
+            person_id: states[person_entity_id(self.key(person_id))].attributes["regions"]
+            for person_id in (self.erika, max_id)
+        }
+
+        self.assertEqual(counts, {self.erika: 2, max_id: 0})
+        self.assertTrue(all(type(count) is int for count in counts.values()))
+
+    def test_adding_a_region_posts_the_person_sensor_again(self) -> None:
+        """Covers R13: uk adds no applicable broker, so only the region count changes."""
+        sent = desired_states(self.snapshot())
+
+        self.add_region(self.erika, "uk")
+
+        desired = desired_states(self.snapshot())
+        entity_id = person_entity_id(self.key(self.erika))
+        self.assertEqual(diff(desired, sent).posts, (desired[entity_id],))
+        self.assertEqual(desired[entity_id].attributes["regions"], 1)
 
     def test_persons_come_in_creation_order_each_with_its_own_key(self) -> None:
         max_id = self.add_person("Max Muster", "max@example.org")
