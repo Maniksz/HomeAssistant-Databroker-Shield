@@ -101,6 +101,11 @@ type Failure = CommandError | Unavailable | Refused | Unexpected
 type Connect = Callable[..., socket.socket]
 
 
+def base_beside_rest(rest_base: str) -> str:
+    """Core's WebSocket base for its REST base: the same proxy path without ``/api``."""
+    return rest_base.rstrip("/").removesuffix("/api")
+
+
 class MalformedAnswer(Exception):
     """A message is not the JSON shape Core sends at this point."""
 

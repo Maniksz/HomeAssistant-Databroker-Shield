@@ -8,13 +8,16 @@ import threading
 import time
 import unittest
 
+from databroker_shield import core_api
 from databroker_shield.core_ws import (
+    DEFAULT_BASE,
     CommandError,
     CoreWs,
     Refused,
     Result,
     Unavailable,
     Unexpected,
+    base_beside_rest,
 )
 from databroker_shield.settings import Secret
 from databroker_shield.ws_wire import Close, Pong, Text
@@ -217,6 +220,17 @@ class HandshakeTest(CoreWsTestCase):
         )
         self.assertIn(f"Sec-WebSocket-Key: {key}\r\n".encode(), head)
         self.assertEqual(repr(api), "CoreWs(host='supervisor')")
+
+
+class BaseTest(unittest.TestCase):
+    def test_the_websocket_base_sits_beside_the_rest_base(self) -> None:
+        self.assertEqual(base_beside_rest(core_api.DEFAULT_BASE), DEFAULT_BASE)
+        self.assertEqual(
+            base_beside_rest("http://127.0.0.1:8123/core/api/"), "http://127.0.0.1:8123/core"
+        )
+        self.assertEqual(
+            base_beside_rest("http://127.0.0.1:8123/core"), "http://127.0.0.1:8123/core"
+        )
 
 
 class CommandTest(CoreWsTestCase):

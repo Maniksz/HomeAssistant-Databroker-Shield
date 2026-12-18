@@ -307,7 +307,7 @@ def _publisher(
 def _installer(token: Secret, options: AppOptions, env: _Env) -> card_install.Installer:
     """Both clients reach Core through ``env.core_base``; the WebSocket lives beside ``/api``."""
     return card_install.Installer(
-        core_ws.CoreWs(token, base=env.core_base.rstrip("/").removesuffix("/api")),
+        core_ws.CoreWs(token, base=core_ws.base_beside_rest(env.core_base)),
         core_api.CoreApi(token, base=env.core_base),
         card_install.desired_module(options.dashboard_card, env.hostname()),
         err=env.err,
