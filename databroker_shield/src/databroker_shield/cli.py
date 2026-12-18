@@ -10,6 +10,7 @@ import dataclasses
 import functools
 import os
 import secrets
+import socket
 import sqlite3
 import sys
 import time
@@ -21,7 +22,9 @@ from typing import TextIO
 
 from databroker_shield import (
     applicability,
+    card_install,
     core_api,
+    core_ws,
     evidence,
     fetch,
     ha_publisher,
@@ -85,6 +88,8 @@ class _Env:
     environ: Mapping[str, str]
     core_base: str
     """Where Core's REST API answers; the Supervisor's proxy in production."""
+    hostname: Callable[[], str]
+    """The container's hostname, which the Supervisor sets from the app's slug."""
 
 
 def main(
@@ -100,6 +105,7 @@ def main(
     panel_peer: str = INGRESS_PEER,
     environ: Mapping[str, str] = os.environ,
     core_base: str = core_api.DEFAULT_BASE,
+    hostname: Callable[[], str] = socket.gethostname,
 ) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
@@ -116,6 +122,7 @@ def main(
         panel_peer,
         environ,
         core_base,
+        hostname,
     )
     if args.command == "serve":
         # Before the shared connection: a cycle opens its own, and serve owns its errors.
@@ -231,16 +238,18 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _serve(args: argparse.Namespace, env: _Env) -> int:
-    """Check options and database once, start the panel and the publisher, then loop.
+    """Check options and database once, start the panel, the publisher and the installer, then loop.
 
-    Only a start error ends it. The token is read once, here; without one the
-    publisher does not start. On the way out the publisher stops before the panel.
+    Only a start error ends it. The token is read once, here; without one neither
+    the publisher nor the card installer starts. On the way out the publisher stops
+    before the panel; nobody waits for the installer.
     """
     token = parse_supervisor_token(env.environ.get("SUPERVISOR_TOKEN"))
     try:
         options = load_app_options(args.options)
         store.connect(args.db).close()
         publisher = None if token is None else _publisher(token, options, args.db, env)
+        installer = None if token is None else _installer(token, options, env)
         panel = ingress.Panel(
             trusted_peer=env.panel_peer,
             open_database=functools.partial(store.connect, args.db),
@@ -258,6 +267,10 @@ def _serve(args: argparse.Namespace, env: _Env) -> int:
             else:
                 publisher.start()
                 running.callback(publisher.stop)
+            if installer is None:
+                print(card_install.NO_TOKEN_LINE, file=env.err)
+            else:
+                card_install.start(installer)
             service.serve(
                 args.db,
                 options,
@@ -288,6 +301,17 @@ def _publisher(
             clock=env.clock,
             err=env.err,
         )
+    )
+
+
+def _installer(token: Secret, options: AppOptions, env: _Env) -> card_install.Installer:
+    """Both clients reach Core through ``env.core_base``; the WebSocket lives beside ``/api``."""
+    return card_install.Installer(
+        core_ws.CoreWs(token, base=env.core_base.rstrip("/").removesuffix("/api")),
+        core_api.CoreApi(token, base=env.core_base),
+        card_install.desired_module(options.dashboard_card, env.hostname()),
+        err=env.err,
+        sleep=env.sleep,
     )
 
 

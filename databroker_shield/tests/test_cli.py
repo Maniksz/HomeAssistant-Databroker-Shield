@@ -18,7 +18,10 @@ import urllib.parse
 from datetime import UTC, datetime
 from pathlib import Path
 
-from databroker_shield import people, store, ui_text
+from databroker_shield import __version__, people, store, ui_text
+from databroker_shield.card_install import NO_TOKEN_LINE as CARD_NO_TOKEN_LINE
+from databroker_shield.card_install import THREAD_NAME as CARD_THREAD
+from databroker_shield.card_resource import DATA_HEADER, OWN_PREFIX
 from databroker_shield.cli import main
 from databroker_shield.ha_publisher import NO_TOKEN_LINE
 from tests.imap_fake import (
@@ -29,6 +32,7 @@ from tests.imap_fake import (
     mail,
     plain_imap,
 )
+from tests.core_ws_fake import FakeCoreWs
 
 FIXTURES = Path(__file__).parent / "fixtures" / "upstream"
 NOW = datetime(2026, 12, 17, 9, 0, tzinfo=UTC)
@@ -807,7 +811,11 @@ class ServeCommandTest(ServeTestCase):
         code, out, err = self.serve(self.options(), clock=clock)
 
         self.assertEqual((code, out), (1, ""))
-        self.assertEqual(err, f"{NO_TOKEN_LINE}\nerror: unexpected RuntimeError; the app stops\n")
+        self.assertEqual(
+            err,
+            f"{NO_TOKEN_LINE}\n{CARD_NO_TOKEN_LINE}\n"
+            "error: unexpected RuntimeError; the app stops\n",
+        )
 
     def test_valid_options_run_a_cycle_and_print_its_status_block(self) -> None:
         slept = []
@@ -936,7 +944,9 @@ class ServeCommandTest(ServeTestCase):
         with contextlib.closing(store.connect(self.db)) as conn:
             (runs,) = conn.execute("SELECT count(*) FROM sync_run").fetchone()
         self.assertEqual(runs, 1)
-        self.assertFalse([t for t in threading.enumerate() if t.name == "ha-publisher"])
+        self.assertFalse(
+            [t for t in threading.enumerate() if t.name in ("ha-publisher", CARD_THREAD)]
+        )
 
     def test_without_a_token_the_off_line_is_written_once_before_the_first_cycle(self) -> None:
         out, err = io.StringIO(), io.StringIO()
@@ -960,7 +970,7 @@ class ServeCommandTest(ServeTestCase):
                 environ={},
             )
 
-        self.assertEqual(cycles, [f"{NO_TOKEN_LINE}\n"] * 2)
+        self.assertEqual(cycles, [f"{NO_TOKEN_LINE}\n{CARD_NO_TOKEN_LINE}\n"] * 2)
 
 
 TOKEN = "Sentinel-Token-4c1e"
@@ -982,12 +992,15 @@ class LoopbackCore(http.server.ThreadingHTTPServer):
     """Core's REST API under /core/api on loopback: states in memory, every request recorded.
 
     A post answers 201 for a new entity and 200 for a held one; a wrong token answers 401.
+    The WebSocket upgrade at /core/websocket goes to ``websocket``, which records it
+    apart from the REST requests, as the Supervisor's proxy serves both on one port.
     """
 
     daemon_threads = False
 
     def __init__(self) -> None:
         super().__init__(("127.0.0.1", 0), _CoreHandler)
+        self.websocket = FakeCoreWs(TOKEN)
         self.states: dict[str, dict] = {NOTIFY_ENTITY: {"state": "unknown", "attributes": {}}}
         self.requests: list[CoreRequest] = []
         self.lock = threading.Lock()
@@ -1018,8 +1031,13 @@ class _CoreHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _answer(self) -> None:
-        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         core = self.server
+        if self.command == "GET" and self.path == "/core/websocket":
+            core.websocket.heads.append(f"{self.requestline}\r\n{self.headers}".encode())
+            core.websocket.serve(self.connection, self.headers.get("Sec-WebSocket-Key", ""))
+            self.close_connection = True
+            return None
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         with core.lock:
             core.requests.append(
                 CoreRequest(self.command, self.path, list(self.headers.items()), body)
@@ -1087,6 +1105,7 @@ class ServeWithCoreTest(ServeTestCase):
                     panel_peer="127.0.0.1",
                     environ={"SUPERVISOR_TOKEN": TOKEN},
                     core_base=core.base(),
+                    hostname=lambda: "local-databroker-shield",
                 )
 
         loop = threading.Thread(target=run)
@@ -1105,6 +1124,7 @@ class ServeWithCoreTest(ServeTestCase):
         )
         self.panel(port, "POST", "/add-person", result, form.encode())
         self.assertTrue(_eventually(lambda: _paths(core, "POST", f"/states/{PERSON_SENSOR}")))
+        self.assertTrue(_eventually(lambda: CARD_INSTALLED in err.getvalue()))
 
         release.set()
         loop.join(30)
@@ -1112,6 +1132,7 @@ class ServeWithCoreTest(ServeTestCase):
         result["requests"] = core.recorded()
         result["states"] = dict(core.states)
         result["threads"] = [t.name for t in threading.enumerate()]
+        result["websocket"] = core.websocket
         return result
 
     def panel(self, port: int, method: str, path: str, result: dict, body: bytes = b"") -> str:
@@ -1132,7 +1153,7 @@ class ServeWithCoreTest(ServeTestCase):
         """Covers R6, R13 and AE4: the cycle's outcome and its digest reach Core."""
         result = self.run_scenario()
 
-        self.assertEqual(result["err"].getvalue(), "")
+        self.assertEqual(result["err"].getvalue(), f"{CARD_INSTALLED}\n")
         after_cycle = [(r.method, r.path.split("/core/api")[1]) for r in result["after_cycle"]]
         self.assertEqual(after_cycle[0], ("GET", "/states"))
         self.assertIn(("POST", f"/states/{WORK_SENSOR}"), after_cycle)
@@ -1156,15 +1177,45 @@ class ServeWithCoreTest(ServeTestCase):
         )
         self.assertNotIn("ha-publisher", result["threads"])
 
-    def test_token_and_password_appear_nowhere_but_the_authorization_header(self) -> None:
-        """Covers AE6, R4 and R17."""
+    def test_installs_the_card_module_with_the_slug_from_the_hostname(self) -> None:
+        """Covers AE1 through serve: the installer runs beside the publisher and ends."""
         result = self.run_scenario()
 
-        shown = [result["out"].getvalue(), result["err"].getvalue(), *result["responses"]]
+        fake = result["websocket"]
+        self.assertEqual(
+            [command["type"] for command in fake.commands()],
+            ["get_config", "lovelace/info", "lovelace/resources", "lovelace/resources/create"],
+        )
+        (item,) = fake.model.resources
+        self.assertEqual(item["type"], "module")
+        self.assertTrue(item["url"].startswith(OWN_PREFIX))
+        self.assertIn(
+            f'const APP = {{ slug: "local_databroker_shield", version: "{__version__}" }};',
+            urllib.parse.unquote(item["url"].removeprefix(DATA_HEADER)),
+        )
+        self.assertTrue(_eventually(lambda: CARD_THREAD not in _thread_names()))
+
+    def test_token_and_password_appear_nowhere_but_the_authorization_header(self) -> None:
+        """Covers AE6, AE9, R4, R14 and R17; the WebSocket carries the token only in ``auth``."""
+        result = self.run_scenario()
+
+        fake = result["websocket"]
+        auth = [text for text in fake.texts() if json.loads(text)["type"] == "auth"]
+        self.assertEqual([json.loads(t) for t in auth], [{"type": "auth", "access_token": TOKEN}])
+        shown = [
+            result["out"].getvalue(),
+            result["err"].getvalue(),
+            *result["responses"],
+            *(text for text in fake.texts() if text not in auth),
+            *(urllib.parse.unquote(item["url"]) for item in fake.model.resources),
+            *(head.decode() for head in fake.heads),
+        ]
+        files = [p for p in self.tmp.rglob("*") if p.is_file() and p.name != "options.json"]
+        self.assertTrue(files)
         for secret in (TOKEN, SENTINEL):
             for text in shown:
                 self.assertNotIn(secret, text)
-            for path in self.tmp.glob("test.sqlite3*"):
+            for path in files:
                 with self.subTest(path=path.name):
                     self.assertNotIn(secret.encode(), path.read_bytes())
         self.assertGreater(len(result["requests"]), 3)
@@ -1178,6 +1229,13 @@ class ServeWithCoreTest(ServeTestCase):
                     self.assertNotIn(secret.encode(), request.body)
                     for value in others:
                         self.assertNotIn(secret, value)
+
+
+CARD_INSTALLED = 'card: dashboard card installed; reload the browser to find it under "Add card"'
+
+
+def _thread_names() -> list[str]:
+    return [t.name for t in threading.enumerate()]
 
 
 def _paths(core: LoopbackCore, method: str, prefix: str) -> bool:

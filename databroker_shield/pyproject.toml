@@ -42,8 +42,10 @@ source_paths = ["src"]
 do_not_mutate = [
     "src/databroker_shield/__init__.py",
     "src/databroker_shield/__main__.py",
+    "src/databroker_shield/card_install.py",
     "src/databroker_shield/cli.py",
     "src/databroker_shield/core_api.py",
+    "src/databroker_shield/core_ws.py",
     "src/databroker_shield/fetch.py",
     "src/databroker_shield/imap_client.py",
     "src/databroker_shield/ingress.py",
