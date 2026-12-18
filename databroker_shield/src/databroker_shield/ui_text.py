@@ -282,6 +282,11 @@ SENDING_OFF_TEXT = (
 )
 SENDING_READY = "Versand bereit"
 SENDING_PAUSED = "Versand pausiert"
+SENDING_BLOCKED = "Versand gestoppt"
+SENDING_BLOCKED_TEXT = (
+    "Der Mailserver hat die Anmeldung abgelehnt. Bis zum nächsten Start der App wird nichts"
+    " gesendet. Prüfe das App-Passwort im Tab „Konfiguration“."
+)
 PAUSE_REASONS: Mapping[PauseReason, str] = {
     PauseReason.QUOTA: "Der Mailserver meldet sein Tageslimit erreicht",
     PauseReason.RATE_LIMITED: "Der Mailserver bremst den Versand",

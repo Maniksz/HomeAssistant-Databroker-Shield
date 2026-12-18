@@ -51,6 +51,11 @@ from databroker_shield.upstream import RecordKey, RecordKind
 
 type DigestLine = tuple[str, str | None, str | None, str, str]
 """Broker key, recipient, broker-part hash, law and preview hash of one open request."""
+_TO_DRAFT = (
+    "UPDATE request SET status = 'draft', approved_at = NULL, approved_recipient = NULL,"
+    " approved_text_sha = NULL, approved_broker_sha = NULL, letter_id = NULL"
+)
+"""Returns requests to draft; the caller adds the WHERE clause."""
 
 
 class Approval(StrEnum):
@@ -129,6 +134,18 @@ class Review:
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class Claimable:
+    """A person's approved, unclaimed requests that may still go out as the owner approved them."""
+
+    person: Person
+    records: Mapping[RecordKey, StoredRecord]
+    brokers: Mapping[str, tuple[StoredRequest, ...]]
+    """By broker key: the requests one letter covers."""
+    recipients: Mapping[str, str]
+    """By broker key: the address the owner approved, which still resolves."""
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class _Stamp:
     """What an approval stores on a request: the address and the hashes the owner saw."""
 
@@ -161,6 +178,10 @@ class _Line:
             recipient=self.check.recipient, text_sha=self.text_sha, broker_sha=self.broker_sha
         )
         return None if stamp == self.stored else stamp
+
+    def current(self) -> bool:
+        """Whether the request may go out with the stamp it carries."""
+        return isinstance(self.check, Sendable) and self.due() is None
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -265,10 +286,7 @@ def withdraw_owned(conn: sqlite3.Connection, owner: HaUser, person_id: int) -> W
     with transaction(conn):
         people.owned_person(conn, owner, person_id)
         returned = conn.execute(
-            "UPDATE request SET status = 'draft', approved_at = NULL,"
-            " approved_recipient = NULL, approved_text_sha = NULL,"
-            " approved_broker_sha = NULL, letter_id = NULL"
-            " WHERE person_id = :person AND status = 'approved' AND NOT EXISTS"
+            f"{_TO_DRAFT} WHERE person_id = :person AND status = 'approved' AND NOT EXISTS"
             " (SELECT 1 FROM letter l WHERE l.id = request.letter_id AND l.state = :sending)",
             {"person": person_id, "sending": LetterState.SENDING.value},
         ).rowcount
@@ -305,6 +323,52 @@ def requeue_owned(conn: sqlite3.Connection, owner: HaUser, person_id: int, lette
             "UPDATE letter SET state = ? WHERE id = ?",
             (LetterState.SUPERSEDED.value, letter_id),
         )
+
+
+def recheck(
+    conn: sqlite3.Connection, person_id: int, *, now: datetime, work_mailbox: str
+) -> Claimable:
+    """Check a person's approved, unclaimed requests again right before sending (R10, Q13).
+
+    A request that no longer applies returns to draft alone. Any other hold, or a
+    stamp that differs from what the page would show now, returns every such request
+    of that broker to draft, so a broker never gets one law alone because another
+    law's text changed. Runs inside the caller's transaction; not owner-scoped,
+    because only the sender calls it, for a person that exists.
+    """
+    person = people.find_person(conn, person_id)
+    if person is None:
+        raise NotFound()
+    snapshot = _snapshot(conn, person, now, work_mailbox)
+    by_broker: dict[str, list[_Line]] = {}
+    for line in snapshot.lines:
+        if line.stored is not None:
+            by_broker.setdefault(line.request.broker_key, []).append(line)
+    keep: dict[str, tuple[StoredRequest, ...]] = {}
+    drop: list[int] = []
+    for key, lines in by_broker.items():
+        gone = [line for line in lines if _no_longer_applies(line)]
+        if all(line.current() for line in lines if line not in gone):
+            drop += [line.request.id for line in gone]
+            kept = tuple(line.request for line in lines if line not in gone)
+            if kept:
+                keep[key] = kept
+        else:
+            drop += [line.request.id for line in lines]
+    conn.executemany(
+        f"{_TO_DRAFT} WHERE id = ? AND status = 'approved' AND letter_id IS NULL",
+        [(request_id,) for request_id in drop],
+    )
+    recipients = {
+        line.request.broker_key: line.stored.recipient
+        for line in snapshot.lines
+        if line.stored is not None and line.request.broker_key in keep
+    }
+    return Claimable(person=person, records=snapshot.records, brokers=keep, recipients=recipients)
+
+
+def _no_longer_applies(line: _Line) -> bool:
+    return isinstance(line.check, Held) and line.check.reason is Hold.NO_LONGER_APPLIES
 
 
 def active_pause(conn: sqlite3.Connection, now: datetime) -> Pause | None:

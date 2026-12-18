@@ -370,6 +370,36 @@ class SmtpLoginTest(MailboxCheckTestCase):
 
         self.assertEqual(check.run(), Unexpected(name="ValueError"))
 
+    def test_a_login_the_sender_saw_refused_blocks_the_test_before_any_connection(
+        self,
+    ) -> None:
+        refused = threading.Event()
+        imap = self.serve(_gmail())
+        check = MailboxCheck(
+            _settings(imap.port), connect=self.connector, clock=self.clock, login_refused=refused
+        )
+        refused.set()
+
+        self.assertEqual(check.run(), BlockedUntilRestart())
+        self.assertEqual(self.connector.calls, 0)
+        self.assertIsNone(check.last())
+
+    def test_a_login_the_test_saw_refused_stops_the_sender_too(self) -> None:
+        refused = threading.Event()
+        imap, smtp = self.serve(_gmail()), self.serve_smtp(replies={Step.AUTH: "535 5.7.8"})
+        check = MailboxCheck(
+            _settings(imap.port),
+            connect=self.connector,
+            clock=self.clock,
+            smtp=_smtp_settings(smtp.port),
+            smtp_login=functools.partial(log_in, tls=self.certificate.trusting_context),
+            login_refused=refused,
+        )
+
+        check.run()
+
+        self.assertTrue(refused.is_set())
+
     def test_without_smtp_settings_the_test_never_logs_in_to_smtp(self) -> None:
         def never(settings: SmtpSettings):
             raise AssertionError("must not log in to SMTP")

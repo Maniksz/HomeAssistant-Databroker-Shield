@@ -13,6 +13,7 @@ import secrets
 import socket
 import sqlite3
 import sys
+import threading
 import time
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
@@ -34,7 +35,9 @@ from databroker_shield import (
     report,
     requests,
     scan,
+    sender,
     service,
+    smtp_client,
     store,
 )
 from databroker_shield.settings import (
@@ -42,6 +45,7 @@ from databroker_shield.settings import (
     AppOptions,
     Secret,
     SettingsError,
+    SmtpSettings,
     load_app_options,
     load_options,
     parse_supervisor_token,
@@ -91,6 +95,8 @@ class _Env:
     """Where Core's REST API answers; the Supervisor's proxy in production."""
     hostname: Callable[[], str]
     """The container's hostname, which the Supervisor sets from the app's slug."""
+    smtp_send: sender.Send
+    smtp_login: Callable[[SmtpSettings], smtp_client.LoginOutcome]
 
 
 def main(
@@ -107,6 +113,8 @@ def main(
     environ: Mapping[str, str] = os.environ,
     core_base: str = core_api.DEFAULT_BASE,
     hostname: Callable[[], str] = socket.gethostname,
+    smtp_send: sender.Send = smtp_client.send,
+    smtp_login: Callable[[SmtpSettings], smtp_client.LoginOutcome] = smtp_client.log_in,
 ) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
@@ -124,6 +132,8 @@ def main(
         environ,
         core_base,
         hostname,
+        smtp_send,
+        smtp_login,
     )
     if args.command == "serve":
         # Before the shared connection: a cycle opens its own, and serve owns its errors.
@@ -239,29 +249,46 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _serve(args: argparse.Namespace, env: _Env) -> int:
-    """Check options and database once, start the panel, the publisher and the installer, then loop.
+    """Check options and database once, start the panel and the background threads, then loop.
 
-    Only a start error ends it. The token is read once, here; without one neither
-    the publisher nor the card installer starts. On the way out the publisher stops
-    before the panel; nobody waits for the installer.
+    Only a start error ends it. The start-time recovery runs once, before the panel
+    and the sender. The token is read once, here; without one neither the publisher
+    nor the card installer starts, and without SMTP settings no sender starts. On
+    the way out the sender stops first, then the publisher, then the panel; nobody
+    waits for the installer.
     """
     token = parse_supervisor_token(env.environ.get("SUPERVISOR_TOKEN"))
     try:
         options = load_app_options(args.options)
-        store.connect(args.db).close()
+        with closing(store.connect(args.db)) as conn:
+            recovered = sender.recover(conn)
+        if recovered:
+            print(sender.recovered_line(recovered), file=env.err)
         publisher = None if token is None else _publisher(token, options, args.db, env)
         installer = None if token is None else _installer(token, options, env)
+        code_key = secrets.token_bytes(32)
+        login_refused = threading.Event()
+        sending = (
+            None
+            if options.smtp is None
+            else _sender(options.smtp, args.db, code_key, login_refused, publisher, env)
+        )
         panel = ingress.Panel(
             trusted_peer=env.panel_peer,
             open_database=functools.partial(store.connect, args.db),
             mailbox=options.mailbox,
             smtp=options.smtp,
+            smtp_login=env.smtp_login,
+            login_refused=login_refused,
             imap_factory=env.imap_factory,
             key=secrets.token_bytes(32),
-            code_key=secrets.token_bytes(32),
+            code_key=code_key,
             clock=env.clock,
             err=env.err,
-            on_change=_nothing if publisher is None else publisher.changed,
+            on_change=_each(
+                _nothing if publisher is None else publisher.changed,
+                _nothing if sending is None else sending.wake,
+            ),
         )
         with ExitStack() as running:
             running.callback(ingress.stop, ingress.start(env.panel_address, panel))
@@ -274,6 +301,9 @@ def _serve(args: argparse.Namespace, env: _Env) -> int:
                 print(card_install.NO_TOKEN_LINE, file=env.err)
             else:
                 card_install.start(installer)
+            if sending is not None:
+                sending.start()
+                running.callback(sending.stop)  # registered last, so it stops first
             service.serve(
                 args.db,
                 options,
@@ -307,6 +337,29 @@ def _publisher(
     )
 
 
+def _sender(
+    smtp: SmtpSettings,
+    db: str,
+    code_key: bytes,
+    login_refused: threading.Event,
+    publisher: ha_publisher.PublisherThread | None,
+    env: _Env,
+) -> sender.SenderThread:
+    """The one sender of the process; it shares the code key and the login block with the panel."""
+    return sender.SenderThread(
+        sender.Sender(
+            smtp,
+            open_database=functools.partial(store.connect, db),
+            send=env.smtp_send,
+            code_key=code_key,
+            clock=env.clock,
+            login_refused=login_refused,
+            on_change=_nothing if publisher is None else publisher.changed,
+            err=env.err,
+        )
+    )
+
+
 def _installer(token: Secret, options: AppOptions, env: _Env) -> card_install.Installer:
     """Both clients reach Core through ``env.core_base``; the WebSocket lives beside ``/api``."""
     return card_install.Installer(
@@ -319,7 +372,17 @@ def _installer(token: Secret, options: AppOptions, env: _Env) -> card_install.In
 
 
 def _nothing(*_: object) -> None:
-    """No publisher: nobody listens to panel writes or cycles."""
+    """No publisher or no sender: nobody listens to panel writes, cycles or sends."""
+
+
+def _each(*callbacks: Callable[[], None]) -> Callable[[], None]:
+    """The panel's ``on_change``: tell the publisher and the sender, in order."""
+
+    def call() -> None:
+        for callback in callbacks:
+            callback()
+
+    return call
 
 
 def _sync(args: argparse.Namespace, conn: sqlite3.Connection, env: _Env) -> int:

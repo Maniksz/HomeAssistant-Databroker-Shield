@@ -26,6 +26,7 @@ from databroker_shield.applicability import applicable_entries
 from databroker_shield.people import HaUser
 from databroker_shield.sending import Hold, PauseReason
 from databroker_shield.settings import MailboxSettings, Secret, SmtpSecurity, SmtpSettings
+from databroker_shield.smtp_client import LoginRefused
 from databroker_shield.ui_forms import Form, Problem, mint_token
 from databroker_shield.ui_text import Banner, FixedPage, Notice
 from tests.imap_fake import Behaviour, FakeFolder, FakeImapServer
@@ -58,6 +59,10 @@ FORM_TYPE = "application/x-www-form-urlencoded"
 
 def _no_imap(host, port):
     raise AssertionError("unexpected mail server connection")
+
+
+def _no_smtp_login(settings):
+    raise AssertionError("unexpected SMTP login")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -105,6 +110,8 @@ class PanelTestCase(unittest.TestCase):
             "key": KEY,
             "code_key": CODE_KEY,
             "smtp": None,
+            "smtp_login": _no_smtp_login,
+            "login_refused": threading.Event(),
             "clock": lambda: NOW,
             "err": self.err,
             "timeout": 2.0,
@@ -1094,7 +1101,9 @@ def _gmail() -> list[FakeFolder]:
 
 
 class MailboxTest(PanelTestCase):
-    def start_with_mailbox(self, before=None, **behaviour) -> tuple[Connector, Clock]:
+    def start_with_mailbox(
+        self, before=None, panel: dict | None = None, **behaviour
+    ) -> tuple[Connector, Clock]:
         imap = FakeImapServer(_gmail(), Behaviour(**behaviour)).start()
         self.addCleanup(imap.stop)
         connector, clock = Connector(before), Clock()
@@ -1105,7 +1114,7 @@ class MailboxTest(PanelTestCase):
             password=Secret(SENTINEL),
             address=MAILBOX,
         )
-        self.start(mailbox=settings, imap_factory=connector, clock=clock)
+        self.start(mailbox=settings, imap_factory=connector, clock=clock, **(panel or {}))
         return connector, clock
 
     def test_test_redirects_and_the_page_shows_the_stored_result_without_a_new_test(self) -> None:
@@ -1171,6 +1180,39 @@ class MailboxTest(PanelTestCase):
         self.assertEqual([reply.header("Location") for reply in first], ["mailbox?done=test-run"])
         self.assertEqual(connector.calls, 1)
         self.assertEqual(self.err.getvalue(), "")
+
+    def test_the_test_logs_in_to_smtp_and_a_refused_login_stops_the_sender(self) -> None:
+        logins: list[SmtpSettings] = []
+        refused = threading.Event()
+
+        def smtp_login(settings: SmtpSettings) -> LoginRefused:
+            logins.append(settings)
+            return LoginRefused()
+
+        self.start_with_mailbox(
+            panel={"smtp": SMTP, "smtp_login": smtp_login, "login_refused": refused}
+        )
+
+        reply = self.post(Form.MAILBOX_TEST, {})
+
+        self.assertEqual(reply.header("Location"), "mailbox?done=test-run")
+        self.assertEqual(logins, [SMTP])
+        self.assertTrue(refused.is_set())
+
+    def test_a_login_the_sender_saw_refused_blocks_the_test_and_shows_on_the_page(self) -> None:
+        refused = threading.Event()
+        refused.set()
+        connector, _ = self.start_with_mailbox(panel={"smtp": SMTP, "login_refused": refused})
+
+        reply = self.post(Form.MAILBOX_TEST, {})
+        page = Parsed(self.get("/mailbox").body)
+
+        self.assertEqual(reply.header("Location"), "mailbox?done=blocked")
+        self.assertEqual(connector.calls, 0)
+        self.assertIn(ui_text.BLOCKED_UNTIL_RESTART, page.text)
+        self.assertEqual(page.forms_to("mailbox-test"), [])
+        (line,) = page.by_class("sending")
+        self.assertEqual(line.text, f"{ui_text.SENDING_BLOCKED} {ui_text.SENDING_BLOCKED_TEXT}")
 
     def test_test_without_a_mailbox_returns_to_the_page(self) -> None:
         reply = self.post(Form.MAILBOX_TEST, {})
@@ -1467,7 +1509,7 @@ class ApprovalTest(PanelTestCase):
         (banner,) = Parsed(reply.body).by_class("banner")
         self.assertEqual(banner.text, ui_text.BANNERS[Banner.DATA_CHANGED])
         self.assertEqual(self.statuses(), {"draft": EU_BROKERS})
-        self.assertEqual(len(self.calls), calls)
+        self.assertEqual(len(self.calls), calls + 1, "the kept derivation reaches the sensors")
 
     def test_withdrawing_returns_the_approved_requests_to_drafts(self) -> None:
         """Covers AE6."""
@@ -1568,6 +1610,31 @@ class ApprovalTest(PanelTestCase):
         self.assertEqual(person.by_class("sending")[0].text, wanted)
         (line,) = mailbox.by_class("sending")
         self.assertEqual(line.text, wanted)
+
+
+class LoginBlockTest(PanelTestCase):
+    def test_a_refused_login_shows_on_the_person_page_and_hides_the_pause(self) -> None:
+        """Covers R16: the block stops sending until the app restarts."""
+        refused = threading.Event()
+        refused.set()
+        self.start(smtp=SMTP, login_refused=refused)
+        with contextlib.closing(store.connect(self.db)) as conn:
+            person_id = people.add_owned_person(
+                conn,
+                people.parse_ha_user([USER_A]),
+                "Erika Muster",
+                people.parse_email("erika@example.org"),
+                now=NOW,
+            )
+            conn.execute(
+                "INSERT INTO send_pause (id, until, reason) VALUES (1, ?, 'quota')",
+                (store.utc_iso(NOW + timedelta(hours=3)),),
+            )
+
+        page = Parsed(self.get(f"/person?id={person_id}").body)
+
+        wanted = f"{ui_text.SENDING_BLOCKED} {ui_text.SENDING_BLOCKED_TEXT}"
+        self.assertEqual([line.text for line in page.by_class("sending")], [wanted, wanted])
 
 
 class RenameTest(PanelTestCase):

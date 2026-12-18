@@ -16,6 +16,7 @@ import ssl
 import subprocess
 import sys
 import threading
+from collections.abc import Callable
 from enum import StrEnum
 from pathlib import Path
 
@@ -54,6 +55,8 @@ class Script:
     """Close the connection at this step instead of answering."""
     auth: bool = True
     """Offer AUTH PLAIN inside TLS."""
+    on_data: Callable[[], None] | None = None
+    """Called in the server thread when DATA arrives, before the answer, while the client waits."""
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -202,6 +205,8 @@ class FakeSmtpServer:
         elif verb == "RCPT":
             self._answer(conn, Step.RCPT, b"250 2.1.5 ok")
         elif verb == "DATA":
+            if self.script.on_data is not None:
+                self.script.on_data()
             self._answer(conn, Step.DATA, b"354 go ahead")
             if self.script.replies.get(Step.DATA) is None:
                 content = conn.read_content()

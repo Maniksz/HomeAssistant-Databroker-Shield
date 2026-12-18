@@ -215,6 +215,7 @@ def person_page(**changes: object) -> bytes:
         "nothing_to_draft": None,
         "sending": False,
         "pause": None,
+        "blocked": False,
         "codes": {},
     }
     view.update(changes)
@@ -238,6 +239,7 @@ def mailbox_page(**changes: object) -> bytes:
         "last": None,
         "sending": True,
         "pause": None,
+        "blocked": False,
     }
     view.update(changes)
     return ui_pages.mailbox_page(ui_pages.MailboxView(**view))  # type: ignore[arg-type]
@@ -1555,22 +1557,30 @@ class ProgressTest(unittest.TestCase):
             (button.attrs, button.text), ({"class": "button secondary"}, "Freigabe zurücknehmen")
         )
 
-    def test_the_sending_line_says_off_ready_or_paused_until_when_and_why(self) -> None:
+    def test_the_sending_line_says_off_stopped_ready_or_paused_until_when_and_why(self) -> None:
         until = AT + timedelta(hours=24)
+        pause = Pause(until=until, reason=PauseReason.QUOTA)
+        stopped = (
+            "Versand gestoppt Der Mailserver hat die Anmeldung abgelehnt. Bis zum nächsten Start"
+            " der App wird nichts gesendet. Prüfe das App-Passwort im Tab „Konfiguration“."
+        )
         cases = {
-            "off": (False, None, SENDING_OFF, "badge"),
-            "ready": (True, None, "Versand bereit", "badge ok"),
+            "off": (False, None, False, SENDING_OFF, "badge"),
+            "off, also when blocked": (False, pause, True, SENDING_OFF, "badge"),
+            "ready": (True, None, False, "Versand bereit", "badge ok"),
             "paused": (
                 True,
-                Pause(until=until, reason=PauseReason.QUOTA),
+                pause,
+                False,
                 "Versand pausiert bis 18.12.2026, 10:15:03 UTC:"
                 " Der Mailserver meldet sein Tageslimit erreicht.",
                 "badge warn",
             ),
+            "stopped, also when paused": (True, pause, True, stopped, "badge warn"),
         }
-        for name, (sending, pause, text, badge) in cases.items():
+        for name, (sending, pause, blocked, text, badge) in cases.items():
             with self.subTest(name):
-                parsed = Parsed(person_page(sending=sending, pause=pause))
+                parsed = Parsed(person_page(sending=sending, pause=pause, blocked=blocked))
                 line, *_ = parsed.by_class("sending")
                 self.assertEqual((line.tag, line.text), ("p", text))
                 self.assertIn(line.text, card(parsed, "Stand").text)
@@ -1593,6 +1603,11 @@ class ProgressTest(unittest.TestCase):
 
         self.assertIn("Versand pausiert", card(paused, "Kontaktdaten").text)
         self.assertNotIn("Versand", card(ready, "Kontaktdaten").text)
+
+    def test_a_refused_login_shows_beside_the_addresses_too(self) -> None:
+        blocked = Parsed(person_page(sending=True, blocked=True))
+
+        self.assertIn("Versand gestoppt", card(blocked, "Kontaktdaten").text)
 
 
 class RenameTest(unittest.TestCase):
@@ -1785,6 +1800,16 @@ class MailboxPageTest(unittest.TestCase):
         self.assertIn("Letzter Test: noch kein Test", parsed.text)
         self.assertEqual(parsed.by_class("result"), [])
 
+    def test_a_login_the_sender_saw_refused_blocks_the_test_before_the_first_one(self) -> None:
+        parsed = Parsed(mailbox_page(blocked=True))
+
+        self.assertIn("Letzter Test: noch kein Test", parsed.text)
+        (blocked,) = parsed.by_class("blocked")
+        self.assertTrue(
+            blocked.text.startswith("Bis zum nächsten Start der App läuft kein weiterer")
+        )
+        self.assertEqual(parsed.forms, [])
+
     def test_last_outcome_is_worded_with_its_time(self) -> None:
         cases = {
             Ok(roles=(FolderRole.MAIN, FolderRole.JUNK)): (
@@ -1820,7 +1845,7 @@ class MailboxPageTest(unittest.TestCase):
         last = LastCheck(outcome=Failed(category=MailboxFailure.LOGIN), at=AT)
         for notice in (None, Notice.TEST_RUN, Notice.BLOCKED):
             with self.subTest(notice=notice):
-                parsed = Parsed(mailbox_page(last=last, notice=notice))
+                parsed = Parsed(mailbox_page(last=last, notice=notice, blocked=True))
                 (blocked,) = parsed.by_class("blocked")
                 self.assertTrue(
                     blocked.text.startswith("Bis zum nächsten Start der App läuft kein weiterer")
@@ -1945,7 +1970,7 @@ def every_page() -> dict[str, bytes]:
         "mailbox cooling": mailbox_page(
             last=LastCheck(outcome=Ok(roles=()), at=AT), notice=Notice.COOLING
         ),
-        "mailbox blocked": mailbox_page(last=blocked, notice=Notice.BLOCKED),
+        "mailbox blocked": mailbox_page(last=blocked, notice=Notice.BLOCKED, blocked=True),
         "mailbox not configured": mailbox_page(mailbox=None, sending=False),
         "mailbox paused": mailbox_page(pause=Pause(until=AT, reason=PauseReason.SPAM)),
         "mailbox untested": mailbox_page(),
@@ -2372,14 +2397,14 @@ class OutlineTest(unittest.TestCase):
         setup = ["section.card", "div.card-head", "h2", "span.badge.ok.state"]
         test = ["section.card", "h2", "p.hint"]
         self.assertEqual(
-            outline(mailbox_page(last=last, notice=Notice.COOLING)),
+            outline(mailbox_page(last=last, notice=Notice.COOLING, blocked=True)),
             [
                 *intro,
                 "p.notice",
                 *setup,
                 *["dl", "dt", "dd", "dt", "dd"],
                 "p.sending",
-                "span.badge.ok",
+                "span.badge.warn",
                 "p.hint",
                 *test,
                 *["p", "p.result.failed", "p.blocked", "p.hint"],

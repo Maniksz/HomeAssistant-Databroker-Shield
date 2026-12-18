@@ -4,9 +4,10 @@ It reuses ``open_mailbox``, so it sends only CAPABILITY, LOGIN, LIST and
 LOGOUT, and the password stays inside the login call. With sending set up, it
 then logs in to SMTP with ``smtp_client.log_in`` and quits without sending; an
 IMAP failure skips that step, so a wrong password is tried once. After "login
-refused" from either server no test runs again until the app restarts, so a
-wrong password cannot lock the account. An unexpected error is named by its
-class only, because its text could carry a secret.
+refused" from either server, here or in the sender, no test runs again and
+nothing is sent until the app restarts, so a wrong password cannot lock the
+account. An unexpected error is named by its class only, because its text could
+carry a secret.
 """
 
 import dataclasses
@@ -104,12 +105,15 @@ class MailboxCheck:
         clock: Callable[[], datetime],
         smtp: SmtpSettings | None = None,
         smtp_login: Callable[[SmtpSettings], LoginOutcome] = log_in,
+        login_refused: threading.Event | None = None,
     ) -> None:
         self._mailbox = mailbox
         self._connect = connect
         self._clock = clock
         self._smtp = smtp
         self._smtp_login = smtp_login
+        self._login_refused = threading.Event() if login_refused is None else login_refused
+        """Set once a mail server refused the login; the sender shares it."""
         self._lock = threading.Lock()
         self._last: LastCheck | None = None
 
@@ -130,11 +134,15 @@ class MailboxCheck:
             self._lock.release()
 
     def _run_alone(self, mailbox: MailboxSettings) -> CheckAnswer:
+        if self._login_refused.is_set():
+            return BlockedUntilRestart()
         now = self._clock()
-        refusal = _refusal(self._last, now)
-        if refusal is not None:
-            return refusal
+        cooling = _cooling(self._last, now)
+        if cooling is not None:
+            return cooling
         outcome = self._test(mailbox)
+        if outcome == LOGIN_REFUSED:
+            self._login_refused.set()
         self._last = LastCheck(outcome=outcome, at=now)
         return outcome
 
@@ -153,11 +161,9 @@ class MailboxCheck:
             return Unexpected(name=type(error).__name__)
 
 
-def _refusal(last: LastCheck | None, now: datetime) -> Refusal | None:
+def _cooling(last: LastCheck | None, now: datetime) -> CoolingDown | None:
     if last is None:
         return None
-    if last.outcome == LOGIN_REFUSED:
-        return BlockedUntilRestart()
     until = last.at + COOLDOWN
     if now < until:
         return CoolingDown(until=until)

@@ -254,6 +254,23 @@ def record_code_sent(
     return cursor.rowcount == 1
 
 
+def drop_refused_code(conn: sqlite3.Connection, mail: CodeMail) -> None:
+    """Delete a code the mail server refused, unless it was asked for again meanwhile.
+
+    Its send log row stays, so the refused mail counts for the limits. Runs inside
+    the sender's transaction.
+    """
+    conn.execute(
+        "DELETE FROM email_code WHERE identity_id = ? AND state = ? AND created_at = ?",
+        (mail.identity_id, CodeState.QUEUED, mail.queued_at),
+    )
+
+
+def drop_every_code(conn: sqlite3.Connection) -> None:
+    """At a start every code dies: the key of its MAC lived only in the process before."""
+    conn.execute("DELETE FROM email_code")
+
+
 def confirm_code_owned(
     conn: sqlite3.Connection,
     owner: HaUser,

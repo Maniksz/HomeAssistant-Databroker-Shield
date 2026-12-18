@@ -44,6 +44,7 @@ from databroker_shield.mailbox_check import (
 from databroker_shield.people import HaUser
 from databroker_shield.requests import NothingToDraft
 from databroker_shield.settings import MailboxSettings, SmtpSettings
+from databroker_shield.smtp_client import LoginOutcome
 from databroker_shield.store import load_current
 from databroker_shield.ui_forms import (
     MAX_BODY_BYTES,
@@ -136,6 +137,10 @@ class Panel:
     imap_factory: Factory
     smtp: SmtpSettings | None
     """The sending settings the app started with; without them nothing is offered to send."""
+    smtp_login: Callable[[SmtpSettings], LoginOutcome]
+    """The connection test's SMTP login; ``smtp_client.log_in`` in production."""
+    login_refused: threading.Event
+    """Set once a mail server refused the login; shared with the sender until the app restarts."""
     key: bytes
     """The per-process CSRF key."""
     code_key: bytes
@@ -147,8 +152,9 @@ class Panel:
     on_change: Callable[[], None] = _nothing
     """Called once after each submission carried out, before its redirect is sent.
 
-    Also when it changed nothing, such as a region added twice; never after a refused,
-    forbidden, not-found or failed submission, a connection test or a page view.
+    Also when it changed nothing, such as a region added twice, and after an approval
+    refused because the data changed, whose derivation stays; never after any other
+    refused, forbidden, not-found or failed submission, a connection test or a page view.
     """
 
 
@@ -170,7 +176,14 @@ class PanelServer(ThreadingHTTPServer):
 
     def __init__(self, address: tuple[str, int], panel: Panel) -> None:
         self.panel = panel
-        self.check = MailboxCheck(panel.mailbox, connect=panel.imap_factory, clock=panel.clock)
+        self.check = MailboxCheck(
+            panel.mailbox,
+            connect=panel.imap_factory,
+            clock=panel.clock,
+            smtp=panel.smtp,
+            smtp_login=panel.smtp_login,
+            login_refused=panel.login_refused,
+        )
         super().__init__(address, _Handler)
         self.thread = threading.Thread(
             target=self.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
@@ -261,6 +274,7 @@ class _Handler(BaseHTTPRequestHandler):
                     last=self.server.check.last(),
                     sending=panel.smtp is not None,
                     pause=pause,
+                    blocked=panel.login_refused.is_set(),
                     notice=notice,
                 )
                 return Answer(status=HTTPStatus.OK, body=ui_pages.mailbox_page(view))
@@ -345,6 +359,8 @@ def _submit(
     try:
         location, person_id = _execute(conn, panel, user, command, now)
     except _NotDone as refused:
+        if refused.banner is Banner.DATA_CHANGED:
+            panel.on_change()  # the approval's derivation stays
         page = _form_page(conn, panel, user, command.person_id, banner=refused.banner)
         return Answer(status=HTTPStatus.BAD_REQUEST, body=page)
     except people.LastCurrentEmail:
@@ -561,6 +577,7 @@ def _form_page(
             nothing_to_draft=applicable if isinstance(applicable, NothingToDraft) else None,
             sending=panel.smtp is not None,
             pause=approval.active_pause(conn, now),
+            blocked=panel.login_refused.is_set(),
             codes=confirmation.live_codes(conn, user, person_id, now=now),
             refill=refill,
             banner=banner,

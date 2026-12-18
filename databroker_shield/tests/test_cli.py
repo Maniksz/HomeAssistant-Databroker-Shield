@@ -6,6 +6,7 @@ import http.client
 import http.server
 import io
 import json
+import queue
 import re
 import shutil
 import socket
@@ -25,6 +26,7 @@ from databroker_shield.card_install import THREAD_NAME as CARD_THREAD
 from databroker_shield.card_resource import DATA_HEADER, OWN_PREFIX
 from databroker_shield.cli import main
 from databroker_shield.ha_publisher import NO_TOKEN_LINE
+from databroker_shield.smtp_client import ConnectFailed, Sent
 from tests.imap_fake import (
     Behaviour,
     FakeFolder,
@@ -34,6 +36,7 @@ from tests.imap_fake import (
     plain_imap,
 )
 from tests.core_ws_fake import FakeCoreWs
+from tests.test_ui_pages import Parsed
 
 FIXTURES = Path(__file__).parent / "fixtures" / "upstream"
 NOW = datetime(2026, 12, 17, 9, 0, tzinfo=UTC)
@@ -754,6 +757,20 @@ def _free_port() -> int:
 class ServeTestCase(CliTestCase):
     """Helpers for serve; no tests of its own."""
 
+    def setUp(self) -> None:
+        super().setUp()
+        self.smtp_calls: list[str] = []
+        """Every SMTP call no test asked for; the sender's catch-all would hide an exception."""
+        self.addCleanup(lambda: self.assertEqual(self.smtp_calls, [], "no SMTP call may happen"))
+
+    def no_smtp_send(self, settings, message, *, recipient) -> ConnectFailed:
+        self.smtp_calls.append("send")
+        return ConnectFailed()
+
+    def no_smtp_login(self, settings) -> ConnectFailed:
+        self.smtp_calls.append("login")
+        return ConnectFailed()
+
     def options(self, **changes) -> str:
         path = self.tmp / "options.json"
         options = {
@@ -780,8 +797,12 @@ class ServeTestCase(CliTestCase):
         imap_factory=_no_imap,
         environ=None,
         core_base=None,
+        smtp_send=None,
     ) -> tuple[int, str, str]:
-        """Run serve; without ``environ`` there is no token, so nothing reaches a Core."""
+        """Run serve; without ``environ`` there is no token, so nothing reaches a Core.
+
+        Every SMTP call goes to ``smtp_send``, or fails the test; none reaches a mail server.
+        """
         out, err = io.StringIO(), io.StringIO()
         code = main(
             ["--db", self.db, "serve", "--options", options],
@@ -795,6 +816,8 @@ class ServeTestCase(CliTestCase):
             panel_peer="127.0.0.1",
             environ=environ or {},
             core_base=core_base or "http://127.0.0.1:1/core/api",
+            smtp_send=smtp_send or self.no_smtp_send,
+            smtp_login=self.no_smtp_login,
         )
         return code, out.getvalue(), err.getvalue()
 
@@ -1069,6 +1092,186 @@ class ServeCommandTest(ServeTestCase):
             )
 
         self.assertEqual(cycles, [f"{NO_TOKEN_LINE}\n{CARD_NO_TOKEN_LINE}\n"] * 2)
+
+
+class ServeSenderTest(ServeTestCase):
+    """Covers R13, R15 and R22 at the process level: the sender's start, wake and stop."""
+
+    def panel(self, port: int, path: str, fields: dict[str, str] | None = None) -> bytes:
+        """GET ``path`` as user A, or POST ``fields`` to it; the answer's body."""
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            if fields is None:
+                conn.request("GET", path, headers={"X-Remote-User-Id": "user-a"})
+            else:
+                body = urllib.parse.urlencode(fields).encode()
+                headers = {
+                    "X-Remote-User-Id": "user-a",
+                    "Content-Type": "application/x-www-form-urlencoded",
+                }
+                conn.request("POST", path, body=body, headers=headers)
+            return conn.getresponse().read()
+        finally:
+            conn.close()
+
+    def test_a_code_asked_for_on_the_panel_goes_out_at_once_and_confirms_the_address(
+        self,
+    ) -> None:
+        with contextlib.closing(store.connect(self.db)) as conn:
+            person_id = people.add_owned_person(
+                conn,
+                people.parse_ha_user(["user-a"]),
+                "Erika Muster",
+                people.parse_email("erika@example.org"),
+                now=NOW,
+            )
+        person = f"/person?id={person_id}"
+        port = _free_port()
+        mailed: queue.Queue = queue.Queue()
+        threads_at_first_cycle: list[list[str]] = []
+        fixture = _serve_fixture("new")
+
+        def opener(request, timeout):
+            if not threads_at_first_cycle:
+                threads_at_first_cycle.append([t.name for t in threading.enumerate()])
+            return fixture(request, timeout)
+
+        def smtp_send(settings, message, *, recipient):
+            mailed.put((recipient, message))
+            return Sent()
+
+        def sleep(seconds: float) -> None:
+            form = Parsed(self.panel(port, person)).form("request-code")
+            fields = {name: form.value(name) for name in ("csrf", "person", "identity")}
+            self.panel(port, "/request-code", fields)
+            recipient, message = mailed.get(timeout=10)
+            code = re.search(r"\b[0-9]{6}\b", message.get_content()).group()
+            form = Parsed(self.panel(port, person)).form("confirm-code")
+            fields = {name: form.value(name) for name in ("csrf", "person", "identity")}
+            self.panel(port, "/confirm-code", fields | {"code": code})
+            raise Stop
+
+        with self.assertRaises(Stop):
+            self.serve(
+                self.options(smtp_host="smtp.test"),
+                opener=opener,
+                sleep=sleep,
+                panel_address=("127.0.0.1", port),
+                smtp_send=smtp_send,
+            )
+
+        self.assertIn("sender", threads_at_first_cycle[0])
+        self.assertNotIn("sender", [t.name for t in threading.enumerate()])
+        with contextlib.closing(store.connect(self.db)) as conn:
+            (verified,) = conn.execute(
+                "SELECT verified_at FROM identity WHERE person_id = ?", (person_id,)
+            ).fetchone()
+        self.assertIsNotNone(verified)
+        self.assertTrue(mailed.empty())
+
+    def test_with_smtp_settings_the_sender_says_it_is_on(self) -> None:
+        lines: list[str] = []
+
+        def sleep(seconds: float) -> None:
+            for _ in range(100):
+                if "send: on" in err.getvalue():
+                    break
+                time.sleep(0.05)
+            lines.extend(err.getvalue().splitlines())
+            raise Stop
+
+        err = io.StringIO()
+        with self.assertRaises(Stop):
+            main(
+                ["--db", self.db, "serve", "--options", self.options(smtp_host="smtp.test")],
+                out=io.StringIO(),
+                err=err,
+                opener=_serve_fixture("new"),
+                clock=lambda: NOW,
+                imap_factory=_no_imap_but_refused,
+                sleep=sleep,
+                panel_address=LOOPBACK,
+                environ={},
+                smtp_send=self.no_smtp_send,
+                smtp_login=self.no_smtp_login,
+            )
+
+        self.assertIn("send: on, at most 100 mails a day", lines)
+
+    def test_without_smtp_settings_serve_starts_no_sender_and_says_nothing_about_sending(
+        self,
+    ) -> None:
+        threads: list[str] = []
+
+        def sleep(seconds: float) -> None:
+            threads.extend(t.name for t in threading.enumerate())
+            raise Stop
+
+        err = io.StringIO()
+        with self.assertRaises(Stop):
+            main(
+                ["--db", self.db, "serve", "--options", self.options()],
+                out=io.StringIO(),
+                err=err,
+                opener=_serve_fixture("new"),
+                clock=lambda: NOW,
+                imap_factory=_no_imap_but_refused,
+                sleep=sleep,
+                panel_address=LOOPBACK,
+                environ={},
+                smtp_send=self.no_smtp_send,
+                smtp_login=self.no_smtp_login,
+            )
+
+        self.assertNotIn("sender", threads)
+        self.assertNotIn("send:", err.getvalue())
+
+    def test_start_turns_a_letter_left_sending_unknown_and_drops_every_code(self) -> None:
+        with contextlib.closing(store.connect(self.db)) as conn:
+            person_id = people.add_owned_person(
+                conn,
+                people.parse_ha_user(["user-a"]),
+                "Erika Muster",
+                people.parse_email("erika@example.org"),
+                now=NOW,
+            )
+            conn.execute(
+                "INSERT INTO letter (person_id, broker_key, recipient, sender, laws, reference,"
+                " message_id, state, created_at) VALUES (?, 'ca-1000', 'privacy@broker.example',"
+                " ?, '[\"gdpr\"]', 'ABCDEFGHIJ', '<a@mail.example.org>', 'sending', ?)",
+                (person_id, MAILBOX, store.utc_iso(NOW)),
+            )
+            conn.execute(
+                "INSERT INTO email_code (identity_id, state, attempts_left, created_at)"
+                " SELECT id, 'queued', 5, ? FROM identity",
+                (store.utc_iso(NOW),),
+            )
+
+        err = io.StringIO()
+        with self.assertRaises(Stop):
+            main(
+                ["--db", self.db, "serve", "--options", self.options()],
+                out=io.StringIO(),
+                err=err,
+                opener=_serve_fixture("new"),
+                clock=lambda: NOW,
+                imap_factory=_no_imap_but_refused,
+                sleep=_stop_sleep,
+                panel_address=LOOPBACK,
+                environ={},
+                smtp_send=self.no_smtp_send,
+                smtp_login=self.no_smtp_login,
+            )
+
+        self.assertTrue(
+            err.getvalue().startswith("send: 1 letters left as unknown after a restart\n")
+        )
+        with contextlib.closing(store.connect(self.db)) as conn:
+            self.assertEqual(conn.execute("SELECT state FROM letter").fetchall(), [("unknown",)])
+            self.assertEqual(conn.execute("SELECT count(*) FROM email_code").fetchone(), (0,))
+            self.assertEqual(
+                conn.execute("SELECT broker_key FROM contacted_broker").fetchall(), [("ca-1000",)]
+            )
 
 
 TOKEN = "Sentinel-Token-4c1e"

@@ -13,7 +13,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 
 from databroker_shield import region_names, ui_text
 from databroker_shield.approval import AttentionLetter, LawLetter, Review
-from databroker_shield.mailbox_check import COOLDOWN, LOGIN_REFUSED, LastCheck, Ok
+from databroker_shield.mailbox_check import COOLDOWN, LastCheck, Ok
 from databroker_shield.people import (
     Email,
     HaUser,
@@ -71,6 +71,8 @@ class PersonView:
     """Whether the app started with SMTP settings; without, no code or approval is offered."""
     pause: Pause | None
     """The pause of all sending while it lasts."""
+    blocked: bool
+    """Whether a mail server refused the login; nothing is sent until the app restarts."""
     codes: Mapping[int, CodeState]
     """By identity ID, each code that can still be sent or entered; never the code itself."""
     refill: FormErrors | None = None
@@ -89,6 +91,8 @@ class MailboxView:
     """Whether the app started with SMTP settings."""
     pause: Pause | None
     """The pause of all sending while it lasts."""
+    blocked: bool
+    """Whether a mail server refused the login; no test runs and nothing is sent until restart."""
     notice: Notice | None = None
 
 
@@ -459,7 +463,7 @@ def _status_section(view: PersonView) -> Markup:
         _el("p", ui_text.DRAFTS_FOLLOW_REGIONS, class_="hint"),
         why,
         _reasons(review),
-        _sending_line(view.sending, view.pause),
+        _sending_line(view.sending, view.pause, view.blocked),
         _attention_list(view),
         withdraw,
     )
@@ -473,14 +477,25 @@ def _reasons(review: Review) -> Markup | None:
     return _el("ul", lines, class_="reasons")
 
 
-def _sending_line(sending: bool, pause: Pause | None) -> Markup:
-    """Whether mail can go out now: off without SMTP settings, paused, or ready (R16, R21)."""
+def _sending_line(sending: bool, pause: Pause | None, blocked: bool) -> Markup:
+    """Whether mail can go out now: off without SMTP settings, stopped, paused, or ready.
+
+    Covers R16 and R21; a refused login outlasts any pause, so it shows first.
+    """
     if not sending:
         return _el(
             "p",
             _el("span", ui_text.SENDING_OFF, class_="badge"),
             " ",
             ui_text.SENDING_OFF_TEXT,
+            class_="sending",
+        )
+    if blocked:
+        return _el(
+            "p",
+            _el("span", ui_text.SENDING_BLOCKED, class_="badge warn"),
+            " ",
+            ui_text.SENDING_BLOCKED_TEXT,
             class_="sending",
         )
     if pause is None:
@@ -613,7 +628,8 @@ def _contacts_section(view: PersonView) -> Markup:
         if not view.sending and any(map(_confirmable, held))
         else None
     )
-    paused = None if view.pause is None else _sending_line(view.sending, view.pause)
+    stopped = view.pause is not None or view.blocked
+    paused = _sending_line(view.sending, view.pause, view.blocked) if stopped else None
     return _card(
         ui_text.CONTACTS_HEADING,
         setup,
@@ -1124,7 +1140,7 @@ def _setup_section(view: MailboxView) -> Markup:
         "section",
         _el("div", _el("h2", ui_text.SETUP_HEADING), state, class_="card-head"),
         content,
-        _sending_line(view.sending, view.pause),
+        _sending_line(view.sending, view.pause, view.blocked),
         _el("p", ui_text.SETTINGS_FROM_START, class_="hint"),
         class_="card",
     )
@@ -1134,17 +1150,17 @@ def _test(view: MailboxView) -> Node:
     if view.mailbox is None:
         return _empty(ui_text.TEST_AFTER_SETUP)
     last = view.last
+    blocked = _el("p", ui_text.BLOCKED_UNTIL_RESTART, class_="blocked") if view.blocked else None
     if last is None:
-        return _el("p", ui_text.NO_TEST_YET), _test_form(view)
-    blocked = last.outcome == LOGIN_REFUSED
+        return _el("p", ui_text.NO_TEST_YET), blocked, None if view.blocked else _test_form(view)
     cooling = view.notice is Notice.COOLING
     good = "ok" if isinstance(last.outcome, Ok) else "failed"
     return (
         _el("p", ui_text.last_test(last.at)),
         _el("p", ui_text.outcome_text(last.outcome), class_=f"result {good}"),
-        _el("p", ui_text.BLOCKED_UNTIL_RESTART, class_="blocked") if blocked else None,
+        blocked,
         _el("p", ui_text.next_test(last.at + COOLDOWN), class_="hint") if cooling else None,
-        None if blocked else _test_form(view),
+        None if view.blocked else _test_form(view),
     )
 
 
