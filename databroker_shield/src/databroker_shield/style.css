@@ -488,6 +488,59 @@ details.add > form {
   padding: 8px 16px 16px;
 }
 
+details.add > .empty {
+  margin: 0;
+  padding: 8px 16px 16px;
+}
+
+/*
+ * The region picker: the regions in even columns, a region with a line under its name
+ * across the whole width. The error spans it too.
+ */
+fieldset.field.choices {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 144px), 1fr));
+  column-gap: 16px;
+}
+
+fieldset.field.choices label {
+  display: flex;
+  gap: 16px;
+  min-height: 48px;
+  margin: 0;
+}
+
+fieldset.field.choices input {
+  flex: none;
+}
+
+fieldset.field.choices label:has(.supporting),
+fieldset.field.choices .field-error {
+  grid-column: 1 / -1;
+}
+
+.choice-text {
+  display: flex;
+  flex-direction: column;
+  padding: 4px 0;
+}
+
+/* The regions no request is drafted for yet: folded, only named. */
+details.more {
+  margin: 0 16px 16px;
+}
+
+details.more > summary {
+  min-height: 40px;
+  line-height: 40px;
+  cursor: pointer;
+  color: var(--link);
+}
+
+details.more > p {
+  margin: 0 0 8px;
+}
+
 .form-actions,
 .dialog-actions {
   display: flex;
@@ -574,8 +627,7 @@ fieldset.field label {
   color: var(--error);
 }
 
-input[type="text"],
-select {
+input[type="text"] {
   box-sizing: border-box;
   width: 100%;
   height: 48px;
@@ -589,33 +641,6 @@ select {
   background-color: var(--field);
 }
 
-/*
- * ha-select: HA's own arrow instead of the system's. The page may load no image, so the
- * arrow is a pseudo-element on a wrapper; it lets clicks through to the select.
- */
-select {
-  appearance: none;
-  padding-right: 48px;
-  cursor: pointer;
-}
-
-.select-field {
-  position: relative;
-}
-
-.select-field::after {
-  content: "";
-  position: absolute;
-  top: 50%;
-  right: 20px;
-  border-top: 5px solid;
-  border-right: 5px solid transparent;
-  border-left: 5px solid transparent;
-  transform: translateY(-50%);
-  pointer-events: none;
-  color: var(--muted);
-}
-
 input[type="radio"],
 input[type="checkbox"] {
   width: 18px;
@@ -624,8 +649,7 @@ input[type="checkbox"] {
   accent-color: var(--primary);
 }
 
-input[aria-invalid="true"],
-select[aria-invalid="true"] {
+input[aria-invalid="true"] {
   border-bottom: 2px solid var(--error);
 }
 
@@ -669,7 +693,6 @@ select[aria-invalid="true"] {
 
 a:focus-visible,
 input:focus-visible,
-select:focus-visible,
 .button:focus-visible {
   outline: 2px solid var(--primary);
   outline-offset: 2px;

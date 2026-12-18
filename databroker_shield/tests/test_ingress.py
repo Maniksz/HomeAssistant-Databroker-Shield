@@ -40,8 +40,6 @@ SENTINEL = "Sentinel-Pw-3c8e!"
 IMAP_USER = "scan.worker@mail.example.org"
 MAILBOX = "shield@mail.example.org"
 FIXTURES = Path(__file__).parent / "fixtures" / "upstream"
-# A sync of "old" after "new" delists this one place.
-DELISTED_BY_OLD = "philippines"
 MISSING = "999999"
 KTD8_HEADERS = {
     "Content-Security-Policy": (
@@ -432,15 +430,25 @@ class DraftsTest(PanelTestCase):
         self.assertEqual((count, forms), (0, [Form.CREATE_DRAFTS]))
         self.assertEqual(self.drafts(), 0)
 
+    def test_a_region_without_requests_is_refused_at_the_picker(self) -> None:
+        self.sync()
+        person = str(self.add_person())
+
+        reply = self.post(Form.ADD_REGION, {"person": person, "region": "uk"})
+
+        self.assertEqual(reply.status, 400)
+        self.assertIn("Diese Region steht nicht zur Wahl.", reply.body.decode())
+        self.assertEqual(self.query("SELECT code FROM person_region"), [])
+
     def test_page_says_why_nothing_can_be_drafted_and_a_press_writes_nothing(self) -> None:
         unsynced = str(self.add_person(name="Before Sync"))
         before_sync = self.shown_drafts(unsynced)
         self.sync()
         no_region = str(self.add_person(name="No Region"))
         uk_only = str(self.add_person(name="Uk Only"))
-        self.assertEqual(
-            self.post(Form.ADD_REGION, {"person": uk_only, "region": "uk"}).status, 303
-        )
+        # The panel offers no region outside the first build-out; the CLI still adds one.
+        with contextlib.closing(store.connect(self.db)) as conn:
+            people.add_region(conn, int(uk_only), "uk", now=NOW)
         cases = {
             "before the first sync": (before_sync, ui_text.REGIONS_AFTER_SYNC),
             "no region": (self.shown_drafts(no_region), ui_text.NO_REGION_FOR_DRAFTS),
@@ -650,15 +658,21 @@ class FormTest(PanelTestCase):
         """A sync between the panel's read of the listed places and the write."""
         self.sync()
         person = str(self.add_person())
-        fields = {"person": person, "region": DELISTED_BY_OLD}
+        fields = {"person": person, "region": "utah"}
 
         synced = []
 
         def sync_old_once() -> datetime:
-            # The panel reads the clock after parsing the form and before the write.
+            # The panel reads the clock after parsing the form and before the write. No
+            # fixture delists a region the panel offers, so the race marks one removed the
+            # way a sync does.
             if not synced:
                 synced.append(True)
-                self.sync("old")
+                with contextlib.closing(store.connect(self.db)) as conn, conn:
+                    conn.execute(
+                        "UPDATE upstream_record SET removed_run = last_changed_run"
+                        " WHERE kind = 'place' AND key = 'utah'"
+                    )
             return NOW
 
         self.start(clock=sync_old_once)

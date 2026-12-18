@@ -301,8 +301,9 @@ def _submit(
     conn: sqlite3.Connection, panel: Panel, user: HaUser, form: Form, fields: Mapping[str, str]
 ) -> Answer:
     """Parse and carry out one form: redirect, or the page again with why it was not done."""
-    listed = people.listed_codes(conn)
-    command = parse_command(form, fields, listed=listed)
+    # The panel offers only regions requests are drafted for; the CLI adds any listed one.
+    offered = frozenset(p.code for p in people.listed_places(conn) if p.first_buildout)
+    command = parse_command(form, fields, listed=offered)
     if isinstance(command, FormErrors):
         page = _form_page(conn, panel, user, command.person_id, refill=command)
         return Answer(status=HTTPStatus.BAD_REQUEST, body=page)

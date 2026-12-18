@@ -65,7 +65,8 @@ SENSOR_SECONDS = 5
 
 
 class Page(HTMLParser):
-    """A page's visible text, every href and action, and the hidden fields of each form."""
+    """A page's visible text, every href and action, the hidden fields of each form, and
+    the regions the picker offers."""
 
     def __init__(self, body: bytes) -> None:
         super().__init__(convert_charrefs=True)
@@ -85,8 +86,8 @@ class Page(HTMLParser):
             self.forms.append((values.get("action", ""), {}))
         elif tag == "input" and values.get("type") == "hidden" and self.forms:
             self.forms[-1][1][values.get("name", "")] = values.get("value", "")
-        elif tag == "option" and values.get("value"):
-            self.options.append(values["value"])
+        elif tag == "input" and values.get("type") == "radio" and values.get("name") == "region":
+            self.options.append(values.get("value", ""))
 
     def handle_data(self, data: str) -> None:
         self.text += data

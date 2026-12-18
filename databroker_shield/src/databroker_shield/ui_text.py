@@ -174,11 +174,12 @@ COUNTRY_HINT = "Zweistelliger Ländercode, etwa DE oder US."
 REGIONS_HEADING = "Regionen"
 NO_REGIONS = "Noch keine Region gewählt."
 REGION_LABEL = "Region"
-REGION_PLACEHOLDER = "Region wählen"
 ADD_REGION_HEADING = "Region hinzufügen"
 NO_REQUESTS_YET = "noch keine Anträge (Erstausbau EU/USA)"
 """What a region outside the first build-out gets, by the settled decision."""
-NOT_BUILT_OUT = f" – {NO_REQUESTS_YET}"
+MORE_REGIONS_HEADING = "Weitere Länder (noch keine Anträge)"
+MORE_REGIONS_TEXT = "Für diese Länder legt die App noch keine Anträge an."
+ALL_REGIONS_CHOSEN = "Alle Regionen, für die es Anträge gibt, sind gewählt."
 NOT_LISTED = "nicht mehr gelistet"
 REMOVE_BUTTON = "Entfernen"
 REGIONS_AFTER_SYNC = (
@@ -214,7 +215,7 @@ PROBLEMS: Mapping[Problem, str] = {
     Problem.REQUIRED: "Bitte ausfüllen.",
     Problem.TOO_LONG: "Höchstens {limit} Zeichen.",
     Problem.INVALID: "Ungültige Eingabe.",
-    Problem.NOT_LISTED: "Diese Region ist nicht gelistet.",
+    Problem.NOT_LISTED: "Diese Region steht nicht zur Wahl.",
 }
 
 

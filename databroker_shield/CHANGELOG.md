@@ -6,6 +6,7 @@
 - People are listed as rows with the number of their regions or the note `Region fehlt` (region missing). If the work mailbox is not set up, the overview says so.
 - A person's page starts with the status: regions, applicable brokers and drafts, with the draft buttons. Contact details and regions sit next to it; the forms to add entries are collapsed. **Person löschen** (delete person) sits at the top and asks for confirmation in a dialog.
 - Contact data no longer in use is called `veraltet` (outdated) instead of `früher`; the button is **Als veraltet markieren** (mark as outdated).
+- **Region hinzufügen** (add region) offers only the regions with requests, EU first; all other countries are listed folded below and cannot be chosen. Regions have German names on the panel.
 - The mailbox page is called **Arbeits-Postfach** (work mailbox), explains what it is for, and shows the setup steps when no mailbox is configured. The connection test result is shown in green or red.
 
 ## 0.3.0

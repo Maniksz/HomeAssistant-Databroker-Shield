@@ -9,9 +9,9 @@ relative. All wording comes from ``ui_text``.
 
 import dataclasses
 import html
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 
-from databroker_shield import ui_text
+from databroker_shield import region_names, ui_text
 from databroker_shield.mailbox_check import COOLDOWN, LOGIN_REFUSED, LastCheck, Ok
 from databroker_shield.people import (
     Email,
@@ -529,9 +529,9 @@ def _value_text(value: IdentityValue) -> str:
             return ui_text.postal_line(value)
 
 
-def _folded(summary: str, form: Markup, *, open_: bool) -> Markup:
+def _folded(summary: str, *content: Node, open_: bool) -> Markup:
     """A form folded under a line that opens it, without script."""
-    return _el("details", _el("summary", summary), form, class_="add", open=open_)
+    return _el("details", _el("summary", summary), *content, class_="add", open=open_)
 
 
 def _add_identity_form(view: PersonView, kind: IdentityKind) -> Markup:
@@ -602,7 +602,7 @@ def _status_choice(prefix: str, refill: _Refill) -> Markup:
 
 
 def _region_section(view: PersonView) -> Markup:
-    labels = {place.code: place.label for place in view.places}
+    labels = {place.code: region_names.name(place.code, place.label) for place in view.places}
     regions = sorted(
         view.person.regions, key=lambda region: _region_name(region, labels).casefold()
     )
@@ -650,48 +650,88 @@ def _region_hint(region: PersonRegion) -> Markup | None:
 
 
 def _region_picker(view: PersonView) -> Markup:
-    """The folded region form; open while the person has no region or its error shows."""
+    """The folded region form, open while the person has no region or its error shows.
+
+    It offers each region requests are drafted for and the person does not hold yet;
+    the others are named under it, folded, with no way to pick them.
+    """
     if not view.places:
         return _empty(ui_text.REGIONS_AFTER_SYNC)
-    field_id = "add-region-region"
+    held = {region.code for region in view.person.regions}
+    offered = sorted(
+        (p for p in view.places if p.first_buildout and p.code not in held),
+        key=lambda place: region_names.picker_order(place.code, place.label),
+    )
     refill = _refill_for(view.refill, Form.ADD_REGION)
-    error = refill.errors.get(Field.REGION)
-    error_id = f"{field_id}-error"
-    places = sorted(view.places, key=lambda place: (place.label.casefold(), place.code))
-    options = (
-        _el(
-            "option",
-            place.label,
-            None if place.first_buildout else ui_text.NOT_BUILT_OUT,
-            value=place.code,
-        )
-        for place in places
-    )
-    placeholder = _el("option", ui_text.REGION_PLACEHOLDER, value="", disabled=True, selected=True)
-    select = _el(
-        "select",
-        placeholder,
-        options,
-        id=field_id,
-        name=Field.REGION,
-        required=True,
-        aria_invalid=error and "true",
-        aria_describedby=error and error_id,
-    )
-    field = _el(
-        "div",
-        _label(field_id, ui_text.REGION_LABEL),
-        _el("div", select, class_="select-field"),
-        _field_error(error_id, error),
-        class_="field",
-    )
-    form = _form(
-        Form.ADD_REGION, view.tokens, field, _submit(ui_text.ADD_BUTTON), person=view.person.id
-    )
+    form = _region_form(view, offered, refill) if offered else _empty(ui_text.ALL_REGIONS_CHOSEN)
     return _folded(
         ui_text.ADD_REGION_HEADING,
         form,
+        _more_regions(view.places),
         open_=not view.person.regions or refill is not _FRESH,
+    )
+
+
+def _region_form(view: PersonView, offered: Sequence[ListedPlace], refill: _Refill) -> Markup:
+    """One radio button per offered region; a refused form keeps the posted choice."""
+    field_id = "add-region-region"
+    error = refill.errors.get(Field.REGION)
+    error_id = f"{field_id}-error"
+    posted = refill.values.get(Field.REGION)
+    choices = (
+        _el(
+            "label",
+            _el(
+                "input",
+                id=f"{field_id}-{place.code}",
+                type="radio",
+                name=Field.REGION,
+                value=place.code,
+                required=True,
+                checked=place.code == posted,
+                aria_invalid=error and "true",
+                aria_describedby=error and error_id,
+            ),
+            _el(
+                "span",
+                _el("span", region_names.name(place.code, place.label)),
+                _hint_line(region_names.HINTS.get(place.code)),
+                class_="choice-text",
+            ),
+            for_=f"{field_id}-{place.code}",
+        )
+        for place in offered
+    )
+    field = _el(
+        "fieldset",
+        _el("legend", ui_text.REGION_LABEL, " ", _required_mark()),
+        choices,
+        _field_error(error_id, error),
+        class_="field choices",
+    )
+    return _form(
+        Form.ADD_REGION, view.tokens, field, _submit(ui_text.ADD_BUTTON), person=view.person.id
+    )
+
+
+def _hint_line(hint: str | None) -> Markup | None:
+    return None if hint is None else _el("span", hint, class_="supporting")
+
+
+def _more_regions(places: Iterable[ListedPlace]) -> Markup | None:
+    """The places no request is drafted for yet, folded and only named."""
+    names = sorted(
+        (region_names.name(p.code, p.label) for p in places if not p.first_buildout),
+        key=str.casefold,
+    )
+    if not names:
+        return None
+    return _el(
+        "details",
+        _el("summary", ui_text.MORE_REGIONS_HEADING),
+        _el("p", ui_text.MORE_REGIONS_TEXT, class_="hint"),
+        _el("p", ", ".join(names)),
+        class_="more",
     )
 
 

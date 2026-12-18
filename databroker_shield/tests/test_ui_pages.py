@@ -646,6 +646,7 @@ class PersonPageTest(unittest.TestCase):
                 "Telefonnummer hinzufügen",
                 "Postanschrift hinzufügen",
                 "Region hinzufügen",
+                "Weitere Länder (noch keine Anträge)",
             ],
         )
         # A fresh page folds the contact forms; the region form is open while none is chosen.
@@ -722,63 +723,108 @@ class PersonPageTest(unittest.TestCase):
         self.assertIn(b"<h1>&lt;script&gt;alert(1)&lt;/script&gt;</h1>", page)
         self.assertIn(b"&quot;&amp;&lt;&gt;, 1 &lt;b&gt;, DE", page)
 
-    def test_region_picker_lists_every_place_by_label_after_a_placeholder(self) -> None:
-        parsed = Parsed(
-            person_page(
-                person=person(regions=(PersonRegion(code="eu", listed=True, first_buildout=True),))
-            )
-        )
+    def test_region_picker_offers_each_supported_region_eu_first(self) -> None:
+        parsed = Parsed(person_page())
 
         form = parsed.form("add-region")
         self.assertEqual(form.attrs["method"], "post")
         self.assertEqual(form.value("person"), "7")
         self.assertEqual(form.value("csrf"), TOKENS[Form.ADD_REGION])
-        select = form.field("region")
+        radios = form.fields("region")
         self.assertEqual(
-            select.attrs, {"id": "add-region-region", "name": "region", "required": None}
-        )
-        options = form.by_tag("option")
-        self.assertEqual(
-            [(o.attrs, o.text) for o in options],
+            [r.attrs for r in radios],
             [
-                ({"value": "", "disabled": None, "selected": None}, "Region wählen"),
-                ({"value": "brazil"}, "Brazil – noch keine Anträge (Erstausbau EU/USA)"),
-                ({"value": "california"}, "California"),
-                ({"value": "eu"}, "European Union"),
-                ({"value": "us_other"}, "Other US states"),
+                {
+                    "id": f"add-region-region-{code}",
+                    "type": "radio",
+                    "name": "region",
+                    "value": code,
+                    "required": None,
+                }
+                for code in ("eu", "california", "us_other")
             ],
         )
-        labels = {label.attrs["for"]: label.text for label in parsed.by_tag("label")}
-        self.assertEqual(labels["add-region-region"], "Region *")
+        labels = {label.attrs.get("for"): label.text for label in form.by_tag("label")}
+        self.assertEqual(
+            [labels[r.attrs["id"]] for r in radios],
+            [
+                "EU, Norwegen, Island und LiechtensteinAlle EU-Länder, etwa Deutschland,"
+                " Österreich, Frankreich",
+                "Kalifornien (USA)",
+                "Anderer Bundesstaat (USA)",
+            ],
+        )
+        (legend,) = form.by_tag("legend")
+        self.assertEqual(legend.text, "Region *")
+        self.assertEqual(parsed.by_tag("select"), [])
 
-    def test_refused_region_keeps_the_placeholder_selected_and_shows_the_error(self) -> None:
+    def test_regions_without_requests_are_folded_and_cannot_be_chosen(self) -> None:
+        parsed = Parsed(person_page())
+
+        (more,) = parsed.by_class("more")
+        self.assertEqual(more.tag, "details")
+        self.assertNotIn("open", more.attrs)
+        self.assertEqual(
+            more.text,
+            "Weitere Länder (noch keine Anträge)"
+            "Für diese Länder legt die App noch keine Anträge an.Brasilien",
+        )
+        brazil = [
+            e for e in parsed.elements if e.tag == "input" and e.attrs.get("value") == "brazil"
+        ]
+        self.assertEqual(brazil, [])
+        self.assertNotIn(
+            "brazil", [r.attrs["value"] for r in parsed.form("add-region").fields("region")]
+        )
+
+    def test_a_held_region_is_not_offered_again(self) -> None:
+        eu = PersonRegion(code="eu", listed=True, first_buildout=True)
+        form = Parsed(person_page(person=person(regions=(eu,)))).form("add-region")
+
+        self.assertEqual(
+            [r.attrs["value"] for r in form.fields("region")], ["california", "us_other"]
+        )
+
+    def test_with_every_supported_region_held_the_picker_says_so(self) -> None:
+        held = tuple(
+            PersonRegion(code=place.code, listed=True, first_buildout=True)
+            for place in PLACES
+            if place.first_buildout
+        )
+        parsed = Parsed(person_page(person=person(regions=held)))
+
+        self.assertEqual([f for f in parsed.forms if f.attrs["action"] == "add-region"], [])
+        self.assertIn("Alle Regionen, für die es Anträge gibt, sind gewählt.", parsed.text)
+        self.assertEqual(len(parsed.by_class("more")), 1)
+
+    def test_refused_region_keeps_the_choice_and_shows_the_error(self) -> None:
         refill = FormErrors(
             form=Form.ADD_REGION,
             person_id=7,
-            values={"person": "7", "region": "eu"},
+            values={"person": "7", "region": "california"},
             errors={Field.REGION: FieldError(problem=Problem.NOT_LISTED)},
         )
-        parsed = Parsed(person_page(refill=refill))
+        form = Parsed(person_page(refill=refill)).form("add-region")
 
-        form = parsed.form("add-region")
-        selected = [o.text for o in form.by_tag("option") if "selected" in o.attrs]
-        self.assertEqual(selected, ["Region wählen"])
-        self.assertEqual(form.field("region").attrs["aria-invalid"], "true")
-        error = form.by_tag("p", id="add-region-region-error")[0]
-        self.assertEqual(error.text, "Diese Region ist nicht gelistet.")
+        checked = [r.attrs["value"] for r in form.fields("region") if "checked" in r.attrs]
+        self.assertEqual(checked, ["california"])
+        for radio in form.fields("region"):
+            self.assertEqual(radio.attrs["aria-invalid"], "true")
+        (error,) = form.by_tag("p", id="add-region-region-error")
+        self.assertEqual(error.text, "Diese Region steht nicht zur Wahl.")
 
-    def test_place_label_is_escaped_in_the_picker(self) -> None:
-        places = (ListedPlace(code="eu", label="<b>Europe</b> & co", first_buildout=True),)
+    def test_place_label_without_german_name_is_escaped_in_the_picker(self) -> None:
+        places = (ListedPlace(code="atlantis", label="<b>Atlantis</b> & co", first_buildout=True),)
         page = person_page(places=places)
 
-        self.assertNotIn(b"<b>Europe", page)
-        self.assertIn(b'<option value="eu">&lt;b&gt;Europe&lt;/b&gt; &amp; co</option>', page)
+        self.assertNotIn(b"<b>Atlantis", page)
+        self.assertIn(b"&lt;b&gt;Atlantis&lt;/b&gt; &amp; co", page)
 
     def test_without_places_the_picker_says_regions_come_after_the_first_sync(self) -> None:
         parsed = Parsed(person_page(places=()))
 
-        self.assertEqual(parsed.by_tag("select"), [])
         self.assertEqual([f for f in parsed.forms if f.attrs["action"] == "add-region"], [])
+        self.assertEqual(parsed.by_class("more"), [])
         self.assertIn(
             "Regionen stehen nach der ersten erfolgreichen Synchronisierung der Broker-Liste"
             " zur Wahl.",
@@ -799,9 +845,9 @@ class PersonPageTest(unittest.TestCase):
             items,
             [
                 "atlantisnicht mehr gelistetEntfernen",
-                "Brazilnoch keine Anträge (Erstausbau EU/USA)Entfernen",
-                "CaliforniaEntfernen",
-                "European UnionEntfernen",
+                "Brasiliennoch keine Anträge (Erstausbau EU/USA)Entfernen",
+                "EU, Norwegen, Island und LiechtensteinEntfernen",
+                "Kalifornien (USA)Entfernen",
             ],
         )
         (picker,) = [d for d in parsed.by_tag("details") if d.text.startswith("Region")]
@@ -1294,7 +1340,7 @@ def every_page() -> dict[str, bytes]:
 
 HTML_TAGS = frozenset(
     "html head meta title link body header nav main a h1 h2 p section ul ol li form input"
-    " button div label span fieldset legend select option dl dt dd details summary strong".split()
+    " button div label span fieldset legend dl dt dd details summary strong".split()
 )
 """Every tag the panel writes, lowercase as the pages write them."""
 
@@ -1523,18 +1569,10 @@ class StyleSheetTest(unittest.TestCase):
             with self.subTest(variant=variant):
                 self.assertEqual(rules[variant]["background-color"], "var(--card)")
         # A filled text field: tinted fill, a bottom line, top corners rounded.
-        field = rules['input[type="text"],\nselect']
+        field = rules['input[type="text"]']
         self.assertEqual(field["background-color"], "var(--field)")
         self.assertEqual(field["border-bottom"], "1px solid var(--field-line)")
         self.assertEqual(field["border-radius"], "4px 4px 0 0")
-        # ha-select: the system arrow gives way to HA's own, drawn beside the value; the
-        # select keeps room for it and the arrow lets clicks through to the select.
-        self.assertEqual(rules["select"]["appearance"], "none")
-        self.assertEqual(rules["select"]["padding-right"], "48px")
-        arrow = rules[".select-field::after"]
-        self.assertEqual(arrow["pointer-events"], "none")
-        self.assertEqual(arrow["position"], "absolute")
-        self.assertEqual(rules[".select-field"]["position"], "relative")
 
     def test_spacing_stays_on_the_4px_grid(self) -> None:
         spacing = {"margin", "padding", "gap", "row-gap", "column-gap"}
@@ -1694,18 +1732,11 @@ class OutlineTest(unittest.TestCase):
                 "button.button.secondary",
                 "details.add",
                 "summary",
-                "form",
-                "input",
-                "input",
-                "div.field",
-                "label",
-                "span.required",
-                "div.select-field",
-                "select",
-                "option",
-                "option",
-                "div.form-actions",
-                "button.button",
+                "p.empty",
+                "details.more",
+                "summary",
+                "p.hint",
+                "p",
             ],
         )
 
@@ -1807,8 +1838,9 @@ class HeadingsAndLinkageTest(unittest.TestCase):
                     errors={Field(name): FieldError(problem=problem)},
                 )
                 parsed = Parsed(person_page(refill=refill)).form(form.value)
-                field = parsed.field(name)
-                self.assertEqual(field.attrs["aria-describedby"], f"{field_id}-error")
+                # A radio group ties each of its buttons to the error.
+                for field in parsed.fields(name):
+                    self.assertEqual(field.attrs["aria-describedby"], f"{field_id}-error")
                 (error,) = parsed.by_tag("p", id=f"{field_id}-error")
                 self.assertEqual(error.attrs["class"], "field-error")
 
@@ -1817,9 +1849,9 @@ class HeadingsAndLinkageTest(unittest.TestCase):
 
         for form, name in (("add-region", "region"), ("delete-person", "confirm")):
             with self.subTest(form=form):
-                attrs = parsed.form(form).field(name).attrs
-                self.assertNotIn("aria-describedby", attrs)
-                self.assertNotIn("aria-invalid", attrs)
+                for field in parsed.form(form).fields(name):
+                    self.assertNotIn("aria-describedby", field.attrs)
+                    self.assertNotIn("aria-invalid", field.attrs)
 
     def test_mailbox_headings_and_explanations(self) -> None:
         page = mailbox_page()
