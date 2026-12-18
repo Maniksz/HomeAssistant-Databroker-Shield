@@ -19,6 +19,13 @@
 # sections before it run without a token, as Slices 3 and 4 did. A final run on fresh data and a fresh fake starts inside a 502
 # window and proves the cycle's notification is sent once Core answers again.
 #
+# The sidecar also answers Core's WebSocket at /core/websocket with a dashboard
+# resource list. The card section starts the app five times on one fresh fake,
+# beside three seeded foreign resources: it installs the card, a restart leaves
+# it alone, the option off removes it, YAML resources get a notification instead,
+# and safe mode waits for the next try. Every start gets the hostname the
+# Supervisor gives a local app.
+#
 # Usage: scripts/docker_smoke.sh   (exits 0 when every check passed)
 
 set -euo pipefail
@@ -131,7 +138,7 @@ start_fakes() {
         -v "$APP_DIR/tests:/smoke/tests:ro" \
         -v "$APP_DIR/scripts:/smoke/scripts:ro" \
         -v "$SCRATCH/server:/smoke/certs:ro" \
-        -e PYTHONPATH=/smoke \
+        -e PYTHONPATH=/smoke:/opt/databroker_shield \
         -e SMOKE_TOKEN="$TOKEN" \
         --entrypoint /usr/local/bin/python3 \
         "$IMAGE" /smoke/scripts/smoke_fakes.py --certs /smoke/certs --github "$1" >/dev/null
@@ -139,12 +146,13 @@ start_fakes() {
 }
 
 # Start the app on a data directory; a second argument "core" gives it the token.
+# The hostname is the one the Supervisor gives a local app (KTD14).
 start_app() {
     local token=()
     [[ ${2:-} == core ]] && token=(-e SUPERVISOR_TOKEN="$TOKEN")
     "$DOCKER" rm -f "$APP" >/dev/null 2>&1 || true
     "$DOCKER" run -d --name "$APP" --platform "$PLATFORM" --log-opt max-size=1m \
-        --network "$NETWORK" --ip "$APP_IP" \
+        --network "$NETWORK" --ip "$APP_IP" --hostname local-databroker-shield \
         -v "$SCRATCH/$1:/data" \
         -v "$SCRATCH/trust:/trust:ro" \
         -e SSL_CERT_FILE=/trust/ca.pem \
@@ -216,6 +224,32 @@ expect_stop() {
     pass "$data: exit code $code"
 }
 
+# Start the app with the token on the card data and wait for a card line.
+card_start() {
+    start_app card core
+    wait_for_log "$APP" "^$1\$" 1 120
+}
+
+# The app wrote exactly these card lines and no secret or module URL; then stop it
+# and check that /data holds no token (AE9).
+card_stop() {
+    local log
+    log=$("$DOCKER" logs "$APP" 2>&1)
+    [[ $(grep '^card: ' <<<"$log") == "$1" ]] || {
+        printf '%s\n' "$log" >&2
+        fail "card lines are not: $1"
+    }
+    pass "card lines: ${1//$'\n'/ | }"
+    if grep -qF 'data:text/' <<<"$log"; then fail "a module URL in the app log"; fi
+    no_sentinel "$log" "app log"
+    "$DOCKER" stop -t 10 "$APP" >/dev/null
+    "$DOCKER" rm -f "$APP" >/dev/null
+    for file in "$SCRATCH/card"/*; do
+        if grep -qaF -- "$TOKEN" "$file"; then fail "token in $(basename "$file")"; fi
+    done
+    pass "no token in /data"
+}
+
 no_sentinel() {
     if grep -qF -- "$SENTINEL" <<<"$1"; then fail "sentinel in $2"; fi
     if grep -qF -- "$TOKEN" <<<"$1"; then fail "token in $2"; fi
@@ -267,6 +301,7 @@ make_data ae3-schema none
 make_data panel mailbox ', "mailbox_port": 1993'
 make_data ha mailbox ", \"notify_entity\": \"$NOTIFY_ENTITY\""
 make_data ae5 mailbox ", \"notify_entity\": \"$NOTIFY_ENTITY\""
+make_data card none
 pass "certificates and options in $SCRATCH"
 
 "$DOCKER" network create --internal --subnet "$SUBNET" --ip-range "$UNPINNED" "$NETWORK" >/dev/null
@@ -575,5 +610,56 @@ stopped=$(($(date +%s) - started))
 pass "stopped after $stopped s"
 core_check once --message "Arbeits-Postfach: 1 neuer Broker"
 "$DOCKER" rm -f "$APP" >/dev/null
+
+# The card lines and the version are the plan's (KTD11) and config.yaml's.
+installed_line='card: dashboard card installed; reload the browser to find it under "Add card"'
+current_line="card: dashboard card is up to date"
+removed_line="card: dashboard card removed"
+yaml_line="card: dashboards use YAML resources; the card cannot be added automatically"
+safe_line="card: Home Assistant runs in safe mode; the card waits"
+card_version=$(sed -n 's/^version: "\(.*\)"$/\1/p' "$APP_DIR/config.yaml")
+[[ -n $card_version ]] || fail "no version in config.yaml"
+
+step "Card: the first start installs the dashboard card (AE1, AE11)"
+# One fresh fake for the whole section: its resource list outlives every start.
+start_fakes on
+core_check card-seed
+mark=$(core_check ws-mark)
+card_start "$installed_line"
+core_check card-installed --since "$mark" --version "$card_version"
+card_stop "$installed_line"
+
+step "Card: a restart sends no resource command (AE2)"
+mark=$(core_check ws-mark)
+card_start "$current_line"
+core_check card-quiet --since "$mark" --version "$card_version"
+card_stop "$current_line"
+
+step "Card: a start with the option off removes the resource (AE4, AE11)"
+make_data card none ', "dashboard_card": false'
+mark=$(core_check ws-mark)
+card_start "$removed_line"
+core_check card-removed --since "$mark"
+card_stop "$removed_line"
+
+step "Card: YAML resources get one log line and one notification (AE5)"
+make_data card none
+core_check yaml on
+mark=$(core_check ws-mark)
+card_start "$yaml_line"
+core_check card-yaml --since "$mark"
+card_stop "$yaml_line"
+core_check yaml off
+
+step "Card: safe mode waits, and the next try installs the card (AE7)"
+core_check safe on
+mark=$(core_check ws-mark)
+card_start "$safe_line"
+core_check card-safe --since "$mark" --version "$card_version"
+wait_for_log "$APP" "^$installed_line\$" 1 30
+card_stop "$safe_line"$'\n'"$installed_line"
+
+step "Card: the token only in the auth message and Authorization headers (AE9, AE11)"
+core_check card-secrets
 
 printf '\nSmoke run passed.\n'

@@ -19,6 +19,17 @@ Modes:
   refuse-delete  every state delete answers a status, as a proxy without DELETE
   blanked   a person's sensor Core would not delete was posted once without the name
 
+The dashboard card modes read the fake's WebSocket record and resource list (KTD14):
+  ws-mark         print the number of WebSocket messages recorded so far
+  card-seed       seed three resources that are not the app's (AE11)
+  yaml, safe      switch Core to YAML resources or safe mode, ``on`` or ``off``
+  card-installed  one create; the resource decodes to the shipped card (AE1, AE11)
+  card-quiet      a restart reads and sends nothing (AE2)
+  card-removed    with the option off the resource is deleted (AE4, AE11)
+  card-yaml       YAML resources: no resource command, one notification (AE5)
+  card-safe       safe mode: two tries, only get_config; switched off, a try creates (AE7)
+  card-secrets    the token only in the ``auth`` message and Authorization (AE9, AE11)
+
 Prints one ``ok`` line per check; the first violation prints ``FAIL`` and exits 1.
 The sentinels come in ``SMOKE_TOKEN`` and ``SMOKE_SENTINEL``. Also imported by
 ``smoke_ingress.py``, whose panel steps wait on the fake through ``Control``.
@@ -33,6 +44,7 @@ import os
 import re
 import sys
 import time
+import urllib.parse
 from collections.abc import Callable
 
 CORE_PATH = "/core/api"
@@ -52,6 +64,33 @@ PENDING_SECONDS = 45
 """After the 502 window ends, the next tick sends the pending notice."""
 WOKEN_SECONDS = 15
 """After the cycle's status block, its pass reaches the fake within this time."""
+CARD_HEADER = "data:text/javascript;charset=utf-8,"
+CARD_MARKER = "/* databroker-shield-card */"
+CARD_PREFIX = CARD_HEADER + urllib.parse.quote(CARD_MARKER, safe="")
+"""KTD1: the app's own resources are exactly those whose URL starts with this."""
+CARD_SOURCE = "/opt/databroker_shield/databroker_shield/databroker-shield-card.js"
+"""The shipped card in the app image, which this check runs from."""
+CARD_PLACEHOLDER = 'const APP = { slug: null, version: "dev" };'
+CARD_SLUG = "local_databroker_shield"
+"""The slug of the hostname ``docker_smoke.sh`` gives the app (KTD14)."""
+CARD_ESCAPED = re.compile(r"[A-Za-z0-9._~%-]*")
+"""KTD1: only ASCII letters, digits and ``-._~`` stay unescaped."""
+CREATE = "lovelace/resources/create"
+UPDATE = "lovelace/resources/update"
+DELETE = "lovelace/resources/delete"
+READS = ["get_config", "lovelace/info", "lovelace/resources"]
+NOTIFICATION_PATH = f"{CORE_PATH}/services/persistent_notification/create"
+NOTIFICATION_ID = "databroker_shield_card"
+FOREIGN = (
+    ("module", "/local/other-card.js"),
+    ("module", "/hacsfiles/x/x.js"),
+    ("module", "data:text/javascript;charset=utf-8,console.log(%22other%20card%22)"),
+)
+"""AE11: resources of others, a ``data:`` module without the app's marker among them."""
+CARD_SECONDS = 15
+"""After the installer's log line, its commands are in the record within this time."""
+SAFE_SECONDS = 45
+"""The installer tries again 30 seconds after it met safe mode (R11)."""
 
 
 class Failure(Exception):
@@ -74,6 +113,12 @@ class Dump:
     requests: list[dict]
     states: dict[str, dict]
     down_until: float
+    ws_heads: list[str]
+    """Every WebSocket upgrade request head."""
+    ws_texts: list[str]
+    """Every WebSocket text message the app sent, ``auth`` messages included."""
+    resources: list[dict]
+    """Core's dashboard resources: ``id``, ``type`` and ``url``."""
 
     def own_states(self) -> dict[str, dict]:
         return {key: value for key, value in self.states.items() if key.startswith(OWN_PREFIX)}
@@ -115,6 +160,17 @@ class Dump:
             if (request["method"], request["path"]) == ("POST", NOTIFY_PATH)
         ]
 
+    def commands(self, mark: int = 0) -> list[dict]:
+        """The WebSocket messages after the first ``mark``, ``auth`` messages left out."""
+        parsed = (json.loads(text) for text in self.ws_texts[mark:])
+        return [message for message in parsed if message.get("type") != "auth"]
+
+    def command_types(self, mark: int = 0) -> list[str]:
+        return [message.get("type") for message in self.commands(mark)]
+
+    def own_resources(self) -> list[dict]:
+        return [item for item in self.resources if item["url"].startswith(CARD_PREFIX)]
+
 
 class Control:
     """The fake Core's control port."""
@@ -126,7 +182,21 @@ class Control:
 
     def dump(self) -> Dump:
         answer = json.loads(self._call("GET", "/dump"))
-        return Dump(answer["requests"], answer["states"], answer["down_until"])
+        return Dump(
+            answer["requests"],
+            answer["states"],
+            answer["down_until"],
+            answer["ws_heads"],
+            answer["ws_texts"],
+            answer["resources"],
+        )
+
+    def seed(self, res_type: str, url: str) -> None:
+        self._call("POST", "/seed?" + urllib.parse.urlencode({"res_type": res_type, "url": url}))
+
+    def switch(self, mode: str, on: bool) -> None:
+        """Turn Core's ``yaml`` resources or ``safe`` mode on or off."""
+        self._call("POST", f"/{mode}?on={int(on)}")
 
     def clear(self) -> None:
         self._call("POST", "/clear")
@@ -311,6 +381,19 @@ def once(control: Control, message: str) -> None:
     ok("AE5: after the app stopped, still one notify call, sent after the 502 window")
 
 
+def token_only_in_authorization(request: dict, token: str, secrets: list[str]) -> None:
+    """The REST request carries the token as its bearer and nowhere else, and no sentinel."""
+    where = f"{request['method']} {request['path']}"
+    headers = request["headers"]
+    auth = [value for name, value in headers if name.lower() == "authorization"]
+    check(auth == [f"Bearer {token}"], f"Authorization is not the bearer token: {where}")
+    others = [value for name, value in headers if name.lower() != "authorization"]
+    for text in (request["path"], request["body"], *others):
+        check(token not in text, f"the token outside the Authorization header: {where}")
+        for secret in secrets:
+            check(secret not in text, f"a sentinel in {where}")
+
+
 def final(control: Control, token: str, secrets: list[str], absent: list[str], mark: int) -> None:
     """Every request went to an allowed path with the token only in its Authorization header."""
     dump = control.dump()
@@ -320,14 +403,7 @@ def final(control: Control, token: str, secrets: list[str], absent: list[str], m
         path_ok = request["path"] == NOTIFY_PATH or STATE_PATH.fullmatch(request["path"])
         check(path_ok, f"request to another Core path: {where}")
         check(request["status"] != 401, f"the fake refused the token: {where}")
-        headers = request["headers"]
-        auth = [value for name, value in headers if name.lower() == "authorization"]
-        check(auth == [f"Bearer {token}"], f"Authorization is not the bearer token: {where}")
-        others = [value for name, value in headers if name.lower() != "authorization"]
-        for text in (request["path"], request["body"], *others):
-            check(token not in text, f"the token outside the Authorization header: {where}")
-            for secret in secrets:
-                check(secret not in text, f"a sentinel in {where}")
+        token_only_in_authorization(request, token, secrets)
         for value in absent:
             check(value not in request["body"], f"{value!r} in the body of {where}")
     ok(f"AE6: {len(dump.requests)} requests to allowed paths; the token only in Authorization")
@@ -336,6 +412,164 @@ def final(control: Control, token: str, secrets: list[str], absent: list[str], m
     check(len(calls) == 1, f"{len(calls)} notify calls in all")
     check(not dump.notify_calls(mark), "a notify call after the second start")
     ok("AE4: one notify call in all, none after the second start")
+
+
+def card_seed(control: Control) -> None:
+    for res_type, url in FOREIGN:
+        control.seed(res_type, url)
+    check_foreign(control.dump())
+    ok(f"AE11: {len(FOREIGN)} foreign resources seeded, one a data: module without the marker")
+
+
+def check_foreign(dump: Dump) -> None:
+    """AE11: the seeded resources are as seeded, and no command named one of them."""
+    foreign = [item for item in dump.resources if not item["url"].startswith(CARD_PREFIX)]
+    check(
+        [(item["type"], item["url"]) for item in foreign] == list(FOREIGN),
+        f"the foreign resources changed: {[item['url'][:40] for item in foreign]}",
+    )
+    ids = {item["id"] for item in foreign}
+    touched = [
+        message["type"]
+        for message in dump.commands()
+        if message.get("type") in (UPDATE, DELETE) and message.get("resource_id") in ids
+    ]
+    check(not touched, f"commands on foreign resources: {touched}")
+
+
+def expected_module(version: str) -> str:
+    """The shipped card with the app's slug and ``version`` in its placeholder line (KTD1)."""
+    with open(CARD_SOURCE, encoding="utf-8") as file:
+        source = file.read()
+    check(source.startswith(CARD_MARKER + "\n"), "the shipped card does not start with its marker")
+    lines = source.split("\n")
+    check(lines.count(CARD_PLACEHOLDER) == 1, "the shipped card has not one placeholder line")
+    filled = f"const APP = {{ slug: {json.dumps(CARD_SLUG)}, version: {json.dumps(version)} }};"
+    return "\n".join(filled if line == CARD_PLACEHOLDER else line for line in lines)
+
+
+def check_card(dump: Dump, version: str) -> dict:
+    """Core holds one resource of the app, a module whose URL decodes to the shipped card."""
+    own = dump.own_resources()
+    check(len(own) == 1, f"{len(own)} resources of the app")
+    resource = own[0]
+    check(resource["type"] == "module", f"the app's resource has type {resource['type']}")
+    encoded = resource["url"].removeprefix(CARD_HEADER)
+    check(CARD_ESCAPED.fullmatch(encoded) is not None, "an unescaped character in the module URL")
+    decoded = urllib.parse.unquote(encoded, errors="strict")
+    check(decoded == expected_module(version), "the module URL does not decode to the shipped card")
+    return resource
+
+
+def has_sent(kind: str, mark: int, times: int = 1) -> Callable[[Dump], bool]:
+    """Whether the app sent ``kind`` at least ``times`` times after ``mark``."""
+    return lambda dump: dump.command_types(mark).count(kind) >= times
+
+
+def card_installed(control: Control, mark: int, version: str) -> None:
+    dump = control.wait(has_sent(CREATE, mark), CARD_SECONDS, "a create")
+    sent = dump.command_types(mark)
+    check(sent == [*READS, CREATE], f"the first start sent {sent}")
+    resource = check_card(dump, version)
+    ok(f"AE1: one create; resource {resource['id']} is the shipped card, {len(resource['url'])} B")
+    ok(f"AE1: its URL starts with the marker and holds slug {CARD_SLUG}, version {version}")
+    check_foreign(dump)
+    ok(f"AE11: the {len(FOREIGN)} foreign resources are untouched")
+
+
+def card_quiet(control: Control, mark: int, version: str) -> None:
+    dump = control.wait(has_sent("lovelace/resources", mark), CARD_SECONDS, "the resource read")
+    sent = dump.command_types(mark)
+    check(sent == READS, f"the restart sent {sent}")
+    check_card(dump, version)
+    check_foreign(dump)
+    ok("AE2: the restart read config, info and resources and sent no create, update or delete")
+
+
+def card_removed(control: Control, mark: int) -> None:
+    dump = control.wait(has_sent(DELETE, mark), CARD_SECONDS, "a delete")
+    sent = dump.command_types(mark)
+    check(sent == [*READS, DELETE], f"the start with the option off sent {sent}")
+    check(not dump.own_resources(), f"{len(dump.own_resources())} resources of the app left")
+    ok("AE4: with the option off one delete; no resource of the app is left")
+    check_foreign(dump)
+    ok(f"AE11: the {len(FOREIGN)} foreign resources are untouched")
+
+
+def notifications(dump: Dump) -> list[dict]:
+    return [
+        request
+        for request in dump.requests
+        if (request["method"], request["path"]) == ("POST", NOTIFICATION_PATH)
+    ]
+
+
+def card_yaml(control: Control, mark: int) -> None:
+    dump = control.wait(notifications, CARD_SECONDS, "a persistent notification")
+    sent = dump.command_types(mark)
+    check(sent == ["get_config", "lovelace/info"], f"the start in YAML mode sent {sent}")
+    check(not dump.own_resources(), "a resource of the app in YAML mode")
+    calls = notifications(dump)
+    check(len(calls) == 1, f"{len(calls)} persistent notifications")
+    check(calls[0]["status"] == 200, f"Core answered the notification with {calls[0]['status']}")
+    body = json.loads(calls[0]["body"])
+    check(body.keys() == {"notification_id", "title", "message"}, f"fields {sorted(body)}")
+    check(body["notification_id"] == NOTIFICATION_ID, f"notification ID {body['notification_id']}")
+    check(body["title"] == TITLE, f"notification title {body['title']!r}")
+    check(isinstance(body["message"], str) and body["message"], "an empty notification message")
+    check("data:" not in body["message"], "the notification names a data: URL")
+    ok(f"AE5: YAML resources: only config and info read; one notification {NOTIFICATION_ID}")
+    check_foreign(dump)
+
+
+def card_safe(control: Control, mark: int, version: str) -> None:
+    """Safe mode until a retry met it too, then off; the next try installs the card."""
+    dump = control.wait(has_sent("get_config", mark, 2), SAFE_SECONDS, "a retry in safe mode")
+    during = dump.command_types(mark)
+    check(set(during) == {"get_config"}, f"commands during safe mode: {during}")
+    control.switch("safe", on=False)
+    off = time.monotonic()
+    dump = control.wait(has_sent(CREATE, mark), SAFE_SECONDS, "a create after safe mode")
+    after = time.monotonic() - off
+    commands = dump.command_types(mark)
+    tries = commands.count("get_config")
+    expected = ["get_config"] * (tries - 1) + [*READS, CREATE]
+    check(tries >= 3 and commands == expected, f"the start in safe mode sent {commands}")
+    ok(f"AE7: in safe mode only get_config, {tries - 1} tries; no resource command")
+    check_card(dump, version)
+    ok(f"AE7: safe mode off, the next try created the card {after:.0f} s later")
+    check_foreign(dump)
+
+
+def card_secrets(control: Control, token: str, secrets: list[str]) -> None:
+    """AE9: the token only in each ``auth`` message and each REST Authorization header."""
+    dump = control.dump()
+    check(dump.ws_heads, "no WebSocket upgrade recorded")
+    for head in dump.ws_heads:
+        check(token not in head, "the token in a WebSocket upgrade request")
+        check("authorization:" not in head.lower(), "an Authorization header on the upgrade")
+    auths = 0
+    for text in dump.ws_texts:
+        message = json.loads(text)
+        if message.get("type") == "auth":
+            auths += 1
+            check(message == {"type": "auth", "access_token": token}, "a wrong auth message")
+            continue
+        check(token not in text, f"the token in a {message.get('type')} message")
+        for secret in secrets:
+            check(secret not in text, f"a sentinel in a {message.get('type')} message")
+    check(auths == len(dump.ws_heads), f"{auths} auth messages on {len(dump.ws_heads)} upgrades")
+    ok(f"AE9: the token in the auth message of each of {auths} sessions and in no other message")
+    for item in dump.resources:
+        for value in (token, *secrets):
+            check(value not in item["url"], f"a sentinel in the URL of resource {item['id']}")
+    ok(f"AE9: no sentinel in the {len(dump.resources)} resource URLs")
+    check(notifications(dump), "no persistent notification to check")
+    for request in dump.requests:
+        token_only_in_authorization(request, token, secrets)
+    ok(f"AE9: {len(dump.requests)} REST requests, a notification among them; token only as bearer")
+    check_foreign(dump)
+    ok(f"AE11: after every start the {len(FOREIGN)} foreign resources are untouched")
 
 
 def main() -> int:
@@ -362,6 +596,17 @@ def main() -> int:
     blanked_parser.add_argument("--name", required=True)
     modes.add_parser("pending").add_argument("--message", required=True)
     modes.add_parser("once").add_argument("--message", required=True)
+    modes.add_parser("ws-mark")
+    modes.add_parser("card-seed")
+    for switch in ("yaml", "safe"):
+        modes.add_parser(switch).add_argument("state", choices=["on", "off"])
+    for name in ("card-installed", "card-quiet", "card-safe"):
+        card_parser = modes.add_parser(name)
+        card_parser.add_argument("--since", type=int, required=True)
+        card_parser.add_argument("--version", required=True)
+    modes.add_parser("card-removed").add_argument("--since", type=int, required=True)
+    modes.add_parser("card-yaml").add_argument("--since", type=int, required=True)
+    modes.add_parser("card-secrets")
     args = parser.parse_args()
     control = Control(args.control)
     modes_run: dict[str, Callable[[], object]] = {
@@ -382,6 +627,18 @@ def main() -> int:
         ),
         "pending": lambda: pending(control, args.message),
         "once": lambda: once(control, args.message),
+        "ws-mark": lambda: print(len(control.dump().ws_texts), flush=True),
+        "card-seed": lambda: card_seed(control),
+        "yaml": lambda: control.switch("yaml", args.state == "on"),
+        "safe": lambda: control.switch("safe", args.state == "on"),
+        "card-installed": lambda: card_installed(control, args.since, args.version),
+        "card-quiet": lambda: card_quiet(control, args.since, args.version),
+        "card-removed": lambda: card_removed(control, args.since),
+        "card-yaml": lambda: card_yaml(control, args.since),
+        "card-safe": lambda: card_safe(control, args.since, args.version),
+        "card-secrets": lambda: card_secrets(
+            control, os.environ["SMOKE_TOKEN"], [os.environ["SMOKE_SENTINEL"]]
+        ),
     }
     try:
         modes_run[args.mode]()

@@ -17,6 +17,13 @@ every request with the status it answered. A control port that is not under
 ``/core/api`` dumps the records and states, clears the states as a Core
 restart does, makes Core answer 502 for a number of seconds, and makes every
 state delete answer a fixed status, as a proxy that does not pass DELETE on.
+
+The same port 80 answers the WebSocket upgrade at ``/core/websocket`` with the
+server half of ``tests/core_ws_fake.py`` (KTD14): one dashboard resource list
+that outlives a Core restart, ``get_config``, ``lovelace/info`` and the resource
+commands. It records every upgrade request head and every message apart from
+the REST requests. The control port switches it to YAML resources or safe mode
+and seeds foreign resources; the dump holds its records and resources.
 """
 
 import argparse
@@ -29,6 +36,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
+from tests.core_ws_fake import CoreModel, FakeCoreWs
 from tests.imap_fake import Behaviour, FakeFolder, FakeImapServer, FakeMail
 
 FIXTURE = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "upstream" / "new"
@@ -40,6 +48,7 @@ REFUSING_PORT = 1993
 CORE_PORT = 80
 CONTROL_PORT = 8081
 CORE_PREFIX = "/core/api"
+WEBSOCKET_PATH = "/core/websocket"
 NOTIFY_ENTITY = "notify.smoke_phone"
 
 
@@ -76,6 +85,10 @@ class CoreState:
         self.down_until = 0.0
         self.delete_status: int | None = None
         """Every state delete answers this while set."""
+        self.ws = FakeCoreWs(token, CoreModel())
+        """The WebSocket half; its model has its own lock."""
+        self.ws_heads: list[str] = []
+        """Every WebSocket upgrade request head, as text."""
         self.restart()
 
     def restart(self) -> None:
@@ -89,7 +102,10 @@ class FakeCore(http.server.BaseHTTPRequestHandler):
     core: CoreState
 
     def do_GET(self) -> None:
-        self._answer()
+        if self.path == WEBSOCKET_PATH and self.headers.get("Upgrade", "").lower() == "websocket":
+            self._websocket()
+        else:
+            self._answer()
 
     def do_POST(self) -> None:
         self._answer()
@@ -99,6 +115,13 @@ class FakeCore(http.server.BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args: object) -> None:
         pass
+
+    def _websocket(self) -> None:
+        """Hand the upgraded connection to the WebSocket fake; it is never a REST request."""
+        with self.core.lock:
+            self.core.ws_heads.append(f"{self.requestline}\r\n{self.headers}")
+        self.core.ws.serve(self.connection, self.headers.get("Sec-WebSocket-Key", ""))
+        self.close_connection = True
 
     def _answer(self) -> None:
         length = int(self.headers.get("Content-Length") or 0)
@@ -133,7 +156,10 @@ class FakeCore(http.server.BaseHTTPRequestHandler):
         path = self.path.removeprefix(CORE_PREFIX)
         if (self.command, path) == ("GET", "/states"):
             return 200, list(core.states.values())
-        if (self.command, path) == ("POST", "/services/notify/send_message"):
+        if (self.command, path) in (
+            ("POST", "/services/notify/send_message"),
+            ("POST", "/services/persistent_notification/create"),
+        ):
             return 200, []
         if not path.startswith("/states/"):
             return 404, {"message": "Not found"}
@@ -160,7 +186,8 @@ def _delete(core: CoreState, entity_id: str) -> tuple[int, object]:
 
 
 class CoreControl(http.server.BaseHTTPRequestHandler):
-    """``GET /dump`` and ``POST`` ``/clear``, ``/down?seconds=N``, ``/delete-status?status=N``.
+    """``GET /dump`` and ``POST`` ``/clear``, ``/down?seconds=N``, ``/delete-status?status=N``,
+    ``/yaml?on=0|1``, ``/safe?on=0|1`` and ``/seed?res_type=T&url=U``.
 
     Never under /core/api.
     """
@@ -171,25 +198,38 @@ class CoreControl(http.server.BaseHTTPRequestHandler):
         if self.path != "/dump":
             self.send_error(404)
             return
-        with self.core.lock:
+        model = self.core.ws.model
+        with self.core.lock, model.lock:
             answer = {
                 "requests": self.core.requests,
                 "states": self.core.states,
                 "down_until": self.core.down_until,
+                "ws_heads": self.core.ws_heads,
+                "ws_texts": self.core.ws.texts(),
+                "resources": model.resources,
             }
             payload = json.dumps(answer).encode()
         self._send(payload)
 
     def do_POST(self) -> None:
         parts = urllib.parse.urlsplit(self.path)
-        with self.core.lock:
+        query = {name: values[0] for name, values in urllib.parse.parse_qs(parts.query).items()}
+        model = self.core.ws.model
+        if parts.path == "/seed":
+            model.add(query["res_type"], query["url"])
+            self._send(b"{}")
+            return
+        with self.core.lock, model.lock:
             if parts.path == "/clear":
                 self.core.restart()
             elif parts.path == "/down":
-                seconds = float(urllib.parse.parse_qs(parts.query)["seconds"][0])
-                self.core.down_until = time.monotonic() + seconds
+                self.core.down_until = time.monotonic() + float(query["seconds"])
             elif parts.path == "/delete-status":
-                self.core.delete_status = int(urllib.parse.parse_qs(parts.query)["status"][0])
+                self.core.delete_status = int(query["status"])
+            elif parts.path == "/yaml":
+                model.resource_mode = "yaml" if query["on"] == "1" else "storage"
+            elif parts.path == "/safe":
+                model.safe_mode = query["on"] == "1"
             else:
                 self.send_error(404)
                 return
