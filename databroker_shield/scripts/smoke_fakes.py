@@ -24,12 +24,21 @@ that outlives a Core restart, ``get_config``, ``lovelace/info`` and the resource
 commands. It records every upgrade request head and every message apart from
 the REST requests. The control port switches it to YAML resources or safe mode
 and seeds foreign resources; the dump holds its records and resources.
+
+A fake mail server answers as ``smtp.test`` on 465 with implicit TLS (KTD14).
+It offers AUTH PLAIN and accepts only the sentinel login from ``SMOKE_USER``
+and ``SMOKE_SENTINEL``, takes mail only after that login, and records every
+session: each command line, the ``AUTH`` line included, and each message with
+the reply it got. The control port dumps the sessions and scripts the reply to
+the next message's content, such as ``550 5.4.5``, once.
 """
 
 import argparse
+import base64
 import http.server
 import json
 import os
+import socketserver
 import ssl
 import threading
 import time
@@ -50,6 +59,7 @@ CONTROL_PORT = 8081
 CORE_PREFIX = "/core/api"
 WEBSOCKET_PATH = "/core/websocket"
 NOTIFY_ENTITY = "notify.smoke_phone"
+SMTP_PORT = 465
 
 
 class FakeGitHub(http.server.BaseHTTPRequestHandler):
@@ -185,16 +195,113 @@ def _delete(core: CoreState, entity_id: str) -> tuple[int, object]:
     return 200, {"message": "Entity removed."}
 
 
+class SmtpRecord:
+    """Every session the fake mail server saw, and the reply scripted for the next content."""
+
+    def __init__(self, user: str, password: str) -> None:
+        self.lock = threading.Lock()
+        self.sessions: list[dict[str, list]] = []
+        """Per session ``commands``, every line as sent, and ``messages`` with their replies."""
+        self.next_reply: str | None = None
+        """Answers the next message's content instead of taking it, once."""
+        self.login = base64.b64encode(f"\0{user}\0{password}".encode()).decode()
+
+    def open(self) -> dict[str, list]:
+        session: dict[str, list] = {"commands": [], "messages": []}
+        with self.lock:
+            self.sessions.append(session)
+        return session
+
+    def note(self, items: list, item: object) -> None:
+        with self.lock:
+            items.append(item)
+
+    def take_reply(self) -> str:
+        """The scripted reply, used up, or the one that takes the mail."""
+        with self.lock:
+            reply, self.next_reply = self.next_reply, None
+        return reply or "250 2.0.0 queued"
+
+
+class FakeSmtp(socketserver.StreamRequestHandler):
+    """One session: implicit TLS, then EHLO, AUTH PLAIN, MAIL, RCPT, DATA and QUIT."""
+
+    record: SmtpRecord
+    context: ssl.SSLContext
+
+    def setup(self) -> None:
+        self.request = self.context.wrap_socket(self.request, server_side=True)
+        super().setup()
+
+    def handle(self) -> None:
+        session = self.record.open()
+        logged_in = False
+        self._reply("220 smtp.test ESMTP ready")
+        while line := self.rfile.readline():
+            command = line.rstrip(b"\r\n").decode("utf-8", "replace")
+            self.record.note(session["commands"], command)
+            verb = command.split(" ", 1)[0].upper()
+            if verb == "QUIT":
+                self._reply("221 2.0.0 bye")
+                return
+            if verb == "EHLO":
+                self._reply("250-smtp.test\r\n250 AUTH PLAIN")
+            elif verb == "AUTH":
+                logged_in = command.split(" ")[1:] == ["PLAIN", self.record.login]
+                self._reply("235 2.7.0 accepted" if logged_in else "535 5.7.8 refused")
+            elif verb not in ("MAIL", "RCPT", "DATA"):
+                self._reply("502 5.5.1 not implemented")
+            elif not logged_in:
+                self._reply("530 5.7.0 authentication required")
+            elif verb == "DATA":
+                self._reply("354 go ahead")
+                content = self._content()
+                reply = self.record.take_reply()
+                self.record.note(session["messages"], {"content": content, "reply": reply})
+                self._reply(reply)
+            else:
+                self._reply("250 2.1.0 ok")
+
+    def _content(self) -> str:
+        """The content up to the final dot, with dot-stuffing undone."""
+        lines = []
+        while (line := self.rfile.readline()) not in (b".\r\n", b""):
+            lines.append(line[1:] if line.startswith(b"..") else line)
+        return b"".join(lines).decode("utf-8", "replace")
+
+    def _reply(self, text: str) -> None:
+        self.wfile.write(text.encode() + b"\r\n")
+
+
+class SmtpServer(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def start_smtp(record: SmtpRecord, context: ssl.SSLContext) -> None:
+    """Serve the fake mail server on 465 in a daemon thread."""
+    bound = type(FakeSmtp.__name__, (FakeSmtp,), {"record": record, "context": context})
+    server = SmtpServer(("0.0.0.0", SMTP_PORT), bound)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+
 class CoreControl(http.server.BaseHTTPRequestHandler):
     """``GET /dump`` and ``POST`` ``/clear``, ``/down?seconds=N``, ``/delete-status?status=N``,
-    ``/yaml?on=0|1``, ``/safe?on=0|1`` and ``/seed?res_type=T&url=U``.
+    ``/yaml?on=0|1``, ``/safe?on=0|1`` and ``/seed?res_type=T&url=U``; for the mail server
+    ``GET /smtp`` and ``POST /smtp-reply?reply=R``, without ``reply`` to take mail again.
 
     Never under /core/api.
     """
 
     core: CoreState
+    smtp: SmtpRecord
 
     def do_GET(self) -> None:
+        if self.path == "/smtp":
+            with self.smtp.lock:
+                payload = json.dumps({"sessions": self.smtp.sessions}).encode()
+            self._send(payload)
+            return
         if self.path != "/dump":
             self.send_error(404)
             return
@@ -217,6 +324,11 @@ class CoreControl(http.server.BaseHTTPRequestHandler):
         model = self.core.ws.model
         if parts.path == "/seed":
             model.add(query["res_type"], query["url"])
+            self._send(b"{}")
+            return
+        if parts.path == "/smtp-reply":
+            with self.smtp.lock:
+                self.smtp.next_reply = query.get("reply")
             self._send(b"{}")
             return
         with self.core.lock, model.lock:
@@ -246,11 +358,11 @@ class CoreControl(http.server.BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
-def start_core(token: str) -> None:
-    """Serve the fake Core on port 80 and its control on 8081 in daemon threads."""
+def start_core(token: str, smtp: SmtpRecord) -> None:
+    """Serve the fake Core on port 80 and the control of it and the mail server on 8081."""
     core = CoreState(token)
     for port, handler in ((CORE_PORT, FakeCore), (CONTROL_PORT, CoreControl)):
-        bound = type(handler.__name__, (handler,), {"core": core})
+        bound = type(handler.__name__, (handler,), {"core": core, "smtp": smtp})
         server = http.server.ThreadingHTTPServer(("0.0.0.0", port), bound)
         threading.Thread(target=server.serve_forever, daemon=True).start()
 
@@ -283,15 +395,17 @@ def main() -> None:
         ssl_context=context,
         address=("0.0.0.0", REFUSING_PORT),
     ).start()
-    start_core(os.environ["SMOKE_TOKEN"])
+    smtp = SmtpRecord(os.environ["SMOKE_USER"], os.environ["SMOKE_SENTINEL"])
+    start_smtp(smtp, context)
+    start_core(os.environ["SMOKE_TOKEN"], smtp)
     if args.github == "off":
-        print("fakes ready: imap, core", flush=True)
+        print("fakes ready: imap, smtp, core", flush=True)
         threading.Event().wait()
     if args.github == "slow":
         FakeGitHub.delay = SLOW_SECONDS
     github = http.server.ThreadingHTTPServer(("0.0.0.0", 443), FakeGitHub)
     github.socket = context.wrap_socket(github.socket, server_side=True)
-    print(f"fakes ready: imap, core, github {args.github}", flush=True)
+    print(f"fakes ready: imap, smtp, core, github {args.github}", flush=True)
     github.serve_forever()
 
 

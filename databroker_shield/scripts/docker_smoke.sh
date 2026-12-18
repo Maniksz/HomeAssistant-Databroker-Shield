@@ -26,6 +26,14 @@
 # and safe mode waits for the next try. Every start gets the hostname the
 # Supervisor gives a local app.
 #
+# The sidecar also answers as smtp.test, a TLS mail server on 465 that takes the
+# sentinel login only and records every session (KTD14). The send section, last,
+# drives scripts/smoke_send.py: a code confirms a person's address, two letters
+# go out at a daily limit of 3 and a third does not, a 550 5.4.5 pauses sending
+# also across a restart, and the password, the token and the code show only
+# where they belong. Its letters go to broker addresses from the fixture, which
+# only this fake on the internal network ever sees.
+#
 # Usage: scripts/docker_smoke.sh   (exits 0 when every check passed)
 
 set -euo pipefail
@@ -43,6 +51,8 @@ SUBNET=172.30.32.0/24
 UNPINNED=172.30.32.128/25
 INGRESS_IP=172.30.32.2
 APP_IP=172.30.32.10
+# The hostname the Supervisor gives a local app (KTD14); no mail may name it.
+APP_HOST=local-databroker-shield
 # Invented Home Assistant user IDs: 32 lowercase hex characters, as HA makes them.
 USER_A=3f9c2a7e5b1d4c8a9e6f0b2d4a7c1e5f
 USER_B=b8e1d4f7a2c5e9b3d6f0a4c7e1b5d8f2
@@ -132,6 +142,7 @@ start_fakes() {
     "$DOCKER" run -d --name "$FAKES" --platform "$PLATFORM" --log-opt max-size=1m \
         --network "$NETWORK" \
         --network-alias imap.test \
+        --network-alias smtp.test \
         --network-alias api.github.com \
         --network-alias raw.githubusercontent.com \
         --network-alias supervisor \
@@ -140,6 +151,8 @@ start_fakes() {
         -v "$SCRATCH/server:/smoke/certs:ro" \
         -e PYTHONPATH=/smoke:/opt/databroker_shield \
         -e SMOKE_TOKEN="$TOKEN" \
+        -e SMOKE_USER="$USER_NAME" \
+        -e SMOKE_SENTINEL="$SENTINEL" \
         --entrypoint /usr/local/bin/python3 \
         "$IMAGE" /smoke/scripts/smoke_fakes.py --certs /smoke/certs --github "$1" >/dev/null
     wait_for_log "$FAKES" "fakes ready" 1 120
@@ -152,7 +165,7 @@ start_app() {
     [[ ${2:-} == core ]] && token=(-e SUPERVISOR_TOKEN="$TOKEN")
     "$DOCKER" rm -f "$APP" >/dev/null 2>&1 || true
     "$DOCKER" run -d --name "$APP" --platform "$PLATFORM" --log-opt max-size=1m \
-        --network "$NETWORK" --ip "$APP_IP" --hostname local-databroker-shield \
+        --network "$NETWORK" --ip "$APP_IP" --hostname "$APP_HOST" \
         -v "$SCRATCH/$1:/data" \
         -v "$SCRATCH/trust:/trust:ro" \
         -e SSL_CERT_FILE=/trust/ca.pem \
@@ -191,6 +204,22 @@ core_check() {
         -e SMOKE_TOKEN="$TOKEN" \
         --entrypoint /usr/local/bin/python3 \
         "$IMAGE" /smoke/scripts/smoke_core.py --control "$CONTROL" "$@"
+}
+
+# Run scripts/smoke_send.py at the Supervisor's address against the panel, the fake
+# mail server and the fake Core, with the send data and the saved app log read-only.
+send_check() {
+    "$DOCKER" run --rm --name "$CLIENT" --platform "$PLATFORM" --log-opt max-size=1m \
+        --network "$NETWORK" --ip "$INGRESS_IP" \
+        -v "$APP_DIR/scripts:/smoke/scripts:ro" \
+        -v "$APP_DIR/tests/fixtures/upstream/new:/smoke/fixture:ro" \
+        -v "$SCRATCH/send:/data:ro" \
+        -v "$SCRATCH/send-log:/smoke/log:ro" \
+        -e SMOKE_SENTINEL="$SENTINEL" \
+        -e SMOKE_TOKEN="$TOKEN" \
+        --entrypoint /usr/local/bin/python3 \
+        "$IMAGE" /smoke/scripts/smoke_send.py --host "$APP_IP" --control "$CONTROL" \
+        --work-address "$ADDRESS" "$@"
 }
 
 # Run the CLI on a data directory while no app container uses it.
@@ -280,7 +309,7 @@ openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
     -keyout "$SCRATCH/server/server.key" -out "$SCRATCH/ca/server.csr" 2>/dev/null
 # Python's strict X.509 checks want the key identifiers and usages spelled out.
 cat >"$SCRATCH/ca/server.ext" <<'EXT'
-subjectAltName=DNS:imap.test,DNS:api.github.com,DNS:raw.githubusercontent.com
+subjectAltName=DNS:imap.test,DNS:smtp.test,DNS:api.github.com,DNS:raw.githubusercontent.com
 basicConstraints=critical,CA:FALSE
 keyUsage=critical,digitalSignature
 extendedKeyUsage=serverAuth
@@ -302,6 +331,9 @@ make_data panel mailbox ', "mailbox_port": 1993'
 make_data ha mailbox ", \"notify_entity\": \"$NOTIFY_ENTITY\""
 make_data ae5 mailbox ", \"notify_entity\": \"$NOTIFY_ENTITY\""
 make_data card none
+SEND_OPTIONS=', "smtp_host": "smtp.test", "smtp_port": 465'
+make_data send mailbox "$SEND_OPTIONS, \"daily_send_limit\": 3"
+mkdir -p "$SCRATCH/send-log"
 pass "certificates and options in $SCRATCH"
 
 "$DOCKER" network create --internal --subnet "$SUBNET" --ip-range "$UNPINNED" "$NETWORK" >/dev/null
@@ -398,7 +430,7 @@ if grep -qaF "qzxv" "$SCRATCH/ae3-password"/*.sqlite3 2>/dev/null; then fail "pa
     --entrypoint /usr/local/bin/python3 "$IMAGE" -c \
     'import sqlite3; sqlite3.connect("/data/databroker-shield.sqlite3").execute("PRAGMA user_version = 99")'
 expect_stop ae3-schema \
-    "database schema version 99 is newer than this app supports (6); update the app"
+    "database schema version 99 is newer than this app supports (7); update the app"
 
 step "Panel: answers within 10 s of the start while the fake GitHub holds the sync"
 start_fakes slow
@@ -661,5 +693,70 @@ card_stop "$safe_line"$'\n'"$installed_line"
 
 step "Card: the token only in the auth message and Authorization headers (AE9, AE11)"
 core_check card-secrets
+
+# Every send line the plan allows (KTD13); the paused line's time is checked below.
+send_on_3="send: on, at most 3 mails a day"
+send_on_10="send: on, at most 10 mails a day"
+paused_pattern='^send: paused until [0-9T:+-]* (quota)$'
+
+step "Send: a code confirms the address, two letters go out at a limit of 3 (AE1, AE3, AE4)"
+# A fresh fake records from zero. The sender waits 60 to 120 s between two mails,
+# so this step takes four to seven minutes.
+start_fakes on
+start_app send core
+panel_client ingress ready --user "$USER_A"
+send_check letters --user "$USER_A"
+send_log=$("$DOCKER" logs "$APP" 2>&1)
+[[ $(grep '^send: ' <<<"$send_log") == "$send_on_3" ]] || fail "send lines are not: $send_on_3"
+pass "$send_on_3"
+
+step "Send: restarted at a limit of 10, the next letter meets 550 5.4.5 and pauses (AE5)"
+"$DOCKER" stop -t 10 "$APP" >/dev/null
+make_data send mailbox "$SEND_OPTIONS, \"daily_send_limit\": 10"
+send_check script --reply "550 5.4.5 daily sending quota exceeded"
+"$DOCKER" start "$APP" >/dev/null
+wait_for_log "$APP" "^$send_on_10\$" 1 120
+wait_for_log "$APP" "$paused_pattern" 1 120
+send_check paused
+paused_line=$("$DOCKER" logs "$APP" 2>&1 | grep "$paused_pattern")
+pass "$paused_line"
+
+step "Send: the pause holds across a restart (AE5)"
+"$DOCKER" stop -t 10 "$APP" >/dev/null
+# No scripted answer is left, so a letter that went out now would be taken; and
+# Core forgets every state, so the app has to publish the pause again.
+send_check script
+send_check clear
+mark=$(send_check mark)
+"$DOCKER" start "$APP" >/dev/null
+wait_for_log "$APP" "$paused_pattern" 2 120
+send_check held --since "$mark"
+held_lines=$("$DOCKER" logs "$APP" 2>&1 | grep "$paused_pattern")
+[[ $held_lines == "$paused_line"$'\n'"$paused_line" ]] || {
+    printf '%s\n' "$held_lines" >&2
+    fail "the restart did not log the same pause"
+}
+pass "the restart logged the same pause: $paused_line"
+
+step "Send: the password, the token and the code only where they belong (AE8)"
+"$DOCKER" stop -t 10 "$APP" >/dev/null
+"$DOCKER" logs "$APP" >"$SCRATCH/send-log/app.log" 2>&1
+send_log=$(<"$SCRATCH/send-log/app.log")
+# The first pass after the second restart meets the pause, so no "on" line comes.
+expected=$(printf '%s\n' "$send_on_3" "$send_on_10" "$paused_line" "$paused_line")
+[[ $(grep '^send: ' <<<"$send_log") == "$expected" ]] || {
+    grep '^send: ' <<<"$send_log" >&2
+    fail "other send lines than the plan's"
+}
+pass "the send lines are the plan's and name no person, address or broker"
+no_sentinel "$send_log" "app log"
+send_check secrets --user-name "$USER_NAME" --hostname "$APP_HOST"
+for file in "$SCRATCH/send"/*; do
+    if grep -qaF -- "$TOKEN" "$file"; then fail "token in $(basename "$file")"; fi
+    [[ $(basename "$file") == options.json ]] && continue
+    if grep -qaF -- "$SENTINEL" "$file"; then fail "sentinel in $(basename "$file")"; fi
+done
+pass "no token in /data; no sentinel besides options.json"
+"$DOCKER" rm -f "$APP" >/dev/null
 
 printf '\nSmoke run passed.\n'
