@@ -11,6 +11,8 @@ from databroker_shield.settings import (
     NotifyEntity,
     Secret,
     SettingsError,
+    SmtpSecurity,
+    SmtpSettings,
     Upstream,
     load_app_options,
     load_options,
@@ -463,6 +465,96 @@ class DashboardCardTest(unittest.TestCase):
                 str(caught.exception),
                 "options file test.json: dashboard_card must be true or false",
             )
+
+
+SMTP_HOST = "smtp.test"
+SMTP_DEFAULTS = {"smtp_port": 465, "daily_send_limit": 100}
+"""What the app's ``config.yaml`` always supplies."""
+
+
+class SmtpOptionsTest(SecretLeakTest):
+    def test_without_smtp_host_there_are_no_smtp_settings(self) -> None:
+        for host in ({}, {"smtp_host": ""}, {"smtp_host": None}):
+            with self.subTest(host=host):
+                self.assertIsNone(_app(**OPTIONS, **SMTP_DEFAULTS, **host).smtp)
+        self.assertIsNone(_app().smtp)
+
+    def test_smtp_host_with_the_mailbox_reuses_its_login_and_address(self) -> None:
+        options = _app(**OPTIONS, **SMTP_DEFAULTS, smtp_host=SMTP_HOST)
+
+        self.assertEqual(
+            options.smtp,
+            SmtpSettings(
+                host=SMTP_HOST,
+                port=465,
+                security=SmtpSecurity.IMPLICIT_TLS,
+                user=USER,
+                password=options.mailbox.password,
+                address=USER,
+                daily_limit=100,
+            ),
+        )
+        self.assertEqual(options.smtp.password.reveal(), SENTINEL)
+        self.assert_hides(f"{options} {options!r} {options.smtp}")
+
+    def test_the_sender_address_is_the_mailbox_address(self) -> None:
+        options = _app(
+            **(OPTIONS | {"mailbox_user": "worker"}), mailbox_address=USER, smtp_host=SMTP_HOST
+        )
+
+        self.assertEqual((options.smtp.user, options.smtp.address), ("worker", USER))
+
+    def test_absent_port_and_limit_take_the_defaults(self) -> None:
+        smtp = _app(**OPTIONS, smtp_host=SMTP_HOST).smtp
+
+        self.assertEqual((smtp.port, smtp.security, smtp.daily_limit), (465, "implicit_tls", 100))
+
+    def test_port_465_means_implicit_tls_and_every_other_port_starttls(self) -> None:
+        for port, security in [
+            (465, SmtpSecurity.IMPLICIT_TLS),
+            (587, SmtpSecurity.STARTTLS),
+            (25, SmtpSecurity.STARTTLS),
+            (2525, SmtpSecurity.STARTTLS),
+        ]:
+            with self.subTest(port=port):
+                smtp = _app(**OPTIONS, smtp_host=SMTP_HOST, smtp_port=port).smtp
+                self.assertEqual((smtp.port, smtp.security), (port, security))
+
+    def test_smtp_host_without_a_mailbox_names_the_key_not_the_value(self) -> None:
+        with self.assertRaises(SettingsError) as caught:
+            _app(**SMTP_DEFAULTS, smtp_host=SMTP_HOST)
+
+        self.assertEqual(
+            str(caught.exception),
+            "options file test.json: smtp_host needs the mailbox settings to send from",
+        )
+        self.assert_error_hides(caught.exception, SMTP_HOST)
+
+    def test_daily_send_limit_must_be_a_whole_number_from_1_to_450(self) -> None:
+        for limit in (1, 450):
+            with self.subTest(limit=limit):
+                options = _app(**OPTIONS, smtp_host=SMTP_HOST, daily_send_limit=limit)
+                self.assertEqual(options.smtp.daily_limit, limit)
+        for limit in (0, 451, -1, "100", 1.5, True):
+            with self.subTest(limit=limit), self.assertRaises(SettingsError) as caught:
+                _app(**OPTIONS, smtp_host=SMTP_HOST, daily_send_limit=limit)
+            self.assertEqual(
+                str(caught.exception),
+                "options file test.json: daily_send_limit must be a whole number from 1 to 450",
+            )
+            self.assert_error_hides(caught.exception)
+
+    def test_malformed_smtp_host_and_port_name_the_key_and_hide_the_password(self) -> None:
+        for changes, message in [
+            ({"smtp_host": "smtp test"}, "smtp_host must be a host name without spaces"),
+            ({"smtp_host": 465}, "smtp_host must be text"),
+            ({"smtp_port": 0}, "smtp_port must be a whole number from 1 to 65535"),
+            ({"smtp_port": "465"}, "smtp_port must be a whole number from 1 to 65535"),
+        ]:
+            with self.subTest(changes=changes), self.assertRaises(SettingsError) as caught:
+                _app(**OPTIONS, **({"smtp_host": SMTP_HOST} | changes))
+            self.assertEqual(str(caught.exception), f"options file test.json: {message}")
+            self.assert_error_hides(caught.exception)
 
 
 TOKEN_SENTINEL = "Sentinel-Token-c41e"

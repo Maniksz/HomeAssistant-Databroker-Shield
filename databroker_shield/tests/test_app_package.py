@@ -2,8 +2,8 @@
 
 The files are read as text, because the standard library has no YAML
 parser. The checks pin what the requirements depend on, so a stray port,
-Ingress stream or API key, a changed Ingress setting, or a mail-sending
-module, fails here rather than in a review.
+Ingress stream or API key, a changed Ingress setting, or mail sent from any
+module but the SMTP transport, fails here rather than in a review.
 """
 
 import ast
@@ -54,7 +54,15 @@ OPTION_KEYS = {
     "mailbox_address",
     "notify_entity",
     "dashboard_card",
+    "smtp_host",
+    "smtp_port",
+    "daily_send_limit",
 }
+MAIL_SENDING_ALLOWED = {
+    "smtp_client.py": ["imports smtplib"],
+    "settings.py": ["port 465"],
+}
+"""Per module, the only findings allowed: the transport's import and the SMTP default port."""
 MAIL_SUBMISSION_PORTS = frozenset({25, 465, 587})
 PORT_WORD = re.compile(r"(?<![a-z])port(?![a-z])")
 
@@ -190,6 +198,9 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(schema["interval_hours"], "int(1,168)")
         self.assertEqual(schema["notify_entity"], "str?")
         self.assertEqual(schema["dashboard_card"], "bool")
+        self.assertEqual(schema["smtp_host"], "str?")
+        self.assertEqual(schema["smtp_port"], "port")
+        self.assertEqual(schema["daily_send_limit"], "int(1,450)")
         for key in ("mailbox_host", "mailbox_user", "mailbox_address"):
             with self.subTest(key=key):
                 self.assertTrue(schema[key].endswith("?"))
@@ -212,6 +223,14 @@ class ConfigTest(unittest.TestCase):
         )
         self.assertEqual(defaults["dashboard_card"], True)
 
+    def test_sending_options_default_to_port_465_and_100_mails_without_a_host(self) -> None:
+        defaults = _section(self.config, "options")
+
+        self.assertEqual(defaults["smtp_port"], "465")
+        self.assertEqual(defaults["daily_send_limit"], "100")
+        self.assertEqual(defaults["dashboard_card"], "true")
+        self.assertNotIn("smtp_host", defaults)
+
 
 class TranslationsTest(unittest.TestCase):
     def test_both_languages_name_and_describe_every_option(self) -> None:
@@ -226,15 +245,34 @@ class TranslationsTest(unittest.TestCase):
 
 
 class MailSendingTest(unittest.TestCase):
-    """No draft is sent in this slice, so no module can submit mail (KTD11)."""
+    """Only the SMTP transport submits mail, and only the settings name its port (KTD5)."""
 
-    def test_no_source_module_imports_smtplib_or_names_a_mail_submission_port(self) -> None:
+    def modules(self) -> list[Path]:
         modules = sorted((APP / "src" / "databroker_shield").rglob("*.py"))
-
         self.assertGreater(len(modules), 20)
-        for module in modules:
+        return modules
+
+    def test_only_the_transport_imports_smtplib_and_only_settings_name_port_465(self) -> None:
+        for module in self.modules():
+            findings = mail_sending_findings(module.read_text(encoding="utf-8"))
             with self.subTest(module=module.name):
-                self.assertEqual(mail_sending_findings(module.read_text(encoding="utf-8")), [])
+                self.assertEqual(
+                    [finding.split(": ", 1)[1] for finding in findings],
+                    MAIL_SENDING_ALLOWED.get(module.name, []),
+                )
+
+    def test_port_465_is_the_smtp_default_of_the_settings(self) -> None:
+        source = (APP / "src" / "databroker_shield" / "settings.py").read_text(encoding="utf-8")
+        (finding,) = mail_sending_findings(source)
+        line = int(finding.removeprefix("line ").split(":")[0])
+
+        self.assertEqual(source.splitlines()[line - 1], "DEFAULT_SMTP_PORT = 465")
+
+    def test_no_source_module_sets_the_smtp_debug_level(self) -> None:
+        """smtplib's debug output prints the AUTH line, password included."""
+        for module in self.modules():
+            with self.subTest(module=module.name):
+                self.assertNotIn("debuglevel", module.read_text(encoding="utf-8"))
 
     def test_the_scan_finds_smtplib_imports(self) -> None:
         sources = {

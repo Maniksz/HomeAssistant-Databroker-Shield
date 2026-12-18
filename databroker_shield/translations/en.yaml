@@ -16,10 +16,10 @@ configuration:
     description: IMAPS port of the mail server.
   mailbox_user:
     name: Mailbox user
-    description: User name for the IMAP login.
+    description: User name for the IMAP and the SMTP login.
   mailbox_password:
     name: Mailbox password
-    description: The app password for the IMAP login. Enter a Gmail app password without the spaces Google displays.
+    description: The app password for the IMAP and the SMTP login. Enter a Gmail app password without the spaces Google displays.
   mailbox_address:
     name: Mailbox address
     description: The address evidence is stored under. Needed only when the user name is no email address.
@@ -29,3 +29,12 @@ configuration:
   dashboard_card:
     name: Dashboard card
     description: Adds the Databroker Shield card to Home Assistant's dashboard resources, so it can be picked under Add card. When turned off, the app removes the card at its next start.
+  smtp_host:
+    name: SMTP server
+    description: Host name of the SMTP server the work mailbox sends from, for example smtp.gmail.com. It uses the mailbox user, password and address. Leave empty to run without sending; drafts and letters are still shown.
+  smtp_port:
+    name: SMTP server port
+    description: Port 465 uses TLS from the start. Any other port, such as 587, must offer STARTTLS, or the app does not connect.
+  daily_send_limit:
+    name: Daily send limit
+    description: At most this many mails in any 24 hours, confirmation codes included, from 1 to 450. Keep it low for a new mailbox.

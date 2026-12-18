@@ -16,10 +16,10 @@ configuration:
     description: IMAPS-Port des Mailservers.
   mailbox_user:
     name: Postfach-Benutzer
-    description: Benutzername für die IMAP-Anmeldung.
+    description: Benutzername für die IMAP- und die SMTP-Anmeldung.
   mailbox_password:
     name: Postfach-Passwort
-    description: Das App-Passwort für die IMAP-Anmeldung. Ein Gmail-App-Passwort ohne die Leerzeichen eingeben, die Google anzeigt.
+    description: Das App-Passwort für die IMAP- und die SMTP-Anmeldung. Ein Gmail-App-Passwort ohne die Leerzeichen eingeben, die Google anzeigt.
   mailbox_address:
     name: Postfach-Adresse
     description: Die Adresse, unter der Nachweise gespeichert werden. Nur nötig, wenn der Benutzername keine E-Mail-Adresse ist.
@@ -29,3 +29,12 @@ configuration:
   dashboard_card:
     name: Dashboard-Karte
     description: Fügt die Karte Databroker Shield zu den Dashboard-Ressourcen von Home Assistant hinzu, damit sie unter Karte hinzufügen zur Auswahl steht. Ausgeschaltet entfernt die App die Karte beim nächsten Start wieder.
+  smtp_host:
+    name: SMTP-Server
+    description: Hostname des SMTP-Servers, über den das Arbeitspostfach sendet, zum Beispiel smtp.gmail.com. Er nutzt Benutzer, Passwort und Adresse des Postfachs. Leer lassen, um ohne Versand zu laufen; Entwürfe und Briefe werden trotzdem angezeigt.
+  smtp_port:
+    name: Port des SMTP-Servers
+    description: Port 465 nutzt TLS von Anfang an. Jeder andere Port, etwa 587, muss STARTTLS anbieten, sonst verbindet sich die App nicht.
+  daily_send_limit:
+    name: Tageslimit für den Versand
+    description: Höchstens so viele Mails in 24 Stunden, Bestätigungscodes eingeschlossen, von 1 bis 450. Bei einem neuen Postfach niedrig halten.

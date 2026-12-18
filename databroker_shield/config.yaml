@@ -18,6 +18,8 @@ options:
   upstream_ref: main
   mailbox_port: 993
   dashboard_card: true
+  smtp_port: 465
+  daily_send_limit: 100
 schema:
   interval_hours: int(1,168)
   upstream_repo: str
@@ -29,3 +31,6 @@ schema:
   mailbox_address: email?
   notify_entity: str?
   dashboard_card: bool
+  smtp_host: str?
+  smtp_port: port
+  daily_send_limit: int(1,450)

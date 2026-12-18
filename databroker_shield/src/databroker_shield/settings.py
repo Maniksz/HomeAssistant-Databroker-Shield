@@ -1,4 +1,4 @@
-"""App options and mailbox settings, read from the Home Assistant app options file.
+"""App options, mailbox and SMTP settings, read from the Home Assistant app options file.
 
 The options file is parsed here, where it enters. The password becomes a
 ``Secret``, which never shows its value; only the login call reads it. No
@@ -11,11 +11,15 @@ import json
 import os
 import re
 from collections.abc import Mapping
+from enum import StrEnum
 
 from databroker_shield import fetch, people
 
 DEFAULT_OPTIONS = "/data/options.json"
 DEFAULT_PORT = 993
+DEFAULT_SMTP_PORT = 465
+"""The SMTP default, and the one port that speaks TLS from the first byte (RFC 8314)."""
+DEFAULT_DAILY_SEND_LIMIT = 100
 MAILBOX_KEYS = ("mailbox_host", "mailbox_user", "mailbox_password", "mailbox_address")
 """Setting any one of these configures the mailbox; ``mailbox_port`` alone does not."""
 
@@ -62,6 +66,29 @@ class MailboxSettings:
     """The mailbox address that evidence is stored under."""
 
 
+class SmtpSecurity(StrEnum):
+    """How the SMTP connection gets its TLS; plain SMTP is never used."""
+
+    IMPLICIT_TLS = "implicit_tls"
+    STARTTLS = "starttls"
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class SmtpSettings:
+    """Sending from the work mailbox: its login, its address, and the SMTP server."""
+
+    host: str
+    port: int
+    security: SmtpSecurity
+    """Implicit TLS on port 465, STARTTLS on every other port."""
+    user: str
+    password: Secret
+    address: str
+    """The sender address: the mailbox address."""
+    daily_limit: int
+    """At most this many mails in any 24 hours, from 1 to 450."""
+
+
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class Upstream:
     """Where the broker list comes from: a GitHub ``owner/name`` and a branch, tag or SHA."""
@@ -89,6 +116,8 @@ class AppOptions:
     """None when the option is empty or absent: no notification is sent."""
     dashboard_card: bool = True
     """Whether the app keeps its card registered as a dashboard resource; on when absent."""
+    smtp: SmtpSettings | None = None
+    """None when ``smtp_host`` is empty or absent: nothing is sent."""
 
 
 def load_options(path: str | os.PathLike) -> MailboxSettings:
@@ -107,12 +136,14 @@ def parse_options(body: bytes, *, label: str) -> MailboxSettings:
 def parse_app_options(body: bytes, *, label: str) -> AppOptions:
     """Parse the whole options file body for the unattended app; unknown keys are ignored."""
     reader = _reader(body, label)
+    mailbox = _mailbox(reader) if any(map(reader.is_set, MAILBOX_KEYS)) else None
     return AppOptions(
         interval_hours=reader.interval("interval_hours"),
         upstream=Upstream(repo=reader.repo("upstream_repo"), ref=reader.ref("upstream_ref")),
-        mailbox=_mailbox(reader) if any(map(reader.is_set, MAILBOX_KEYS)) else None,
+        mailbox=mailbox,
         notify_entity=reader.notify_entity("notify_entity"),
         dashboard_card=reader.switch("dashboard_card", default=True),
+        smtp=_smtp(reader, mailbox) if reader.is_set("smtp_host") else None,
     )
 
 
@@ -145,10 +176,27 @@ def _mailbox(reader: _Reader) -> MailboxSettings:
     user = reader.user("mailbox_user")
     return MailboxSettings(
         host=reader.host("mailbox_host"),
-        port=reader.port("mailbox_port"),
+        port=reader.port("mailbox_port", default=DEFAULT_PORT),
         user=user,
         password=reader.password("mailbox_password"),
         address=reader.address("mailbox_address", user=user),
+    )
+
+
+def _smtp(reader: _Reader, mailbox: MailboxSettings | None) -> SmtpSettings:
+    host = reader.host("smtp_host")
+    if mailbox is None:
+        raise reader.error("smtp_host", "needs the mailbox settings to send from")
+    port = reader.port("smtp_port", default=DEFAULT_SMTP_PORT)
+    limit = reader.whole_number("daily_send_limit", 1, 450)
+    return SmtpSettings(
+        host=host,
+        port=port,
+        security=SmtpSecurity.IMPLICIT_TLS if port == DEFAULT_SMTP_PORT else SmtpSecurity.STARTTLS,
+        user=mailbox.user,
+        password=mailbox.password,
+        address=mailbox.address,
+        daily_limit=DEFAULT_DAILY_SEND_LIMIT if limit is None else limit,
     )
 
 
@@ -197,9 +245,9 @@ class _Reader:
             raise self.error(key, "must be a host name without spaces")
         return host
 
-    def port(self, key: str) -> int:
+    def port(self, key: str, *, default: int) -> int:
         port = self.whole_number(key, 1, 65535)
-        return DEFAULT_PORT if port is None else port
+        return default if port is None else port
 
     def interval(self, key: str) -> int:
         hours = self.whole_number(key, 1, 168)

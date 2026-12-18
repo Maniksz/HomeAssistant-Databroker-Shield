@@ -1,10 +1,12 @@
 """The panel's mailbox connection test: connect, log in, list folders, log out.
 
 It reuses ``open_mailbox``, so it sends only CAPABILITY, LOGIN, LIST and
-LOGOUT, and the password stays inside the login call. After "login refused"
-no test runs again until the app restarts, so a wrong password cannot lock
-the account. An unexpected error is named by its class only, because its text
-could carry a secret.
+LOGOUT, and the password stays inside the login call. With sending set up, it
+then logs in to SMTP with ``smtp_client.log_in`` and quits without sending; an
+IMAP failure skips that step, so a wrong password is tried once. After "login
+refused" from either server no test runs again until the app restarts, so a
+wrong password cannot lock the account. An unexpected error is named by its
+class only, because its text could carry a secret.
 """
 
 import dataclasses
@@ -15,7 +17,16 @@ from datetime import datetime, timedelta
 from databroker_shield.imap_client import Factory, MailboxError, MailboxFailure, open_mailbox
 from databroker_shield.imap_wire import choose_folders
 from databroker_shield.matching import FolderRole
-from databroker_shield.settings import MailboxSettings
+from databroker_shield.settings import MailboxSettings, SmtpSettings
+from databroker_shield.smtp_client import (
+    ConnectFailed,
+    LoggedIn,
+    LoginOutcome,
+    LoginRefused,
+    TlsFailed,
+    UnexpectedError,
+    log_in,
+)
 
 COOLDOWN = timedelta(seconds=60)
 
@@ -91,10 +102,14 @@ class MailboxCheck:
         *,
         connect: Factory,
         clock: Callable[[], datetime],
+        smtp: SmtpSettings | None = None,
+        smtp_login: Callable[[SmtpSettings], LoginOutcome] = log_in,
     ) -> None:
         self._mailbox = mailbox
         self._connect = connect
         self._clock = clock
+        self._smtp = smtp
+        self._smtp_login = smtp_login
         self._lock = threading.Lock()
         self._last: LastCheck | None = None
 
@@ -119,9 +134,23 @@ class MailboxCheck:
         refusal = _refusal(self._last, now)
         if refusal is not None:
             return refusal
-        outcome = _test(mailbox, self._connect)
+        outcome = self._test(mailbox)
         self._last = LastCheck(outcome=outcome, at=now)
         return outcome
+
+    def _test(self, mailbox: MailboxSettings) -> CheckOutcome:
+        try:
+            with open_mailbox(mailbox, self._connect) as session:
+                found = Ok(roles=tuple(choose_folders(session.folders())))
+            if self._smtp is None:
+                return found
+            return _smtp_outcome(self._smtp_login(self._smtp), found)
+        except MailboxError as error:
+            return Failed(category=error.category)
+        except UnexpectedError as error:
+            return Unexpected(name=error.name)
+        except Exception as error:  # its text could carry the password (R15)
+            return Unexpected(name=type(error).__name__)
 
 
 def _refusal(last: LastCheck | None, now: datetime) -> Refusal | None:
@@ -135,11 +164,15 @@ def _refusal(last: LastCheck | None, now: datetime) -> Refusal | None:
     return None
 
 
-def _test(mailbox: MailboxSettings, connect: Factory) -> CheckOutcome:
-    try:
-        with open_mailbox(mailbox, connect) as session:
-            return Ok(roles=tuple(choose_folders(session.folders())))
-    except MailboxError as error:
-        return Failed(category=error.category)
-    except Exception as error:  # its text could carry the password (R15)
-        return Unexpected(name=type(error).__name__)
+def _smtp_outcome(login: LoginOutcome, found: Ok) -> CheckOutcome:
+    """The SMTP login's outcome in the categories the panel shows for the mailbox."""
+    match login:
+        case LoggedIn():
+            return found
+        case LoginRefused():
+            return LOGIN_REFUSED
+        case ConnectFailed():
+            return Failed(category=MailboxFailure.CONNECT)
+        case TlsFailed():
+            return Failed(category=MailboxFailure.TLS)
+    return Failed(category=MailboxFailure.PROTOCOL)

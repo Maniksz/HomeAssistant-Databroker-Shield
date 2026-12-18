@@ -44,7 +44,7 @@ profile databroker_shield flags=(attach_disconnected,mediate_deleted) {
     # Options and database; SQLite locks its files
     /data/{,**} rwk,
 
-    # HTTPS to GitHub and IMAPS to the mailbox; name lookups need UDP
+    # HTTPS to GitHub, IMAPS and SMTP with TLS to the mailbox; name lookups need UDP
     network inet stream,
     network inet6 stream,
     network inet dgram,

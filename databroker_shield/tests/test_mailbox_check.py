@@ -1,8 +1,12 @@
 """The mailbox connection test: real imaplib against the loopback fake IMAP server."""
 
+import functools
+import shutil
+import tempfile
 import threading
 import unittest
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 from databroker_shield.mailbox_check import (
     BlockedUntilRestart,
@@ -17,8 +21,10 @@ from databroker_shield.mailbox_check import (
     Unexpected,
 )
 from databroker_shield.matching import FolderRole
-from databroker_shield.settings import MailboxSettings, Secret
+from databroker_shield.settings import MailboxSettings, Secret, SmtpSecurity, SmtpSettings
+from databroker_shield.smtp_client import UnexpectedError, log_in
 from tests.imap_fake import Behaviour, FakeFolder, FakeImapServer, plain_imap
+from tests.smtp_fake import FakeSmtpServer, Script, Step, Tls, throwaway_certificate
 
 START = datetime(2026, 12, 17, 9, 0, tzinfo=UTC)
 # Invented values only: no real mailbox or password belongs in the repository.
@@ -259,6 +265,121 @@ class StateTest(MailboxCheckTestCase):
         self.assertEqual(
             check.last(), LastCheck(outcome=Failed(category=MailboxFailure.LOGIN), at=START)
         )
+
+
+def _smtp_settings(port: int) -> SmtpSettings:
+    return SmtpSettings(
+        host="127.0.0.1",
+        port=port,
+        security=SmtpSecurity.STARTTLS,
+        user=MAILBOX,
+        password=Secret(SENTINEL),
+        address=MAILBOX,
+        daily_limit=100,
+    )
+
+
+@unittest.skipUnless(shutil.which("openssl"), "needs openssl for a throwaway certificate")
+class SmtpLoginTest(MailboxCheckTestCase):
+    """With sending set up, the test also logs in to SMTP, and sends nothing."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.certificate = throwaway_certificate(Path(folder.name))
+
+    def serve_smtp(self, **script) -> FakeSmtpServer:
+        server = FakeSmtpServer(
+            Tls.STARTTLS,
+            user=MAILBOX,
+            password=SENTINEL,
+            certificate=self.certificate,
+            script=Script(**script),
+        ).start()
+        self.addCleanup(server.stop)
+        return server
+
+    def check_both(self, imap: FakeImapServer, smtp: FakeSmtpServer) -> MailboxCheck:
+        return MailboxCheck(
+            _settings(imap.port),
+            connect=self.connector,
+            clock=self.clock,
+            smtp=_smtp_settings(smtp.port),
+            smtp_login=functools.partial(log_in, tls=self.certificate.trusting_context),
+        )
+
+    def test_the_test_logs_in_to_imap_and_smtp_and_sends_nothing(self) -> None:
+        imap, smtp = self.serve(_gmail()), self.serve_smtp()
+
+        result = self.check_both(imap, smtp).run()
+
+        self.assertEqual(result, Ok(roles=(FolderRole.MAIN, FolderRole.JUNK)))
+        self.assertEqual(imap.commands()[-1], b"LOGOUT")
+        self.assertEqual(smtp.commands(), ["EHLO", "STARTTLS", "EHLO", "AUTH", "QUIT"])
+        self.assertEqual(smtp.messages, [])
+
+    def test_a_refused_smtp_login_is_a_refusal_that_blocks_until_restart(self) -> None:
+        imap, smtp = self.serve(_gmail()), self.serve_smtp(replies={Step.AUTH: "535 5.7.8"})
+        check = self.check_both(imap, smtp)
+
+        first = check.run()
+        self.clock.advance(3600)
+        second = check.run()
+
+        self.assertEqual(first, Failed(category=MailboxFailure.LOGIN))
+        self.assertEqual(second, BlockedUntilRestart())
+        self.assertEqual(smtp.connections, 1)
+        self.assert_no_sentinel(first, second, check.last())
+
+    def test_a_refused_imap_login_never_tries_the_password_on_smtp(self) -> None:
+        imap, smtp = self.serve(_gmail(), refuse_login=True), self.serve_smtp()
+
+        result = self.check_both(imap, smtp).run()
+
+        self.assertEqual(result, Failed(category=MailboxFailure.LOGIN))
+        self.assertEqual(smtp.connections, 0)
+
+    def test_smtp_failures_map_to_the_mailbox_failure_categories(self) -> None:
+        cases = [
+            ("connection lost", {"drop": Step.AUTH}, MailboxFailure.CONNECT),
+            ("starttls refused", {"replies": {Step.STARTTLS: "454 4.7.0"}}, MailboxFailure.TLS),
+            ("rate limited", {"replies": {Step.AUTH: "454 4.7.0"}}, MailboxFailure.PROTOCOL),
+        ]
+        for label, script, category in cases:
+            with self.subTest(label):
+                imap, smtp = self.serve(_gmail()), self.serve_smtp(**script)
+
+                result = self.check_both(imap, smtp).run()
+
+                self.assertEqual(result, Failed(category=category))
+                self.assertEqual(smtp.messages, [])
+
+    def test_an_unexpected_smtp_error_is_named_by_its_original_class(self) -> None:
+        def explode(settings: SmtpSettings):
+            raise UnexpectedError("ValueError")
+
+        imap = self.serve(_gmail())
+        check = MailboxCheck(
+            _settings(imap.port),
+            connect=self.connector,
+            clock=self.clock,
+            smtp=_smtp_settings(1),
+            smtp_login=explode,
+        )
+
+        self.assertEqual(check.run(), Unexpected(name="ValueError"))
+
+    def test_without_smtp_settings_the_test_never_logs_in_to_smtp(self) -> None:
+        def never(settings: SmtpSettings):
+            raise AssertionError("must not log in to SMTP")
+
+        imap = self.serve(_gmail())
+        check = MailboxCheck(
+            _settings(imap.port), connect=self.connector, clock=self.clock, smtp_login=never
+        )
+
+        self.assertEqual(check.run(), Ok(roles=(FolderRole.MAIN, FolderRole.JUNK)))
 
 
 if __name__ == "__main__":
