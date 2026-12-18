@@ -26,3 +26,6 @@ configuration:
   notify_entity:
     name: Benachrichtigungs-Entität
     description: Die Notify-Entität, an die die App meldet, wenn ein Scan einen bisher nicht gesehenen Broker findet, zum Beispiel notify.mobile_app_ und der Name des Telefons. Leer lassen, um ohne Benachrichtigung zu laufen; die Sensoren arbeiten dann wie gewohnt.
+  dashboard_card:
+    name: Dashboard-Karte
+    description: Fügt die Karte Databroker Shield zu den Dashboard-Ressourcen von Home Assistant hinzu, damit sie unter Karte hinzufügen zur Auswahl steht. Ausgeschaltet entfernt die App die Karte beim nächsten Start wieder.

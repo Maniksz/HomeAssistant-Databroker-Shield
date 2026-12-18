@@ -17,6 +17,7 @@ options:
   upstream_repo: gary23w/f-ck_data_brokers
   upstream_ref: main
   mailbox_port: 993
+  dashboard_card: true
 schema:
   interval_hours: int(1,168)
   upstream_repo: str
@@ -27,3 +28,4 @@ schema:
   mailbox_password: password?
   mailbox_address: email?
   notify_entity: str?
+  dashboard_card: bool

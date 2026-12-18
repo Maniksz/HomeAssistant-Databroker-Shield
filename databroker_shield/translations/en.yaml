@@ -26,3 +26,6 @@ configuration:
   notify_entity:
     name: Notify entity
     description: The notify entity the app reports to when a scan finds a broker it has not seen before, for example notify.mobile_app_ followed by the name of the phone. Leave empty to run without notifications; the sensors work as usual.
+  dashboard_card:
+    name: Dashboard card
+    description: Adds the Databroker Shield card to Home Assistant's dashboard resources, so it can be picked under Add card. When turned off, the app removes the card at its next start.

@@ -289,6 +289,7 @@ class ParseAppOptionsTest(unittest.TestCase):
                 upstream=Upstream(repo="gary23w/f-ck_data_brokers", ref="main"),
                 mailbox=None,
                 notify_entity=None,
+                dashboard_card=True,
             ),
         )
 
@@ -443,6 +444,25 @@ class NotifyEntityTest(SecretLeakTest):
         self.assertEqual(
             str(caught.exception), "options file test.json: notify_entity must be text"
         )
+
+
+class DashboardCardTest(unittest.TestCase):
+    def test_absent_dashboard_card_means_on(self) -> None:
+        self.assertIs(_app().dashboard_card, True)
+
+    def test_dashboard_card_true_and_false_are_kept(self) -> None:
+        for value in (True, False):
+            with self.subTest(value=value):
+                self.assertIs(_app(dashboard_card=value).dashboard_card, value)
+
+    def test_anything_but_true_or_false_names_the_key_only(self) -> None:
+        for value in ("yes", 1, None):
+            with self.subTest(value=value), self.assertRaises(SettingsError) as caught:
+                _app(dashboard_card=value)
+            self.assertEqual(
+                str(caught.exception),
+                "options file test.json: dashboard_card must be true or false",
+            )
 
 
 TOKEN_SENTINEL = "Sentinel-Token-c41e"

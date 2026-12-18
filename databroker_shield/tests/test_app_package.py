@@ -13,7 +13,7 @@ import tomllib
 import unittest
 from pathlib import Path
 
-from databroker_shield import cli, fetch
+from databroker_shield import __version__, cli, fetch
 from databroker_shield.settings import AppOptions, Upstream, parse_app_options
 
 
@@ -53,6 +53,7 @@ OPTION_KEYS = {
     "mailbox_password",
     "mailbox_address",
     "notify_entity",
+    "dashboard_card",
 }
 MAIL_SUBMISSION_PORTS = frozenset({25, 465, 587})
 PORT_WORD = re.compile(r"(?<![a-z])port(?![a-z])")
@@ -148,6 +149,12 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(_scalar(self.config, "version"), f'"{project["version"]}"')
         self.assertEqual(project["version"], "0.4.0")
 
+    def test_package_version_equals_the_project_and_app_version(self) -> None:
+        project = tomllib.loads(_read("pyproject.toml"))["project"]
+
+        self.assertEqual(__version__, project["version"])
+        self.assertEqual(_scalar(self.config, "version"), f'"{__version__}"')
+
     def test_slug_architecture_and_init(self) -> None:
         self.assertEqual(_scalar(self.config, "slug"), "databroker_shield")
         self.assertEqual(
@@ -182,13 +189,14 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(schema["mailbox_password"], "password?")
         self.assertEqual(schema["interval_hours"], "int(1,168)")
         self.assertEqual(schema["notify_entity"], "str?")
+        self.assertEqual(schema["dashboard_card"], "bool")
         for key in ("mailbox_host", "mailbox_user", "mailbox_address"):
             with self.subTest(key=key):
                 self.assertTrue(schema[key].endswith("?"))
 
     def test_default_options_parse_to_the_upstream_project_without_a_mailbox(self) -> None:
         defaults = {
-            key: json.loads(value) if value.isdigit() else value
+            key: json.loads(value) if value.isdigit() or value in ("true", "false") else value
             for key, value in _section(self.config, "options").items()
         }
 
@@ -199,8 +207,10 @@ class ConfigTest(unittest.TestCase):
                 interval_hours=24,
                 upstream=Upstream(repo=fetch.DEFAULT_REPO, ref=fetch.DEFAULT_REF),
                 mailbox=None,
+                dashboard_card=True,
             ),
         )
+        self.assertEqual(defaults["dashboard_card"], True)
 
 
 class TranslationsTest(unittest.TestCase):

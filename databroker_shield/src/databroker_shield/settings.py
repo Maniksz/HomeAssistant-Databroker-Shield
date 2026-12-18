@@ -87,6 +87,8 @@ class AppOptions:
     """None when no mailbox key is set: the scan is then skipped."""
     notify_entity: NotifyEntity | None = None
     """None when the option is empty or absent: no notification is sent."""
+    dashboard_card: bool = True
+    """Whether the app keeps its card registered as a dashboard resource; on when absent."""
 
 
 def load_options(path: str | os.PathLike) -> MailboxSettings:
@@ -110,6 +112,7 @@ def parse_app_options(body: bytes, *, label: str) -> AppOptions:
         upstream=Upstream(repo=reader.repo("upstream_repo"), ref=reader.ref("upstream_ref")),
         mailbox=_mailbox(reader) if any(map(reader.is_set, MAILBOX_KEYS)) else None,
         notify_entity=reader.notify_entity("notify_entity"),
+        dashboard_card=reader.switch("dashboard_card", default=True),
     )
 
 
@@ -232,6 +235,14 @@ class _Reader:
         if _NOTIFY_ENTITY.fullmatch(entity_id) is None:
             raise self.error(key, _NOTIFY_RULE)
         return NotifyEntity(entity_id=entity_id)
+
+    def switch(self, key: str, *, default: bool) -> bool:
+        if key not in self.options:
+            return default
+        value = self.options[key]
+        if type(value) is not bool:
+            raise self.error(key, "must be true or false")
+        return value
 
     def password(self, key: str) -> Secret:
         value = self.options.get(key)
