@@ -193,6 +193,13 @@ class CoreApi:
             timeout=self._notify_timeout,
         )
 
+    def create_notification(self, notification_id: str, title: str, message: str) -> Done | Failure:
+        """Show a notice in Home Assistant; the same ``notification_id`` replaces it."""
+        body = {"notification_id": notification_id, "title": title, "message": message}
+        return self._call(
+            "POST", "/services/persistent_notification/create", body, lambda *_: Done()
+        )
+
     def _call[T](
         self,
         method: str,

@@ -29,6 +29,7 @@ from databroker_shield.settings import NotifyEntity, Secret
 SENTINEL = "Sentinel-Token-9d2b"
 ENTITY = "sensor.databroker_shield_person_3"
 NOTIFY = NotifyEntity(entity_id="notify.pixel_7")
+NOTICE_ID = "databroker_shield_card"
 SHORT_TIMEOUT = 0.3
 
 
@@ -149,6 +150,7 @@ class CoreApiTestCase(unittest.TestCase):
             api.list_states(),
             api.delete_state(ENTITY),
             api.send_message(NOTIFY, "Databroker Shield", "Erika Muster: 1 neuer Broker"),
+            api.create_notification(NOTICE_ID, "Databroker Shield", "Karte nicht eingerichtet"),
         ]
 
 
@@ -162,7 +164,7 @@ class TokenHygieneTest(CoreApiTestCase):
 
         outcomes = self.every_call()
 
-        self.assertEqual(len(self.core.recorded), 5)
+        self.assertEqual(len(self.core.recorded), 6)
         for request in self.core.recorded:
             with self.subTest(method=request.method, path=request.path):
                 authorization = [
@@ -197,7 +199,7 @@ class TokenHygieneTest(CoreApiTestCase):
 
         outcomes = self.every_call(api)
 
-        self.assertEqual(outcomes, [Unexpected(name="RuntimeError")] * 5)
+        self.assertEqual(outcomes, [Unexpected(name="RuntimeError")] * 6)
         for outcome in outcomes:
             self.assertEqual(str(outcome), "unexpected RuntimeError")
             self.assert_hides(outcome)
@@ -209,7 +211,7 @@ class TokenHygieneTest(CoreApiTestCase):
 
         outcomes = self.every_call(api)
 
-        self.assertEqual(outcomes, [Unexpected(name="ValueError")] * 5)
+        self.assertEqual(outcomes, [Unexpected(name="ValueError")] * 6)
         for outcome in outcomes:
             self.assert_hides(outcome)
         self.assertEqual(self.core.recorded, [])
@@ -296,6 +298,27 @@ class RequestShapeTest(CoreApiTestCase):
             },
         )
 
+    def test_create_notification_calls_persistent_notification_create(self) -> None:
+        outcome = self.api.create_notification(
+            NOTICE_ID, "Databroker Shield", "Die Karte kann nicht automatisch hinzugefügt werden."
+        )
+
+        self.assertEqual(outcome, Done())
+        (request,) = self.core.recorded
+        self.assertEqual(
+            (request.method, request.path),
+            ("POST", "/core/api/services/persistent_notification/create"),
+        )
+        self.assertEqual(
+            json.loads(request.body),
+            {
+                "notification_id": "databroker_shield_card",
+                "title": "Databroker Shield",
+                "message": "Die Karte kann nicht automatisch hinzugefügt werden.",
+            },
+        )
+        self.assertIn(("Content-Type", "application/json"), request.headers)
+
     def test_entity_id_is_quoted_into_the_path(self) -> None:
         self.api.delete_state("sensor.a b/../c?d")
 
@@ -312,7 +335,7 @@ class RequestShapeTest(CoreApiTestCase):
                 CoreApi(Secret(SENTINEL), base=base).list_states()
                 self.assertEqual(self.core.recorded[-1].path, path)
 
-    def test_defaults_reach_the_supervisor_proxy_with_10_s_for_states_and_30_s_for_notices(
+    def test_defaults_reach_the_supervisor_proxy_with_30_s_only_for_a_notify_call(
         self,
     ) -> None:
         opened = []
@@ -325,7 +348,10 @@ class RequestShapeTest(CoreApiTestCase):
         api = CoreApi(Secret(SENTINEL), connection=to_fake_core)
         self.every_call(api)
 
-        self.assertEqual(opened, [("supervisor", None, 10)] * 4 + [("supervisor", None, 30)])
+        self.assertEqual(
+            opened,
+            [("supervisor", None, 10)] * 4 + [("supervisor", None, 30), ("supervisor", None, 10)],
+        )
         self.assertEqual(self.core.recorded[2].path, "/core/api/states")
         self.assertEqual(core_api.MAX_ANSWER_BYTES, 16 * 1024 * 1024)
 
@@ -354,9 +380,9 @@ class StatusTest(CoreApiTestCase):
                 self.assert_hides(result)
 
     def test_every_call_maps_a_failure_the_same_way(self) -> None:
-        self.answer(*[Answer(status=401)] * 5)
+        self.answer(*[Answer(status=401)] * 6)
 
-        self.assertEqual(self.every_call(), [Refused(status=401)] * 5)
+        self.assertEqual(self.every_call(), [Refused(status=401)] * 6)
 
     def test_any_2xx_is_done_and_other_statuses_are_unexpected(self) -> None:
         self.answer(Answer(status=204), Answer(status=299))
