@@ -352,6 +352,29 @@ h2 {
   margin: 0;
 }
 
+/* The code entry takes a row of its own under the address it confirms. */
+.code-entry {
+  flex: 1 1 100%;
+}
+
+.code-entry form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 0 8px;
+}
+
+.code-entry .field {
+  flex: 1 1 160px;
+  max-width: 240px;
+  margin: 0 0 8px;
+}
+
+/* Centres the button on the field: label line, its gap, half the height difference. */
+.code-entry .form-actions {
+  margin-top: 24px;
+}
+
 /* A plain button's text lines up with the card's edge. */
 .identity .actions,
 .region .actions {

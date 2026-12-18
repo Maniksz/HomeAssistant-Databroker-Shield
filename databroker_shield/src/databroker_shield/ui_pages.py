@@ -26,7 +26,7 @@ from databroker_shield.people import (
     PostalAddress,
     StoredIdentity,
 )
-from databroker_shield.requests import NothingToDraft
+from databroker_shield.requests import CodeState, NothingToDraft
 from databroker_shield.settings import MailboxSettings
 from databroker_shield.ui_forms import FIELD_LIMITS, Field, FieldError, Form, FormErrors, mint_token
 from databroker_shield.ui_text import Banner, FixedPage, Notice
@@ -65,6 +65,10 @@ class PersonView:
     """How many drafts the person has, as the last derivation left them."""
     nothing_to_draft: NothingToDraft | None
     """Why the person gets no draft now; None when drafts follow the regions."""
+    sending: bool
+    """Whether the app started with SMTP settings; without, no code is offered (R21)."""
+    codes: Mapping[int, CodeState]
+    """By identity ID, each code that can still be sent or entered; never the code itself."""
     refill: FormErrors | None = None
     """One form of this page as posted, with its errors; empty errors only refill the values."""
     banner: Banner | None = None
@@ -444,8 +448,14 @@ def _contacts_section(view: PersonView) -> Markup:
         if identity.value.kind is kind
     ]
     items = [_identity_item(view, identity) for identity in held]
+    setup = (
+        _el("p", ui_text.SENDING_MISSING, class_="setup")
+        if not view.sending and any(map(_confirmable, held))
+        else None
+    )
     return _card(
         ui_text.CONTACTS_HEADING,
+        setup,
         _el("ul", items, class_="list") if items else None,
         (_add_identity_form(view, kind) for kind in _KIND_ORDER),
     )
@@ -455,10 +465,21 @@ def _empty(text: str) -> Markup:
     return _el("p", text, class_="empty")
 
 
+def _confirmable(identity: StoredIdentity) -> bool:
+    """A current mail address without confirmation: the only kind a code is for."""
+    return (
+        identity.value.kind is IdentityKind.EMAIL
+        and identity.status is IdentityStatus.CURRENT
+        and identity.verified_at is None
+    )
+
+
 def _identity_item(view: PersonView, identity: StoredIdentity) -> Markup:
     person_id = view.person.id
     other = _OTHER_STATUS[identity.status]
-    unconfirmed = identity.value.kind is IdentityKind.EMAIL and identity.verified_at is None
+    is_email = identity.value.kind is IdentityKind.EMAIL
+    unconfirmed = is_email and identity.verified_at is None
+    code = view.codes.get(identity.id) if view.sending and _confirmable(identity) else None
     return _el(
         "li",
         _el(
@@ -469,12 +490,21 @@ def _identity_item(view: PersonView, identity: StoredIdentity) -> Markup:
                 _el("span", ui_text.KIND_LABELS[identity.value.kind]),
                 _el("span", ui_text.STATUSES[identity.status], class_="badge"),
                 _el("span", ui_text.UNCONFIRMED, class_="badge warn") if unconfirmed else None,
+                _el("span", ui_text.CONFIRMED, class_="badge ok")
+                if is_email and not unconfirmed
+                else None,
+                _el("span", ui_text.CODE_SENDING, class_="badge")
+                if code is CodeState.QUEUED
+                else None,
                 class_="supporting",
             ),
             class_="item-text",
         ),
         _el(
             "div",
+            _request_code_form(view, identity, code)
+            if view.sending and _confirmable(identity)
+            else None,
             _form(
                 Form.SET_IDENTITY_STATUS,
                 view.tokens,
@@ -492,8 +522,61 @@ def _identity_item(view: PersonView, identity: StoredIdentity) -> Markup:
             ),
             class_="actions",
         ),
+        _code_entry(view, identity) if code is CodeState.SENT else None,
         class_="item identity",
     )
+
+
+def _request_code_form(
+    view: PersonView, identity: StoredIdentity, code: CodeState | None
+) -> Markup | None:
+    """Ask for a code, or for a new one once one was sent; nothing while one is being sent."""
+    if code is CodeState.QUEUED:
+        return None
+    text = ui_text.REQUEST_CODE_BUTTON if code is None else ui_text.RESEND_CODE_BUTTON
+    return _form(
+        Form.REQUEST_CODE,
+        view.tokens,
+        _button(text, "secondary"),
+        person=view.person.id,
+        identity=identity.id,
+    )
+
+
+def _code_entry(view: PersonView, identity: StoredIdentity) -> Markup:
+    """The field for the mailed code; it never shows a posted value, so no code is echoed."""
+    field_id = f"code-{identity.id}"
+    error = _refill_for(view.refill, Form.CONFIRM_CODE, identity=str(identity.id)).errors.get(
+        Field.CODE
+    )
+    error_id = f"{field_id}-error"
+    field = _el(
+        "div",
+        _label(field_id, ui_text.CODE_LABEL),
+        _el(
+            "input",
+            id=field_id,
+            type="text",
+            name=Field.CODE,
+            inputmode="numeric",
+            autocomplete="one-time-code",
+            maxlength=6,
+            required=True,
+            aria_invalid=error and "true",
+            aria_describedby=error and error_id,
+        ),
+        _field_error(error_id, error),
+        class_="field",
+    )
+    form = _form(
+        Form.CONFIRM_CODE,
+        view.tokens,
+        field,
+        _submit(ui_text.CONFIRM_CODE_BUTTON),
+        person=view.person.id,
+        identity=identity.id,
+    )
+    return _el("div", form, class_="code-entry")
 
 
 def _value_text(value: IdentityValue) -> str:

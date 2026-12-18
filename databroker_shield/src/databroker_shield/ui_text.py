@@ -30,6 +30,8 @@ class Notice(StrEnum):
     BUSY = "busy"
     COOLING = "cooling"
     BLOCKED = "blocked"
+    CODE_QUEUED = "code-queued"
+    CONFIRMED = "confirmed"
 
 
 class Banner(StrEnum):
@@ -37,6 +39,12 @@ class Banner(StrEnum):
 
     LAST_CURRENT_EMAIL = "last-current-email"
     BUSY = "busy"
+    CODE_WORK_MAILBOX = "code-work-mailbox"
+    CODE_TOO_SOON = "code-too-soon"
+    CODE_LIMIT = "code-limit"
+    CODE_WRONG = "code-wrong"
+    CODE_EXPIRED = "code-expired"
+    NO_CODE = "no-code"
 
 
 class FixedPage(Enum):
@@ -98,6 +106,8 @@ NOTICES: Mapping[Notice, str] = {
         "Der letzte Test ist weniger als 60 Sekunden her. Bitte warte kurz und teste erneut."
     ),
     Notice.BLOCKED: "Kein weiterer Test bis zum Neustart der App.",
+    Notice.CODE_QUEUED: "Der Code wird gleich an die Adresse gesendet. Er gilt 24 Stunden.",
+    Notice.CONFIRMED: "Adresse bestätigt; sie ist jetzt geschützt.",
 }
 
 BANNERS: Mapping[Banner, str] = {
@@ -106,6 +116,18 @@ BANNERS: Mapping[Banner, str] = {
         " Füge erst eine weitere hinzu oder lösche die ganze Person."
     ),
     Banner.BUSY: BUSY,
+    Banner.CODE_WORK_MAILBOX: (
+        "Das ist das Arbeits-Postfach selbst. Es kann keine Adresse einer Person sein;"
+        " dafür geht kein Code hinaus."
+    ),
+    Banner.CODE_TOO_SOON: "Ein neuer Code geht frühestens 10 Minuten nach dem letzten.",
+    Banner.CODE_LIMIT: (
+        "Höchstens 3 Codes am Tag je Adresse und je Person, die sie anfordert."
+        " Bitte versuche es morgen erneut."
+    ),
+    Banner.CODE_WRONG: "Der Code stimmt nicht. Nach fünf falschen Eingaben verfällt er.",
+    Banner.CODE_EXPIRED: "Der Code ist abgelaufen. Lass dir einen neuen senden.",
+    Banner.NO_CODE: "Für diese Adresse gilt gerade kein Code. Lass dir einen neuen senden.",
 }
 
 # Overview
@@ -150,6 +172,17 @@ MARK_AS: Mapping[IdentityStatus, str] = {
     IdentityStatus.FORMER: "Als veraltet markieren",
 }
 UNCONFIRMED = "unbestätigt – noch nicht geschützt"
+CONFIRMED = "bestätigt – geschützt"
+REQUEST_CODE_BUTTON = "Code senden"
+RESEND_CODE_BUTTON = "Neuen Code senden"
+CODE_SENDING = "Code wird gesendet"
+CODE_LABEL = "Code aus der Mail"
+CONFIRM_CODE_BUTTON = "Bestätigen"
+SENDING_MISSING = (
+    "Mail-Adressen lassen sich erst bestätigen, wenn die App Mails senden kann:"
+    " SMTP-Server im Tab „Konfiguration“ der App eintragen und die App neu starten."
+)
+"""Shown instead of the code buttons while the app started without SMTP settings (R21)."""
 DELETE_BUTTON = "Löschen"
 EMAIL_LABEL = "Mail-Adresse"
 PHONE_LABEL = "Telefonnummer"
@@ -212,6 +245,7 @@ PROBLEMS: Mapping[Problem, str] = {
     Problem.TOO_LONG: "Höchstens {limit} Zeichen.",
     Problem.INVALID: "Ungültige Eingabe.",
     Problem.NOT_LISTED: "Diese Region steht nicht zur Wahl.",
+    Problem.NOT_A_CODE: "Bitte die sechs Ziffern aus der Mail eingeben.",
 }
 
 

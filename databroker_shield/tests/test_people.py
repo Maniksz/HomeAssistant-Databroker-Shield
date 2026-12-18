@@ -940,3 +940,40 @@ class ListedPlacesTest(RegionStoreTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PendingCodeTest(OwnedPersonsTestCase):
+    """Covers R3: a pending code dies with its address's current status or its row."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.add_owned(self.erika, people.parse_email("second@example.org"))
+        _, self.second = self.identity_ids(self.erika)
+        for identity_id in (self.erika_email, self.second, self.cli_email):
+            self.conn.execute(
+                "INSERT INTO email_code (identity_id, state, attempts_left, created_at)"
+                " VALUES (?, 'queued', 5, ?)",
+                (identity_id, store.utc_iso(NOW)),
+            )
+
+    def codes(self) -> list[int]:
+        rows = self.conn.execute("SELECT identity_id FROM email_code ORDER BY 1")
+        return [identity_id for (identity_id,) in rows]
+
+    def test_marking_an_address_former_deletes_its_code(self) -> None:
+        people.set_owned_identity_status(
+            self.conn, self.a, self.erika_email, IdentityStatus.CURRENT
+        )
+        people.set_identity_status(self.conn, self.cli_email, IdentityStatus.CURRENT)
+        self.assertEqual(self.codes(), sorted([self.erika_email, self.second, self.cli_email]))
+
+        people.set_owned_identity_status(self.conn, self.a, self.second, IdentityStatus.FORMER)
+        people.set_identity_status(self.conn, self.cli_email, IdentityStatus.FORMER)
+
+        self.assertEqual(self.codes(), [self.erika_email])
+
+    def test_deleting_an_address_deletes_its_code(self) -> None:
+        people.delete_owned_identity(self.conn, self.a, self.second)
+        people.delete_identity(self.conn, self.cli_email)
+
+        self.assertEqual(self.codes(), [self.erika_email])

@@ -28,7 +28,8 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import BinaryIO, TextIO
 
-from databroker_shield import people, requests, ui_pages
+from databroker_shield import confirmation, people, requests, ui_pages
+from databroker_shield.confirmation import CodeRefused, Entry, Refusal
 from databroker_shield.imap_client import Factory
 from databroker_shield.mailbox_check import (
     BlockedUntilRestart,
@@ -40,7 +41,7 @@ from databroker_shield.mailbox_check import (
 )
 from databroker_shield.people import HaUser
 from databroker_shield.requests import NothingToDraft
-from databroker_shield.settings import MailboxSettings
+from databroker_shield.settings import MailboxSettings, SmtpSettings
 from databroker_shield.store import load_current
 from databroker_shield.ui_forms import (
     MAX_BODY_BYTES,
@@ -49,6 +50,7 @@ from databroker_shield.ui_forms import (
     AddRegion,
     BadForm,
     Command,
+    ConfirmCode,
     DeleteIdentity,
     DeletePerson,
     Field,
@@ -57,6 +59,7 @@ from databroker_shield.ui_forms import (
     FormErrors,
     Problem,
     RemoveRegion,
+    RequestCode,
     SetIdentityStatus,
     check_token,
     decode_body,
@@ -91,6 +94,24 @@ _TEST_NOTICES: Mapping[type, Notice | None] = {
     BlockedUntilRestart: Notice.BLOCKED,
 }
 """The notice after a connection test that did not run; one that ran shows its result."""
+_CODE_BANNERS: Mapping[Refusal | Entry, Banner] = {
+    Refusal.WORK_MAILBOX: Banner.CODE_WORK_MAILBOX,
+    Refusal.TOO_SOON: Banner.CODE_TOO_SOON,
+    Refusal.OWNER_LIMIT: Banner.CODE_LIMIT,
+    Refusal.ADDRESS_LIMIT: Banner.CODE_LIMIT,
+    Entry.WRONG: Banner.CODE_WRONG,
+    Entry.EXPIRED: Banner.CODE_EXPIRED,
+    Entry.NO_CODE: Banner.NO_CODE,
+}
+"""Why a code was not queued or an entered code confirmed nothing."""
+
+
+class _NotDone(Exception):
+    """A code command that was refused; the page says why with its banner."""
+
+    def __init__(self, banner: Banner) -> None:
+        super().__init__(banner.value)
+        self.banner = banner
 
 
 def _nothing() -> None:
@@ -107,8 +128,12 @@ class Panel:
     mailbox: MailboxSettings | None
     """The mailbox settings the app started with; the options file is never read again."""
     imap_factory: Factory
+    smtp: SmtpSettings | None
+    """The sending settings the app started with; without them no code is offered or queued."""
     key: bytes
     """The per-process CSRF key."""
+    code_key: bytes
+    """The per-process key of the confirmation codes' MACs; the sender gets the same one."""
     clock: Callable[[], datetime]
     err: TextIO
     timeout: float = 10.0
@@ -308,7 +333,10 @@ def _submit(
         return Answer(status=HTTPStatus.BAD_REQUEST, body=page)
     now = panel.clock()
     try:
-        location, person_id = _execute(conn, user, command, now)
+        location, person_id = _execute(conn, panel, user, command, now)
+    except _NotDone as refused:
+        page = _form_page(conn, panel, user, command.person_id, banner=refused.banner)
+        return Answer(status=HTTPStatus.BAD_REQUEST, body=page)
     except people.LastCurrentEmail:
         page = _form_page(conn, panel, user, command.person_id, banner=Banner.LAST_CURRENT_EMAIL)
         return Answer(status=HTTPStatus.BAD_REQUEST, body=page)
@@ -340,11 +368,12 @@ def _submit(
 
 
 def _execute(
-    conn: sqlite3.Connection, user: HaUser, command: Command, now: datetime
+    conn: sqlite3.Connection, panel: Panel, user: HaUser, command: Command, now: datetime
 ) -> tuple[str, int | None]:
     """Carry out one owned write; return the relative URL to show next and whose drafts follow.
 
-    The person is None after the person was deleted: there is nobody to derive for.
+    The person is None after the person was deleted, or when only a code was asked
+    for: there is nobody to derive for. A refused code command raises ``_NotDone``.
     """
     match command:
         case AddPerson(name=name, email=email):
@@ -368,6 +397,43 @@ def _execute(
         case DeletePerson(person_id=person_id):
             people.delete_owned_person(conn, user, person_id)
             return f"./?done={Notice.DELETED}", None
+        case RequestCode() | ConfirmCode():
+            return _execute_code(conn, panel, user, command, now)
+
+
+def _execute_code(
+    conn: sqlite3.Connection,
+    panel: Panel,
+    user: HaUser,
+    command: RequestCode | ConfirmCode,
+    now: datetime,
+) -> tuple[str, int | None]:
+    """Ask for a code or enter one; a refusal raises ``_NotDone`` with its banner."""
+    match command:
+        case RequestCode(person_id=person_id, identity_id=identity_id):
+            _request_code(conn, panel, user, identity_id, now)
+            return _person_url(person_id, Notice.CODE_QUEUED), None
+        case ConfirmCode(person_id=person_id, identity_id=identity_id, code=code):
+            entry = confirmation.confirm_code_owned(
+                conn, user, identity_id, code, key=panel.code_key, now=now
+            )
+            if entry is not Entry.CONFIRMED:
+                raise _NotDone(_CODE_BANNERS[entry])
+            return _person_url(person_id, Notice.CONFIRMED), person_id
+
+
+def _request_code(
+    conn: sqlite3.Connection, panel: Panel, user: HaUser, identity_id: int, now: datetime
+) -> None:
+    """Queue a code; the page offers none without sending, so such a post is malformed (R21)."""
+    if panel.smtp is None:
+        raise BadForm("no code is sent without SMTP settings")
+    try:
+        confirmation.request_code_owned(
+            conn, user, identity_id, work_mailbox=panel.smtp.address, now=now
+        )
+    except CodeRefused as refused:
+        raise _NotDone(_CODE_BANNERS[refused.reason]) from None
 
 
 def _derive_after_write(conn: sqlite3.Connection, person_id: int, now: datetime) -> None:
@@ -421,7 +487,8 @@ def _form_page(
         return ui_pages.overview_page(view)
     person = people.owned_person(conn, user, person_id)
     places = people.listed_places(conn)
-    applicable = requests.applicable_brokers(person.regions, load_current(conn), panel.clock())
+    now = panel.clock()
+    applicable = requests.applicable_brokers(person.regions, load_current(conn), now)
     return ui_pages.person_page(
         PersonView(
             tokens=tokens,
@@ -430,6 +497,8 @@ def _form_page(
             brokers=0 if isinstance(applicable, NothingToDraft) else len(applicable),
             drafts=requests.count_owned_drafts(conn, user, person_id),
             nothing_to_draft=applicable if isinstance(applicable, NothingToDraft) else None,
+            sending=panel.smtp is not None,
+            codes=confirmation.live_codes(conn, user, person_id, now=now),
             refill=refill,
             banner=banner,
             notice=notice,

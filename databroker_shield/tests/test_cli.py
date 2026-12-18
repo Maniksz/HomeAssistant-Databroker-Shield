@@ -997,6 +997,43 @@ class ServeCommandTest(ServeTestCase):
             [t for t in threading.enumerate() if t.name in ("ha-publisher", CARD_THREAD)]
         )
 
+    def test_the_panel_offers_codes_only_with_smtp_settings(self) -> None:
+        """Covers R21: serve hands its SMTP settings to the panel; nothing is sent here."""
+        with contextlib.closing(store.connect(self.db)) as conn:
+            person_id = people.add_owned_person(
+                conn,
+                people.parse_ha_user(["user-a"]),
+                "Erika Muster",
+                people.parse_email("erika@example.org"),
+                now=NOW,
+            )
+        path = f"/person?id={person_id}"
+
+        without = self.page_while_serving(self.options(), path)
+        with_smtp = self.page_while_serving(self.options(smtp_host="smtp.test"), path)
+
+        self.assertNotIn(b'action="request-code"', without)
+        self.assertIn(b'action="request-code"', with_smtp)
+        self.assertNotIn(SENTINEL.encode(), with_smtp)
+
+    def page_while_serving(self, options: str, path: str) -> bytes:
+        """The panel's page at ``path`` for user A, fetched while serve sleeps after a cycle."""
+        port = _free_port()
+        pages: list[bytes] = []
+
+        def sleep(seconds: float) -> None:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request("GET", path, headers={"X-Remote-User-Id": "user-a"})
+                pages.append(conn.getresponse().read())
+            finally:
+                conn.close()
+            raise Stop
+
+        with self.assertRaises(Stop):
+            self.serve(options, sleep=sleep, panel_address=("127.0.0.1", port))
+        return pages[0]
+
     def test_without_a_token_the_off_line_is_written_once_before_the_first_cycle(self) -> None:
         out, err = io.StringIO(), io.StringIO()
         cycles = []

@@ -355,10 +355,21 @@ def _insert_identity(
 
 
 def set_identity_status(conn: sqlite3.Connection, identity_id: int, status: IdentityStatus) -> None:
-    cursor = conn.execute(
-        "UPDATE identity SET status = ? WHERE id = ?", (status.value, identity_id)
-    )
-    _require_one(cursor, "identity", identity_id)
+    """Set an identity current or former; a former address's pending code dies."""
+    with transaction(conn):
+        cursor = conn.execute(
+            "UPDATE identity SET status = ? WHERE id = ?", (status.value, identity_id)
+        )
+        _require_one(cursor, "identity", identity_id)
+        _drop_code_if_former(conn, identity_id, status)
+
+
+def _drop_code_if_former(
+    conn: sqlite3.Connection, identity_id: int, status: IdentityStatus
+) -> None:
+    """A code can confirm only a current address (R3)."""
+    if status is IdentityStatus.FORMER:
+        conn.execute("DELETE FROM email_code WHERE identity_id = ?", (identity_id,))
 
 
 def delete_identity(conn: sqlite3.Connection, identity_id: int) -> None:
@@ -496,12 +507,16 @@ def add_owned_identity(
 def set_owned_identity_status(
     conn: sqlite3.Connection, owner: HaUser, identity_id: int, status: IdentityStatus
 ) -> None:
-    """Set an identity current or former; the last current email address stays current."""
+    """Set an identity current or former; the last current email address stays current.
+
+    A former address's pending code dies.
+    """
     with transaction(conn):
         last = _is_last_current_email(conn, owner, identity_id)
         if last and status is IdentityStatus.FORMER:
             raise LastCurrentEmail()
         conn.execute("UPDATE identity SET status = ? WHERE id = ?", (status.value, identity_id))
+        _drop_code_if_former(conn, identity_id, status)
 
 
 def delete_owned_identity(conn: sqlite3.Connection, owner: HaUser, identity_id: int) -> None:

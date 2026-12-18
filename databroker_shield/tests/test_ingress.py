@@ -21,10 +21,10 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
-from databroker_shield import ingress, people, requests, store, ui_pages, ui_text
+from databroker_shield import confirmation, ingress, people, requests, store, ui_pages, ui_text
 from databroker_shield.applicability import applicable_entries
 from databroker_shield.people import HaUser
-from databroker_shield.settings import MailboxSettings, Secret
+from databroker_shield.settings import MailboxSettings, Secret, SmtpSecurity, SmtpSettings
 from databroker_shield.ui_forms import Form, Problem, mint_token
 from databroker_shield.ui_text import Banner, FixedPage, Notice
 from tests.imap_fake import Behaviour, FakeFolder, FakeImapServer
@@ -33,6 +33,7 @@ from tests.test_ui_pages import Parsed, draft_forms, drafts_section
 
 NOW = datetime(2026, 12, 17, 9, 0, tzinfo=UTC)
 KEY = b"k" * 32
+CODE_KEY = b"m" * 32
 OTHER_KEY = b"o" * 32
 USER_A = "user-a"
 USER_B = "user-b"
@@ -101,6 +102,8 @@ class PanelTestCase(unittest.TestCase):
             "mailbox": None,
             "imap_factory": _no_imap,
             "key": KEY,
+            "code_key": CODE_KEY,
+            "smtp": None,
             "clock": lambda: NOW,
             "err": self.err,
             "timeout": 2.0,
@@ -1108,6 +1111,189 @@ class MailboxTest(PanelTestCase):
         reply = self.post(Form.MAILBOX_TEST, {})
 
         self.assertEqual((reply.status, reply.header("Location")), (303, "mailbox"))
+
+
+SMTP = SmtpSettings(
+    host="smtp.test",
+    port=465,
+    security=SmtpSecurity.IMPLICIT_TLS,
+    user=IMAP_USER,
+    password=Secret(SENTINEL),
+    address=MAILBOX,
+    daily_limit=100,
+)
+CODE = "468024"
+
+
+class ConfirmationTest(PanelTestCase):
+    """Covers AE1, AE2, AE3 (part), R1-R5, R21 through the panel."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.calls: list[None] = []
+        self.clock = Clock()
+        self.clock.now = NOW
+        self.start(smtp=SMTP, clock=self.clock, on_change=lambda: self.calls.append(None))
+        self.person = self.add_person()
+        (self.identity,) = self.identity_ids(self.person)
+        self.replies: list[Reply] = []
+
+    def fields(self, **extra: str) -> dict[str, str]:
+        return {"person": str(self.person), "identity": str(self.identity)} | extra
+
+    def ask(self, user: str = USER_A) -> Reply:
+        reply = self.post(Form.REQUEST_CODE, self.fields(), user)
+        self.replies.append(reply)
+        return reply
+
+    def enter(self, code: str, user: str = USER_A) -> Reply:
+        reply = self.post(Form.CONFIRM_CODE, self.fields(code=code), user)
+        self.replies.append(reply)
+        return reply
+
+    def page(self) -> Reply:
+        reply = self.get(f"/person?id={self.person}")
+        self.replies.append(reply)
+        return reply
+
+    def send(self) -> None:
+        """What the sender does with the queued code, with a fixed code."""
+        with contextlib.closing(store.connect(self.db)) as conn, store.transaction(conn):
+            mail = confirmation.code_to_send(
+                conn, now=self.clock(), new_code=lambda: confirmation.Code(CODE)
+            )
+            confirmation.record_code_sent(conn, mail, key=CODE_KEY, now=self.clock())
+
+    def banner(self, reply: Reply) -> str:
+        (banner,) = Parsed(reply.body).by_class("banner")
+        return banner.text
+
+    def codes(self) -> list[tuple]:
+        return self.query("SELECT identity_id, state, attempts_left FROM email_code")
+
+    def verified_at(self) -> str | None:
+        return self.query("SELECT verified_at FROM identity WHERE id = ?", (self.identity,))[0][0]
+
+    def test_an_owner_confirms_an_address_with_the_mailed_code(self) -> None:
+        self.assertEqual(len(Parsed(self.page().body).forms_to("request-code")), 1)
+
+        asked = self.ask()
+        self.assertEqual(asked.status, 303)
+        self.assertEqual(asked.header("Location"), f"person?id={self.person}&done=code-queued")
+        self.assertEqual(self.codes(), [(self.identity, "queued", 5)])
+        self.assertIn("Code wird gesendet", Parsed(self.page().body).text)
+        self.send()
+        shown = Parsed(self.page().body)
+        self.assertEqual(len(shown.forms_to("confirm-code")), 1)
+
+        wrong = self.enter("135791")
+        self.assertEqual(wrong.status, 400)
+        self.assertEqual(
+            self.banner(wrong), "Der Code stimmt nicht. Nach fünf falschen Eingaben verfällt er."
+        )
+        self.assertEqual(self.codes(), [(self.identity, "sent", 4)])
+        self.assertEqual(len(self.calls), 2)
+        right = self.enter(CODE)
+        self.assertEqual(right.status, 303)
+        self.assertEqual(right.header("Location"), f"person?id={self.person}&done=confirmed")
+        self.assertEqual(self.verified_at(), NOW.isoformat())
+        self.assertEqual(self.codes(), [])
+        self.assertEqual(len(self.calls), 3)
+        self.assertIn("bestätigt – geschützt", Parsed(self.page().body).text)
+
+    def test_no_answer_shows_the_code_its_mac_or_the_password(self) -> None:
+        self.ask()
+        self.send()
+        (mac,) = self.query("SELECT mac FROM email_code")[0]
+        self.page()
+        self.enter("12345")
+        self.enter("135791")
+        self.enter(CODE)
+        self.page()
+
+        for reply in self.replies:
+            for secret in (CODE, mac, SENTINEL):
+                with self.subTest(status=reply.status, secret=secret):
+                    self.assertNotIn(secret, reply.text())
+        self.assertEqual(self.err.getvalue(), "")
+
+    def test_a_code_that_is_no_six_digits_is_a_field_error_that_echoes_nothing(self) -> None:
+        self.ask()
+        self.send()
+
+        reply = self.enter("1234567")
+
+        self.assertEqual(reply.status, 400)
+        field = Parsed(reply.body).form("confirm-code").field("code")
+        self.assertNotIn("value", field.attrs)
+        self.assertNotIn("1234567", reply.text())
+        self.assertEqual(self.codes(), [(self.identity, "sent", 5)])
+
+    def test_refused_requests_and_entries_say_why_on_the_page(self) -> None:
+        self.ask()
+        self.assertEqual(self.banner(self.enter(CODE)), ui_text.BANNERS[Banner.NO_CODE])
+        self.send()
+        too_soon = self.ask()
+        self.assertEqual(too_soon.status, 400)
+        self.assertEqual(self.banner(too_soon), ui_text.BANNERS[Banner.CODE_TOO_SOON])
+        self.clock.now = NOW + timedelta(hours=24)
+        self.assertEqual(self.banner(self.enter(CODE)), ui_text.BANNERS[Banner.CODE_EXPIRED])
+        self.assertEqual(self.codes(), [])
+        self.assertEqual(len(self.calls), 2)
+
+    def test_every_refusal_and_entry_has_its_own_banner(self) -> None:
+        self.assertEqual(
+            ingress._CODE_BANNERS,
+            {
+                confirmation.Refusal.WORK_MAILBOX: Banner.CODE_WORK_MAILBOX,
+                confirmation.Refusal.TOO_SOON: Banner.CODE_TOO_SOON,
+                confirmation.Refusal.OWNER_LIMIT: Banner.CODE_LIMIT,
+                confirmation.Refusal.ADDRESS_LIMIT: Banner.CODE_LIMIT,
+                confirmation.Entry.WRONG: Banner.CODE_WRONG,
+                confirmation.Entry.EXPIRED: Banner.CODE_EXPIRED,
+                confirmation.Entry.NO_CODE: Banner.NO_CODE,
+            },
+        )
+
+    def test_the_work_mailbox_address_is_refused_before_anything_is_queued(self) -> None:
+        """Covers AE2."""
+        added = {"person": str(self.person), "kind": "email", "status": "current"}
+        self.post(Form.ADD_IDENTITY, added | {"email": MAILBOX.upper()})
+        self.identity = self.identity_ids(self.person)[1]
+
+        reply = self.ask()
+
+        self.assertEqual(reply.status, 400)
+        self.assertEqual(self.banner(reply), ui_text.BANNERS[Banner.CODE_WORK_MAILBOX])
+        self.assertEqual(self.codes(), [])
+
+    def test_another_owner_asks_and_enters_like_for_a_missing_address(self) -> None:
+        self.ask()
+        self.send()
+        calls = len(self.calls)
+
+        for reply in (self.ask(USER_B), self.enter(CODE, USER_B)):
+            with self.subTest(reply=reply):
+                self.assertEqual(reply.status, 404)
+                self.assertEqual(reply.body, ui_pages.fixed_page(FixedPage.NOT_FOUND))
+        self.assertEqual(self.codes(), [(self.identity, "sent", 5)])
+        self.assertIsNone(self.verified_at())
+        self.assertEqual(len(self.calls), calls)
+
+    def test_without_smtp_settings_no_code_is_offered_or_queued(self) -> None:
+        """Covers AE3 (part), R21."""
+        self.start(smtp=None, on_change=lambda: self.calls.append(None))
+        calls = len(self.calls)
+
+        page = Parsed(self.page().body)
+        reply = self.ask()
+
+        self.assertEqual(page.forms_to("request-code"), [])
+        self.assertIn(ui_text.SENDING_MISSING, page.text)
+        self.assertEqual(reply.status, 400)
+        self.assertEqual(reply.body, ui_pages.fixed_page(FixedPage.BAD_REQUEST))
+        self.assertEqual(self.codes(), [])
+        self.assertEqual(len(self.calls), calls)
 
 
 class WalTest(PanelTestCase):

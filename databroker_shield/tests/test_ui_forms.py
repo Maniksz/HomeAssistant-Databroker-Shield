@@ -6,12 +6,14 @@ import unittest
 from unittest import mock
 
 from databroker_shield import people, ui_forms
+from databroker_shield.confirmation import Code
 from databroker_shield.people import HaUser, IdentityStatus, Phone, PostalAddress, RegionCode
 from databroker_shield.ui_forms import (
     AddIdentity,
     AddPerson,
     AddRegion,
     BadForm,
+    ConfirmCode,
     DeleteIdentity,
     DeletePerson,
     Field,
@@ -20,6 +22,7 @@ from databroker_shield.ui_forms import (
     FormErrors,
     Problem,
     RemoveRegion,
+    RequestCode,
     SetIdentityStatus,
 )
 
@@ -468,6 +471,57 @@ class DeletePersonTest(unittest.TestCase):
                 )
 
 
+class CodeFormTest(unittest.TestCase):
+    """Covers R1, R2: asking for a code and entering it name one address."""
+
+    def test_asking_for_a_code_carries_person_and_identity(self) -> None:
+        self.assertEqual(
+            parse(Form.REQUEST_CODE, person="3", identity="12"),
+            RequestCode(person_id=3, identity_id=12),
+        )
+        with self.assertRaises(BadForm):
+            parse(Form.REQUEST_CODE, person="3")
+
+    def test_six_ascii_digits_are_a_code_around_spaces(self) -> None:
+        self.assertEqual(
+            parse(Form.CONFIRM_CODE, person="3", identity="12", code=" 024680 "),
+            ConfirmCode(person_id=3, identity_id=12, code=Code("024680")),
+        )
+
+    def test_anything_else_is_a_field_error_that_keeps_no_posted_code(self) -> None:
+        cases = {
+            "missing": (None, Problem.REQUIRED),
+            "empty": ("", Problem.REQUIRED),
+            "five digits": ("12345", Problem.NOT_A_CODE),
+            "seven digits": ("1234567", Problem.NOT_A_CODE),
+            "full-width digits": ("\uff11\uff12\uff13\uff14\uff15\uff16", Problem.NOT_A_CODE),
+            "inner space": ("123 456", Problem.NOT_A_CODE),
+        }
+        for label, (code, problem) in cases.items():
+            fields = {} if code is None else {"code": code}
+            with self.subTest(label):
+                self.assertEqual(
+                    parse(Form.CONFIRM_CODE, person="3", identity="12", **fields),
+                    FormErrors(
+                        form=Form.CONFIRM_CODE,
+                        person_id=3,
+                        values={"person": "3", "identity": "12"},
+                        errors={Field.CODE: field_error(problem)},
+                    ),
+                )
+
+    def test_a_posted_code_is_never_kept_to_show_again(self) -> None:
+        self.assertEqual(
+            ui_forms.posted_values({"csrf": "t", "code": "123456", "identity": "12"}),
+            {"identity": "12"},
+        )
+
+    def test_a_command_never_shows_its_code(self) -> None:
+        command = parse(Form.CONFIRM_CODE, person="3", identity="12", code="975318")
+
+        self.assertNotIn("975318", repr(command))
+
+
 class MailboxTestFormTest(unittest.TestCase):
     def test_mailbox_test_has_no_command_to_parse(self) -> None:
         """The shell runs the test itself; a mailbox test reaching the parser is refused."""
@@ -488,6 +542,8 @@ class FormPathTest(unittest.TestCase):
             "remove-region": Form.REMOVE_REGION,
             "delete-person": Form.DELETE_PERSON,
             "mailbox-test": Form.MAILBOX_TEST,
+            "request-code": Form.REQUEST_CODE,
+            "confirm-code": Form.CONFIRM_CODE,
         }
         self.assertEqual(len(paths), len(Form))
         for path, form in paths.items():

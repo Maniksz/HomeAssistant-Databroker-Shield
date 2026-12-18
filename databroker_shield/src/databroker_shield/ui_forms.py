@@ -19,6 +19,7 @@ from collections.abc import Callable, Collection, Mapping
 from enum import StrEnum
 
 from databroker_shield import people
+from databroker_shield.confirmation import Code
 from databroker_shield.people import (
     Email,
     HaUser,
@@ -44,6 +45,8 @@ class Form(StrEnum):
     REMOVE_REGION = "remove-region"
     DELETE_PERSON = "delete-person"
     MAILBOX_TEST = "mailbox-test"
+    REQUEST_CODE = "request-code"
+    CONFIRM_CODE = "confirm-code"
 
 
 class Field(StrEnum):
@@ -63,6 +66,7 @@ class Field(StrEnum):
     COUNTRY = "country"
     REGION = "region"
     CONFIRM = "confirm"
+    CODE = "code"
 
 
 FIELD_LIMITS: Mapping[Field, int] = {
@@ -83,6 +87,7 @@ class Problem(StrEnum):
     TOO_LONG = "too_long"
     INVALID = "invalid"
     NOT_LISTED = "not_listed"
+    NOT_A_CODE = "not_a_code"
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -139,6 +144,21 @@ class DeletePerson:
     person_id: int
 
 
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class RequestCode:
+    person_id: int
+    """The person whose page the panel returns to."""
+    identity_id: int
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class ConfirmCode:
+    person_id: int
+    """The person whose page the panel returns to."""
+    identity_id: int
+    code: Code
+
+
 type Command = (
     AddPerson
     | AddIdentity
@@ -147,6 +167,8 @@ type Command = (
     | AddRegion
     | RemoveRegion
     | DeletePerson
+    | RequestCode
+    | ConfirmCode
 )
 
 
@@ -205,9 +227,12 @@ def _pairs_or_none(body: bytes) -> list[tuple[str, str]] | None:
         return None
 
 
+_NEVER_SHOWN = frozenset({Field.TOKEN, Field.CODE})
+
+
 def posted_values(fields: Mapping[str, str]) -> dict[str, str]:
-    """Every posted field except the token, to show a refused form again."""
-    return {name: value for name, value in fields.items() if name != Field.TOKEN}
+    """Every posted field except the token and a code, to show a refused form again."""
+    return {name: value for name, value in fields.items() if name not in _NEVER_SHOWN}
 
 
 def parse_command(
@@ -269,6 +294,15 @@ class _Reader:
         except people.InvalidValue as error:
             self.fail(field, Problem.INVALID, str(error))
             return None
+
+    def code(self, field: Field) -> Code | None:
+        text = self.required(field)
+        if text is None:
+            return None
+        code = _parsed_or_none(Code, text.strip())
+        if code is None:
+            self.fail(field, Problem.NOT_A_CODE)
+        return code
 
     def listed_region(self, field: Field) -> RegionCode | None:
         text = self.required(field)
@@ -370,6 +404,21 @@ def _delete_person(reader: _Reader) -> DeletePerson | None:
     return None if confirmed is None else DeletePerson(person_id=person_id)
 
 
+def _request_code(reader: _Reader) -> RequestCode:
+    return RequestCode(person_id=reader.person(), identity_id=reader.row_id(Field.IDENTITY))
+
+
+def _confirm_code(reader: _Reader) -> ConfirmCode | None:
+    person_id = reader.person()
+    identity_id = reader.row_id(Field.IDENTITY)
+    code = reader.code(Field.CODE)
+    return (
+        None
+        if code is None
+        else ConfirmCode(person_id=person_id, identity_id=identity_id, code=code)
+    )
+
+
 _PARSERS: Mapping[Form, Callable[[_Reader], Command | None]] = {
     # Every form but the mailbox test, which the shell runs before parsing.
     Form.ADD_PERSON: _add_person,
@@ -379,6 +428,8 @@ _PARSERS: Mapping[Form, Callable[[_Reader], Command | None]] = {
     Form.ADD_REGION: _add_region,
     Form.REMOVE_REGION: _remove_region,
     Form.DELETE_PERSON: _delete_person,
+    Form.REQUEST_CODE: _request_code,
+    Form.CONFIRM_CODE: _confirm_code,
 }
 
 

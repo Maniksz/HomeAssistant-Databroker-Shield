@@ -1,5 +1,6 @@
 """Tests for the panel's pages: rendering every view to escaped, script-free HTML."""
 
+import dataclasses
 import importlib.resources
 import re
 import unittest
@@ -9,7 +10,7 @@ from html.parser import HTMLParser
 from databroker_shield import ui_pages
 from databroker_shield.imap_client import MailboxFailure
 from databroker_shield.mailbox_check import Failed, LastCheck, Ok, Unexpected
-from databroker_shield.requests import NothingToDraft
+from databroker_shield.requests import CodeState, NothingToDraft
 from databroker_shield.matching import FolderRole
 from databroker_shield.people import (
     Email,
@@ -85,6 +86,9 @@ class Parsed(HTMLParser):
             for element in self.elements
             if name in (element.attrs.get("class") or "").split()
         ]
+
+    def forms_to(self, action: str) -> list[ParsedForm]:
+        return [form for form in self.forms if form.attrs.get("action") == action]
 
     def form(self, action: str, **hidden: str) -> ParsedForm:
         """The one form posting to ``action`` whose hidden fields hold ``hidden``."""
@@ -185,6 +189,8 @@ def person_page(**changes: object) -> bytes:
         "brokers": 0,
         "drafts": 0,
         "nothing_to_draft": None,
+        "sending": False,
+        "codes": {},
     }
     view.update(changes)
     return ui_pages.person_page(ui_pages.PersonView(**view))  # type: ignore[arg-type]
@@ -324,6 +330,8 @@ class ParseNoticeTest(unittest.TestCase):
                 "busy",
                 "cooling",
                 "blocked",
+                "code-queued",
+                "confirmed",
             ],
         )
 
@@ -540,11 +548,18 @@ class PersonPageTest(unittest.TestCase):
             status=IdentityStatus.CURRENT,
             verified_at="2026-12-01T10:00:00+00:00",
         )
-        parsed = Parsed(person_page(person=person(identities=(confirmed,))))
+        parsed = Parsed(person_page(person=person(identities=(confirmed,)), sending=True))
 
         (item,) = parsed.by_class("identity")
         self.assertEqual(
-            item.text, "erika@example.orgMail-AdresseaktuellAls veraltet markierenLöschen"
+            item.text,
+            "erika@example.orgMail-Adresseaktuellbestätigt – geschützt"
+            "Als veraltet markierenLöschen",
+        )
+        (badge,) = [b for b in parsed.by_class("badge") if b.text == "bestätigt – geschützt"]
+        self.assertEqual(badge.attrs["class"], "badge ok")
+        self.assertEqual(
+            [f.attrs["action"] for f in parsed.forms if "code" in f.attrs["action"]], []
         )
 
     def test_kind_without_identity_shows_only_its_add_form(self) -> None:
@@ -993,6 +1008,148 @@ class PersonPageTest(unittest.TestCase):
         self.assertEqual(notice.text, "War schon vorhanden; nichts geändert.")
 
 
+class CodeItemTest(unittest.TestCase):
+    """Covers R1, R2, R21: each current, unconfirmed address shows where its code stands."""
+
+    SECOND = StoredIdentity(
+        id=14,
+        value=Email(address="erika.alt@example.org"),
+        status=IdentityStatus.CURRENT,
+        verified_at=None,
+    )
+    FORMER = StoredIdentity(
+        id=15,
+        value=Email(address="old@example.org"),
+        status=IdentityStatus.FORMER,
+        verified_at=None,
+    )
+
+    def page(self, codes=None, **changes) -> Parsed:
+        mails = person(identities=(ERIKA_MAIL, self.SECOND, self.FORMER))
+        view = {"person": mails, "sending": True, "codes": codes or {}} | changes
+        return Parsed(person_page(**view))
+
+    def code_forms(self, parsed: Parsed) -> list[tuple[str, str | None]]:
+        return [
+            (form.attrs["action"], form.value("identity"))
+            for form in parsed.forms
+            if "code" in form.attrs["action"]
+        ]
+
+    def item(self, parsed: Parsed, address: str) -> str:
+        (text,) = [i.text for i in parsed.by_class("identity") if i.text.startswith(address)]
+        return text
+
+    def test_an_address_without_a_code_offers_to_send_one(self) -> None:
+        parsed = self.page()
+
+        self.assertEqual(self.code_forms(parsed), [("request-code", "11"), ("request-code", "14")])
+        form = parsed.form("request-code", identity="11")
+        self.assertEqual(form.value("person"), "7")
+        (button,) = form.by_tag("button")
+        self.assertEqual(
+            (button.attrs, button.text), ({"class": "button secondary"}, "Code senden")
+        )
+        self.assertEqual(parsed.by_class("setup"), [])
+
+    def test_only_current_unconfirmed_mail_addresses_get_a_code(self) -> None:
+        parsed = Parsed(person_page(sending=True))
+
+        self.assertEqual(self.code_forms(parsed), [("request-code", "11")])
+
+    def test_a_queued_code_shows_that_it_is_being_sent(self) -> None:
+        parsed = self.page({11: CodeState.QUEUED})
+
+        self.assertEqual(self.code_forms(parsed), [("request-code", "14")])
+        self.assertEqual(
+            self.item(parsed, "erika@example.org"),
+            "erika@example.orgMail-Adresseaktuellunbestätigt – noch nicht geschützt"
+            "Code wird gesendetAls veraltet markierenLöschen",
+        )
+
+    def test_a_sent_code_shows_a_field_to_enter_it_and_a_way_to_ask_again(self) -> None:
+        parsed = self.page({11: CodeState.SENT})
+
+        self.assertEqual(
+            self.code_forms(parsed),
+            [("request-code", "11"), ("confirm-code", "11"), ("request-code", "14")],
+        )
+        again = parsed.form("request-code", identity="11")
+        self.assertEqual(again.by_tag("button")[0].text, "Neuen Code senden")
+        form = parsed.form("confirm-code", identity="11")
+        self.assertEqual(form.value("person"), "7")
+        field = form.field("code")
+        self.assertEqual(
+            field.attrs,
+            {
+                "id": "code-11",
+                "type": "text",
+                "name": "code",
+                "inputmode": "numeric",
+                "autocomplete": "one-time-code",
+                "maxlength": "6",
+                "required": None,
+            },
+        )
+        (label,) = form.by_tag("label", **{"for": "code-11"})
+        self.assertEqual(label.text, "Code aus der Mail *")
+        (button,) = form.by_tag("button")
+        self.assertEqual((button.attrs, button.text), ({"class": "button"}, "Bestätigen"))
+
+    def test_a_refused_code_shows_its_error_at_its_own_address_without_the_code(self) -> None:
+        refill = FormErrors(
+            form=Form.CONFIRM_CODE,
+            person_id=7,
+            values={"person": "7", "identity": "14"},
+            errors={Field.CODE: FieldError(problem=Problem.NOT_A_CODE)},
+        )
+        parsed = self.page({11: CodeState.SENT, 14: CodeState.SENT}, refill=refill)
+
+        (error,) = parsed.by_class("field-error")
+        self.assertEqual(
+            (error.attrs["id"], error.text),
+            ("code-14-error", "Bitte die sechs Ziffern aus der Mail eingeben."),
+        )
+        field = parsed.form("confirm-code", identity="14").field("code")
+        self.assertEqual(field.attrs["aria-invalid"], "true")
+        self.assertNotIn("value", field.attrs)
+        self.assertNotIn(
+            "aria-invalid", parsed.form("confirm-code", identity="11").field("code").attrs
+        )
+
+    def test_former_and_confirmed_addresses_offer_no_code(self) -> None:
+        confirmed = dataclasses.replace(ERIKA_MAIL, verified_at="2026-12-01T10:00:00+00:00")
+        parsed = Parsed(
+            person_page(
+                person=person(identities=(confirmed, self.FORMER)),
+                sending=True,
+                codes={15: CodeState.SENT},
+            )
+        )
+
+        self.assertEqual(self.code_forms(parsed), [])
+
+    def test_without_sending_no_code_is_offered_and_the_page_says_how_to_set_it_up(self) -> None:
+        """Covers AE3 (part)."""
+        parsed = self.page({11: CodeState.SENT, 14: CodeState.QUEUED}, sending=False)
+
+        self.assertEqual(self.code_forms(parsed), [])
+        self.assertNotIn("Code senden", parsed.text)
+        self.assertNotIn("Code wird gesendet", parsed.text)
+        (setup,) = parsed.by_class("setup")
+        self.assertEqual(
+            setup.text,
+            "Mail-Adressen lassen sich erst bestätigen, wenn die App Mails senden kann:"
+            " SMTP-Server im Tab „Konfiguration“ der App eintragen und die App neu starten.",
+        )
+
+    def test_without_an_unconfirmed_current_address_there_is_no_setup_hint(self) -> None:
+        confirmed = dataclasses.replace(ERIKA_MAIL, verified_at="2026-12-01T10:00:00+00:00")
+        parsed = Parsed(person_page(person=person(identities=(confirmed, self.FORMER))))
+
+        self.assertEqual(parsed.by_class("setup"), [])
+
+
 DRAFTS_HEADING = "Stand"
 
 
@@ -1281,6 +1438,20 @@ def every_page() -> dict[str, bytes]:
             places=(), nothing_to_draft=NothingToDraft.NO_BROKER_LIST
         ),
         "person with drafts": person_page(drafts=12, notice=Notice.ADDED),
+        "person with codes": person_page(
+            person=person(identities=(ERIKA_MAIL, CodeItemTest.SECOND, CodeItemTest.FORMER)),
+            sending=True,
+            codes={11: CodeState.SENT, 14: CodeState.QUEUED},
+            refill=FormErrors(
+                form=Form.CONFIRM_CODE,
+                person_id=7,
+                values={"person": "7", "identity": "11"},
+                errors={Field.CODE: FieldError(problem=Problem.NOT_A_CODE)},
+            ),
+            banner=Banner.CODE_WRONG,
+            notice=Notice.CODE_QUEUED,
+        ),
+        "person with a code to ask for": person_page(sending=True, notice=Notice.CONFIRMED),
         "person with drafts outside the first build-out": person_page(
             drafts=2, nothing_to_draft=NothingToDraft.OUTSIDE_FIRST_BUILDOUT
         ),
@@ -1640,6 +1811,7 @@ class OutlineTest(unittest.TestCase):
                 "div.columns",
                 "section.card",
                 "h2",
+                "p.setup",
                 "ul.list",
                 "li.item.identity",
                 "div.item-text",
