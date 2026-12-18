@@ -25,13 +25,14 @@ deepened: 2026-12-17
   - put a real mailbox address, a real password or household data anywhere in the repository;
   - add a runtime dependency outside the standard library, JavaScript in the panel, or a custom integration;
   - touch the untracked `*.sh`, `umzug-*.md` or `.impeccable/` in the repo root, or push.
-- **Who finishes:** U1–U12 are implemented via `ce-work` on branch `feat/slice-1-broker-sync`, including the Docker smoke run. The user rebuilds the app in Home Assistant, sets the SMTP options and runs the real-Gmail check in steps, each after an explicit go (R26). Nothing is pushed.
+- **Who finishes:** U1–U12 are implemented via `ce-work` on branch `feat/slice-1-broker-sync`, including the Docker smoke run, and released as 0.6.0. The user rebuilds the app in Home Assistant, sets the SMTP options and runs the real-Gmail check in steps, each after an explicit go (R26). Nothing is pushed.
+- **Baseline:** the plan builds on branch `feat/slice-1-broker-sync` at `dcbd26c`, app 0.5.0. That baseline holds the redesigned panel with its region picker (0.4.0 and later) and the dashboard card (0.5.0, `docs/plans/2026-12-18-0230-feat-dashboard-card-plan.md`). The card reads the person sensor's state and its `regions` and `drafts` attributes, and the work mailbox sensor; 6a keeps all of them and teaches the card the new progress (R20, U9).
 
 ---
 
 ## Product Contract
 
-Product Contract preservation: changed: R9, R10, R12, AE3, AE6, Scope Boundaries, Q4, Q9, Q12; added R27, R28, AE9, Q13, Q14. Why: the user decided on 2026-12-18 that drafts are derived automatically, the draft buttons go away, and the owner sees the filled-in letter before approving.
+Product Contract preservation: changed: R9, R10, R12, AE3, AE6, Scope Boundaries, Q4, Q9, Q12; added R27, R28, AE9, Q13, Q14. Why: the user decided on 2026-12-18 that drafts are derived automatically, the draft buttons go away, and the owner sees the filled-in letter before approving. Second update, 2026-12-18: changed R20 (the dashboard card shows the new progress), R24 (release 0.6.0), AE2 (the odd name is stored, not added); added R29 and AE10 (name rule at add and rename); Open Questions Q1–Q14 became Settled Questions. Why: the user accepted every default ("Ja, 6a bauen"), and the dashboard card shipped as 0.5.0 after this plan was written.
 
 ### Summary
 
@@ -53,6 +54,7 @@ Research added three constraints. Consumer Gmail allows 500 mails a day, shared 
 - **Nothing is sent without the owner's explicit approval on the panel.** The concept has required this since the brainstorm; automatic drafts do not change it. Governs R8, R9, R28.
 - **Mail addresses are confirmed by a code sent by mail before they are protected or named in a request.** Approved in the concept, row 6. Governs R1–R7.
 - **A broker's mail after the first letter to it is a reply, not evidence.** Otherwise requests and replies feed each other (concept, row 6). Governs R19.
+- **Every open question takes the plan's default.** (session-settled: user-approved — chosen over answering Q1–Q14 one by one: the user accepted every default on 2026-12-18 with "Ja, 6a bauen".) Governs R10, R11, R14, R20, R29; see Settled Questions.
 - **Letters never carry an ID document or a birth date; the postal address goes only to address traders.** The concept's data-minimisation rule. Conflict call-out: no broker category exists in the code or in upstream's data, so in 6a no broker is an address trader and no letter carries a postal address. The concept's second case, "brokers that ask for it", needs reply recognition and belongs to 6b. Governs R14.
 
 ### Requirements
@@ -96,6 +98,7 @@ Research added three constraints. Consumer Gmail allows 500 mails a day, shared 
 
   This is checked at approval and again right before sending. A request also returns to draft at sending time when its recipient or its letter text differs from what the owner approved, for example after an upstream sync or a change to the person's name or confirmed addresses (Q13).
 - R11. The owner can withdraw the approval of everything not yet handed to the mail server. The owner can queue again any request whose delivery was refused or is unknown; a withdrawn unknown letter still counts for the 6-month interval.
+- R29. A person's name must follow R10's name rule when the person is added, on the panel and on the command line, and when the owner renames the person on the person's page. A person stored before 0.6.0 with an unusable name keeps it until renamed; its drafts show `name_not_usable` (Q12).
 
 **Sending**
 
@@ -112,21 +115,21 @@ Research added three constraints. Consumer Gmail allows 500 mails a day, shared 
 
 **What people see**
 
-- R20. A person's sensor keeps its state (brokers that apply) and gains the attributes `approved`, `sent` and `needs_attention` (unknown or refused). The work mailbox sensor gains `sending` (`off`, `ready`, `paused`, `blocked`) and `sent_24h`. No sensor shows an address, a region, a broker or a reference.
+- R20. A person's sensor keeps its state (brokers that apply) and its attributes `regions` and `drafts`, and gains `approved`, `sent` and `needs_attention` (unknown or refused). The work mailbox sensor keeps its state and attributes and gains `sending` (`off`, `ready`, `paused`, `blocked`) and `sent_24h`. No sensor shows an address, a region name, a broker or a reference. The dashboard card shows each person's approved and sent counts and any letters that need attention, and the work mailbox's sending state and mails in the last 24 hours, with the panel's German labels.
 - R21. Without SMTP settings, the code and approval buttons are absent and the page says how to set up sending. Nothing is queued to go out later.
 
 **Secrets, data and documentation**
 
 - R22. The app password never appears in the database, a log line, an error, a panel response, an HA state, attribute or notification, a mail, a test fixture or the repository. Tests prove this on every new path with an invented sentinel.
 - R23. Code and tests use only invented `example.org`-style data for persons, addresses and mailboxes. No real mailbox address enters the repository.
-- R24. README, DOCS.md and CHANGELOG describe sending in English without emoji. The concept, glossary and installation guide, which are German, describe Slice 6a as built and record this plan's reversible decisions. The app version becomes 0.5.0.
+- R24. README, DOCS.md and CHANGELOG describe sending in English without emoji. The concept, glossary and installation guide, which are German, describe Slice 6a as built and record this plan's reversible decisions. The app version becomes 0.6.0, with a CHANGELOG entry for it.
 - R25. The app keeps security rating 8.
 - R26. The user checks sending against the real Gmail account in separate steps, each started only after the user's explicit go. The steps are: the connection test with SMTP, one code to the user's own address, then a first broker batch with a low daily limit.
 
 ### Acceptance Examples
 
 - AE1. Covers R1–R3, R6. **Given** Erika Muster with `erika@example.org` unconfirmed and evidence for broker `acme` already stored under that address, **when** the owner asks for a code, the fake mail server receives it and the owner enters it, **then** the address shows as confirmed and no notification names a new broker for Erika. **When** the owner enters a wrong code five times, **then** the code dies and the page offers a new one.
-- AE2. Covers R4, R5. **Given** an HA user names a person `<b>Ruf an</b>`, **when** a code is sent, **then** the mail contains neither that name nor any other text the user typed. **Given** the work mailbox address is added to a person, **when** the owner asks for a code, **then** the page refuses and no mail is sent; the same holds for a dotted or `+tag` spelling of it.
+- AE2. Covers R4, R5. **Given** a person stored before 0.6.0 under the name `<b>Ruf an</b>`, **when** a code is sent, **then** the mail contains neither that name nor any other text the user typed. **Given** the work mailbox address is added to a person, **when** the owner asks for a code, **then** the page refuses and no mail is sent; the same holds for a dotted or `+tag` spelling of it.
 - AE3. Covers R8, R9, R21. **Given** Erika has 807 drafts and a confirmed address, **when** the owner opens her page, **then** it shows the GDPR letter with Erika's name and confirmed address, and the brokers it goes to. **When** the owner opens the approval dialog, **then** the fake mail server has received nothing, and the dialog shows counts per law, the drafts that cannot be sent with their reasons, and an estimate in days. **Given** no SMTP host is set, **then** the letter is still shown, and neither the code nor the approval button is.
 - AE4. Covers R10, R13–R15, R18. **Given** Erika is approved in `eu` and `california`, **when** the sender runs, **then** each broker that applies under both GDPR and CCPA gets one mail with both sections, a reference in subject and body, Erika's name and confirmed addresses only, and at most `daily_send_limit` mails arrive in 24 hours.
 - AE5. Covers R16, R17. **Given** the fake server answers `550 5.4.5` to a letter, **then** sending pauses for 24 hours, also across a restart, and the work mailbox sensor shows `paused`. **Given** the connection drops after the mail content was handed over, **then** the letter is `unknown`, is not sent again on its own, and appears under `needs_attention`.
@@ -134,6 +137,7 @@ Research added three constraints. Consumer Gmail allows 500 mails a day, shared 
 - AE7. Covers R18, R19. **Given** a letter to `acme` was sent at 10:00, **when** a scan finds mail from `acme` at 09:00 and at 11:00, **then** only the 09:00 mail counts as evidence. **When** Erika is deleted, **then** a later mail from `acme` still counts as a reply.
 - AE8. Covers R22. **Given** an invented sentinel password, **when** the app sends codes and letters, fails a login and serves the panel, **then** the sentinel appears only in the SMTP and IMAP login exchange. It appears in no mail, log line, panel response, request body to Core, or file under `/data` other than `options.json`.
 - AE9. Covers R12, R27, R28. **Given** Erika lives in `eu` and the owner has approved all her drafts, **when** a sync adds broker `newco` that applies in `eu`, **then** after that cycle Erika has one draft for `newco`, it is not approved, and no letter to `newco` reaches the fake mail server until the owner approves again. **When** the owner removes `eu`, **then** Erika's GDPR drafts disappear at once, and her approved, unsent GDPR requests return to draft at sending time (R10) and disappear at the next derivation.
+- AE10. Covers R29, R10. **Given** the owner adds a person named `Erika 2`, **then** the panel refuses the name with a field error and adds nobody. **Given** a person stored as `Erika (alt)` with drafts and a confirmed address, **then** the page shows the reason `name_not_usable` and no approval button; **when** the owner renames her `Erika Muster`, **then** the preview names `Erika Muster`, the drafts are unchanged, and the approval button appears.
 
 ### Scope Boundaries
 
@@ -149,7 +153,7 @@ Research added three constraints. Consumer Gmail allows 500 mails a day, shared 
   - A phone notification when sending pauses. The pause shows on the sensor and the panel (R16, R20). Revisit if a pause goes unnoticed for days.
   - A separate signal when an upstream law-text change returns an approved batch to draft. The approved count falls and `drafts` rises on the sensor and the page (R20), and one approval re-stamps the batch (U6). Revisit if a batch stalls unnoticed for days.
   - A phone notification when new drafts wait for approval. The person sensor's `drafts` attribute shows them (R20, Q9). Revisit if a next round after 6 months goes unapproved for weeks.
-  - A signed authorisation document attached to letters. It goes only to a broker that asks for one, which needs 6b (see Open Questions, Q1).
+  - A signed authorisation document attached to letters. It goes only to a broker that asks for one, which needs 6b (see Settled Questions, Q1).
   - Checking that a person's HA user still exists. The Core REST API cannot list users. Approval needs the owner's own panel request, so the user existed then; DOCS explains how an admin stops an orphaned person's queue (see Assumptions).
   - One confirmed owner of an address across persons. Two persons may share an address and each confirms it; the per-address code limit bounds guessing (KTD7). Revisit if shared addresses cause wrong notices.
   - A lifetime cap on wrong code attempts per address. Three codes a day with five attempts each keeps guessing below one in 60,000 a day per address.
@@ -167,24 +171,24 @@ Research added three constraints. Consumer Gmail allows 500 mails a day, shared 
 - German letters for German brokers, once broker country data exists.
 - OAuth instead of the app password, if Google ends app passwords.
 
-### Open Questions
+### Settled Questions
 
-These need the user's decision. Each unit is planned to the recommended default, so the plan can be executed as written. An answer that differs changes the units named.
+The user accepted the default of every question on 2026-12-18 ("Ja, 6a bauen"). Each entry keeps the question, the default that now holds, and the rejected alternative; "Built in" names the units that implement it. None blocks implementation.
 
-- Q1. **In whose voice is the letter written?** Default: first person from the data subject, naming the work mailbox as the address the person chose for this correspondence, and offering verification through the person's confirmed address. The alternative is an openly agent letter with a signed authorisation on file. Under EDPB guidance a controller may ask an agent for proof of authority, and under CCPA §7063 a business may demand signed permission; most other US state laws let agents only opt out. Changes U3, U11.
-- Q2. **Is the code mail the person's consent?** Default: yes. Its fixed text says that the household's work mailbox will send data-protection requests in the recipient's name and that passing on the code agrees to it. The confirmation time is the consent time. Changes U3, U5.
-- Q3. **What may a letter say about the person?** Default: name and confirmed addresses, current and former. No phone number, no postal address. Changes U3.
-- Q4. **How fine is approval?** Now that drafts appear on their own, approval is the owner's only step. Default: all sendable drafts of one person at once, exactly the set the page showed; drafts derived later wait for a new approval (R28). Alternatives: per law, or per broker. An approval that also covers future drafts is ruled out by the decision that nothing goes out without the owner's click. Changes U6.
-- Q5. **Is the 6-month minimum interval a hard rule?** Default: a hard hold in 6a; the only override is queuing an unknown or refused letter again (Q11). The concept says "warning when less", which implies an override. Changes U2, U6.
-- Q6. **What happens to a letter whose delivery is unknown?** Default: never resent automatically. The owner queues it again or withdraws it. The alternative is to resend after 24 hours and accept a possible duplicate. Changes U7.
-- Q7. **What is the daily limit?** Default: option `daily_send_limit`, 100 by default, 1 to 450, with up to 5 of them kept for code mails (half the limit below 10, so a limit of 3 still lets two letters out). A new Gmail account should stay low for its first weeks. Changes U2, U4.
-- Q8. **Which recipients does the real-Gmail check use?** Default: first the connection test, then one code to the user's own address. Only after a separate go: one real person's batch with `daily_send_limit` at 3 for the first day. Changes U11.
-- Q9. **What should the person sensor show now that drafts move on their own?** Default: the state stays "zutreffende Broker", the attribute `drafts` keeps its name and counts open drafts, which now change after syncs and region changes without any press, and the progress goes into the new attributes. The alternative renames `drafts` to say that it waits for approval; that breaks the tile cards DOCS.md tells users to build. Changes U9, U11.
-- Q10. **California residents: email or DROP?** Default: send the CCPA letters by email as drafted, and point to DROP in DOCS. Changes U11.
-- Q11. **Does queuing an unknown letter again override the 6-month hold?** R10 blocks a broker that "may have been" written to, Q5 allows no override, yet R11 and Q6 let the owner queue an unknown letter again. Default: yes, queuing again is the owner's explicit override for that one letter, and only `unknown` and `refused` letters can be queued again. A letter Gmail accepted that later bounces stays `sent` and holds the broker for 6 months until 6b reads bounces; the alternative is to let the owner queue `sent` letters again too, with a duplicate warning. Changes U2, U6.
-- Q12. **How does an owner fix a person name that letters cannot use?** A name with digits, brackets or `@` makes every draft unsendable (R10), and the panel has no rename form. Default: check the name against R10's rule when a person is added, and add a rename form to the person page. The alternative is a reason line that tells the owner to delete and add the person again, which also drops confirmed addresses. A rename changes no draft, because drafts do not depend on the name, but it changes the letter preview, and under Q13 it returns approved, unsent requests to draft. Changes U2 and U6; unlike the other defaults, the rename form is not yet planned in U6.
-- Q13. **Does a change to the person's name or confirmed addresses after approval stop the approved letters?** Default: yes. An approved request whose letter, as rendered at claim time, names the person differently from what the owner saw returns to draft and waits for a new approval (R10, KTD2). Confirming a second address in the middle of a 9-day batch therefore needs one more click. The alternative pins only the recipient and the law text, as before, and lets a letter name an address confirmed after the approval. Changes U3, U6, U7.
-- Q14. **Should a queued letter wait for a law derived later for the same broker?** When the owner adds `california` while a broker's approved GDPR letter is still queued, the GDPR letter goes out alone, and the 6-month interval (KTD2) then holds the new CCPA draft for that broker. Default: send as approved and let the CCPA draft wait for the interval, as the plan builds. The alternative holds the queued letter until the new draft is approved, so both laws go in one letter. Changes U7.
+- Q1. **Settled 2026-12-18, default accepted.** **In whose voice is the letter written?** Holds: first person from the data subject, naming the work mailbox as the address the person chose for this correspondence, and offering verification through the person's confirmed address. The alternative is an openly agent letter with a signed authorisation on file. Under EDPB guidance a controller may ask an agent for proof of authority, and under CCPA §7063 a business may demand signed permission; most other US state laws let agents only opt out. Built in U3, U11.
+- Q2. **Settled 2026-12-18, default accepted.** **Is the code mail the person's consent?** Holds: yes. Its fixed text says that the household's work mailbox will send data-protection requests in the recipient's name and that passing on the code agrees to it. The confirmation time is the consent time. Built in U3, U5.
+- Q3. **Settled 2026-12-18, default accepted.** **What may a letter say about the person?** Holds: name and confirmed addresses, current and former. No phone number, no postal address. Built in U3.
+- Q4. **Settled 2026-12-18, default accepted.** **How fine is approval?** Now that drafts appear on their own, approval is the owner's only step. Holds: all sendable drafts of one person at once, exactly the set the page showed; drafts derived later wait for a new approval (R28). Alternatives: per law, or per broker. An approval that also covers future drafts is ruled out by the decision that nothing goes out without the owner's click. Built in U6.
+- Q5. **Settled 2026-12-18, default accepted.** **Is the 6-month minimum interval a hard rule?** Holds: a hard hold in 6a; the only override is queuing an unknown or refused letter again (Q11). The concept says "warning when less", which implies an override. Built in U2, U6.
+- Q6. **Settled 2026-12-18, default accepted.** **What happens to a letter whose delivery is unknown?** Holds: never resent automatically. The owner queues it again or withdraws it. The alternative is to resend after 24 hours and accept a possible duplicate. Built in U7.
+- Q7. **Settled 2026-12-18, default accepted.** **What is the daily limit?** Holds: option `daily_send_limit`, 100 by default, 1 to 450, with up to 5 of them kept for code mails (half the limit below 10, so a limit of 3 still lets two letters out). A new Gmail account should stay low for its first weeks. Built in U2, U4.
+- Q8. **Settled 2026-12-18, default accepted.** **Which recipients does the real-Gmail check use?** Holds: first the connection test, then one code to the user's own address. Only after a separate go: one real person's batch with `daily_send_limit` at 3 for the first day. Built in U11.
+- Q9. **Settled 2026-12-18, default accepted.** **What should the person sensor show now that drafts move on their own?** Holds: the state stays "zutreffende Broker", the attribute `drafts` keeps its name and counts open drafts, which now change after syncs and region changes without any press, and the progress goes into the new attributes. The alternative renames `drafts` to say that it waits for approval; that breaks the tile cards DOCS.md tells users to build. Built in U9, U11.
+- Q10. **Settled 2026-12-18, default accepted.** **California residents: email or DROP?** Holds: send the CCPA letters by email as drafted, and point to DROP in DOCS. Built in U11.
+- Q11. **Settled 2026-12-18, default accepted.** **Does queuing an unknown letter again override the 6-month hold?** R10 blocks a broker that "may have been" written to, Q5 allows no override, yet R11 and Q6 let the owner queue an unknown letter again. Holds: yes, queuing again is the owner's explicit override for that one letter, and only `unknown` and `refused` letters can be queued again. A letter Gmail accepted that later bounces stays `sent` and holds the broker for 6 months until 6b reads bounces; the alternative is to let the owner queue `sent` letters again too, with a duplicate warning. Built in U2, U6.
+- Q12. **Settled 2026-12-18, default accepted.** **How does an owner fix a person name that letters cannot use?** A name with digits, brackets or `@` makes every draft unsendable (R10), and the panel had no rename form. Holds: check the name against R10's rule when a person is added, on the panel and the command line, and add a rename form to the person page (R29). The alternative is a reason line that tells the owner to delete and add the person again, which also drops confirmed addresses. A rename changes no draft, because drafts do not depend on the name, but it changes the letter preview. Approved, unsent requests stay approved; their stored hashes now differ, so the page offers "Freigeben…" again and one approval re-stamps them (U6), and any not re-stamped return to draft at claim time (Q13, KTD2). Built in U2 (the shared name rule) and U6 (the add-time check and the rename form).
+- Q13. **Settled 2026-12-18, default accepted.** **Does a change to the person's name or confirmed addresses after approval stop the approved letters?** Holds: yes. An approved request whose letter, as rendered at claim time, names the person differently from what the owner saw returns to draft and waits for a new approval (R10, KTD2). Confirming a second address in the middle of a 9-day batch therefore needs one more click. The alternative pins only the recipient and the law text, as before, and lets a letter name an address confirmed after the approval. Built in U3, U6, U7.
+- Q14. **Settled 2026-12-18, default accepted.** **Should a queued letter wait for a law derived later for the same broker?** When the owner adds `california` while a broker's approved GDPR letter is still queued, the GDPR letter goes out alone, and the 6-month interval (KTD2) then holds the new CCPA draft for that broker. Holds: send as approved and let the CCPA draft wait for the interval, as the plan builds. The alternative holds the queued letter until the new draft is approved, so both laws go in one letter. Built in U7.
 
 ---
 
@@ -192,7 +196,7 @@ These need the user's decision. Each unit is planned to the recommended default,
 
 ### Key Technical Decisions
 
-- KTD1. **Migration 7 rebuilds `request` and adds five tables; it never touches `person`.**
+- KTD1. **Migration 7 rebuilds `request` and adds five tables; it never touches `person`.** Migration 7 is still the next free number: at `dcbd26c` (0.5.0) `store._MIGRATIONS` holds six scripts, the last adding `person.ha_key` and `notified_broker`; the card slice added none.
   - `request` gets `status` in `draft`, `approved` or `sent`, plus `approved_at`, `approved_recipient`, `approved_text_sha` (SHA-256 of the law's letter preview the owner saw, KTD4), `approved_broker_sha` (SHA-256 of the broker name and effective subject as rendered at approval, KTD4) and `letter_id`. `trigger` allows only `derived` (KTD15); Slice 5's `manual` goes away with its button.
     - `(letter_id, person_id, broker_key)` is a composite foreign key to `letter (id, person_id, broker_key)`, with no `ON DELETE` action. `letter` carries `UNIQUE (id, person_id, broker_key)`, so a request can only link to a letter of its own person and broker. `ON DELETE SET NULL` was rejected: it fails a person delete or not depending on table creation order, because the nulled row then breaks the status CHECK.
     - CHECKs: a draft has no approval columns and no `letter_id`; an approved or sent request has all approval columns; a sent request has `letter_id`.
@@ -211,7 +215,7 @@ These need the user's decision. Each unit is planned to the recommended default,
     5. require an empty `PRAGMA foreign_key_check` and equal row counts before `user_version` is set.
 
   Rejected alternative: keep `request` as drafts only and record approval in a new table. That leaves the concept's state machine split across two tables, and 6b would rebuild `request` anyway. A bake-off was not warranted: both shapes are concrete and the choice is judgment, not development. Implements R8, R11, R12, R17, R18, R27.
-- KTD2. **Whether a request may be sent is one pure function, computed and never stored.** `sending.py` takes a request, the person's name, confirmed addresses and owner, every person's addresses, the work mailbox address, the current upstream records and the person's letters per broker. It returns sendable or one reason from a closed set: `no_owner`, `no_confirmed_address`, `name_not_usable`, `no_longer_applies`, `no_mail_contact`, `interval` (with the date it ends). Approval and the sender both call it (R10). The panel counts the reasons over the person's drafts at read time, like evidence strength. The interval is 183 days per person and broker, across laws, measured from the `created_at` of the person's letters in state `sending`, `sent` or `unknown`; `refused` and `superseded` letters do not count. Derivation never adds a draft inside the interval but keeps one that is already stored (KTD15), so a draft shows `interval` after a withdraw, a claim-time return, or a letter to the same broker under another law. At sending time the sender also compares the resolved recipient, the hash of the law's preview (KTD4) and the hash of the broker part with `approved_recipient`, `approved_text_sha` and `approved_broker_sha`; a difference returns the request to draft (R10, Q13). Implements R10, R12.
+- KTD2. **Whether a request may be sent is one pure function, computed and never stored.** `sending.py` takes a request, the person's name, confirmed addresses and owner, every person's addresses, the work mailbox address, the current upstream records and the person's letters per broker. It returns sendable or one reason from a closed set: `no_owner`, `no_confirmed_address`, `name_not_usable`, `no_longer_applies`, `no_mail_contact`, `interval` (with the date it ends). The name rule is one pure predicate, `people.usable_name`, that R29's add and rename checks share. Approval and the sender both call it (R10). The panel counts the reasons over the person's drafts at read time, like evidence strength. The interval is 183 days per person and broker, across laws, measured from the `created_at` of the person's letters in state `sending`, `sent` or `unknown`; `refused` and `superseded` letters do not count. Derivation never adds a draft inside the interval but keeps one that is already stored (KTD15), so a draft shows `interval` after a withdraw, a claim-time return, or a letter to the same broker under another law. At sending time the sender also compares the resolved recipient, the hash of the law's preview (KTD4) and the hash of the broker part with `approved_recipient`, `approved_text_sha` and `approved_broker_sha`; a difference returns the request to draft (R10, Q13). Implements R10, R12.
 - KTD3. **The recipient comes from a pure contact resolver over the upstream records.** `contacts.py` follows upstream's correction rules:
   1. a `found` contact flagged `preferred` wins;
   2. otherwise the registry `email`, unless it is listed as a dead address;
@@ -286,24 +290,29 @@ These need the user's decision. Each unit is planned to the recommended default,
   - Slice 5's `CreateDrafts` and `DiscardDrafts`, their buttons and their notices go away (R27).
   - All writes are owner-scoped in SQL and call `on_change`, which now wakes the publisher and the sender.
   - The person's page shows, per law, the preview from KTD4 inside a `<details>` element that needs no script, and below it every broker with the address its letter goes to. The approval dialog sits on the same page and shows the counts, reasons and estimate from KTD2 and KTD7.
-  - Withdraw clears `letter_id` and returns approved requests to draft; a letter row stays as it is, so an `unknown` one keeps counting for the interval. Requests linked to a letter in `sending` are left untouched, because that letter is being handed over; the send's outcome settles them, and the withdraw notice says one letter is in transit. Requeue acts on one letter: its form carries the letter ID, it marks that `unknown` or `refused` letter `superseded` and clears `letter_id`, so its requests are claimed again.
+  - Withdraw clears `letter_id` and returns approved requests to draft; a letter row stays as it is, so an `unknown` one keeps counting for the interval. Requests linked to a letter in `sending` are left untouched, because that letter is being handed over; the send's outcome settles them, and the withdraw notice says one letter is in transit. Requeue acts on one letter: its form carries the letter ID, it marks that `unknown` or `refused` letter `superseded` and clears `letter_id`, so its requests are claimed again. A letter "needs attention" only while it is `unknown` or `refused` and still has linked requests; after a withdraw it has none, so it leaves the attention list, `needs_attention` and the requeue form, while an `unknown` one keeps counting for the interval (KTD2).
   - The connection test on the mailbox page also connects to SMTP and logs in, without sending.
+  - `RenamePerson` carries the person ID and the name field. It sits in a `popover` dialog opened by an "Umbenennen" button beside "Person löschen" in the page head, and a refused name re-renders it as a card with the field error, like the delete dialog's refusal. The add-person form parses its name with the same rule (R29).
+  - New UI follows the redesigned panel's components in `ui_pages.py` and `style.css`: `_card` sections, `_stat` numbers in `stats`, `badge` and `badge warn`, `list` and `item` rows with `actions`, `_folded` `<details>`, `popover` dialogs, `form-actions`, and `button secondary` or `button danger`. The letter preview is a `<pre>` in a new `letter` class that wraps long lines. Every text comes from `ui_text` in German; no inline style and no script.
 
-  Implements R1, R2, R8, R9, R11, R21, R27, R28.
+  Implements R1, R2, R8, R9, R11, R21, R27, R28, R29.
 - KTD11. **Three new options, the new version, an unchanged rating.**
   - New options: `smtp_host` (`str?`), `smtp_port` (`port`, default 465) and `daily_send_limit` (`int(1,450)`, default 100). Login and password are reused from the mailbox options; the sender address is the mailbox address.
   - `settings.py` parses them into `SmtpSettings`, which is present only when the mailbox is set and `smtp_host` is set.
   - `translations/de.yaml` and `en.yaml` describe them.
-  - The version becomes 0.5.0, and `config.yaml`'s description mentions sending after approval.
+  - The version becomes 0.6.0 in `config.yaml`, `pyproject.toml`, `uv.lock` and `__init__.__version__`, and `config.yaml`'s description mentions sending after approval. The card module carries the version through `card_resource.build_module`, so the card is re-registered on the first start of 0.6.0.
+  - The existing `dashboard_card` option stays as it is.
   - The AppArmor profile already allows any TCP stream; only its comment changes.
   - The security rating stays 8 (R25).
 
   Implements R21, R24, R25.
 - KTD12. **HA state stays a pure function of the snapshot.**
   - `PersonFacts` gains `approved`, `sent` and `needs_attention`. `drafts` keeps its name and counts only drafts (Q9).
-  - The work mailbox state gains `sending` and `sent_24h`. The `sending` word is a closed set owned by `ha_state.py`: `off`, `ready`, `paused` or `blocked`.
+  - The work mailbox state gains `sending` and `sent_24h`. The `sending` word is a closed set owned by `ha_state.py`, `SendingWord`: `off`, `ready`, `paused` or `blocked`.
   - `ha_store` reads the counts in the existing snapshot query.
   - The sender wakes the publisher after each recorded send.
+  - `PersonFacts` keeps `regions`, and the person sensor keeps its state, `friendly_name` suffix and the attributes `regions` and `drafts`, so the 0.5.0 card and users' tile cards keep working. The work mailbox keeps `last_cycle`, `sync` and `scan`.
+  - The dashboard card (`databroker-shield-card.js`) reads the new attributes in its pure `cardView`. A person block adds the numbers "freigegeben" and "gesendet" after the existing three, and a warn badge "Zustellung unklar oder abgelehnt: <n>" when `needs_attention` is above 0, its label the shared `ui_text` constant. The work mailbox block adds a second badge for `sending` (`paused` "Versand pausiert" and `blocked` "Versand gesperrt" as warn, `ready` "Versand bereit" as ok, `off` "Versand aus" as neutral) and the number "gesendet (24 h)". A missing or non-numeric attribute shows "–" like `regions`; a missing `sending` shows no second badge. Labels shared with the panel come from `ui_text`, as `test_card_js.SHARED_LABELS` requires.
 
   Implements R20.
 - KTD13. **Fixed log lines from the sender, written only when its state changes.**
@@ -467,10 +476,10 @@ erDiagram
 
 ```text
 databroker_shield/
-  config.yaml, pyproject.toml, CHANGELOG.md, DOCS.md, README.md   (modified)
+  config.yaml, pyproject.toml, uv.lock, CHANGELOG.md, DOCS.md, README.md   (modified)
   translations/de.yaml, translations/en.yaml                     (modified)
   apparmor.txt                                                   (comment only)
-  scripts/docker_smoke.sh, smoke_fakes.py, smoke_ingress.py      (modified)
+  scripts/docker_smoke.sh, smoke_fakes.py, smoke_ingress.py, card_harness.py   (modified)
   scripts/smoke_send.py                                          (new)
   src/databroker_shield/contacts.py      (new, pure)
   src/databroker_shield/sending.py       (new, pure)
@@ -478,16 +487,18 @@ databroker_shield/
   src/databroker_shield/confirmation.py  (new)
   src/databroker_shield/smtp_client.py   (new, I/O)
   src/databroker_shield/sender.py        (new, thread)
-  src/databroker_shield/store.py, requests.py, people.py, settings.py,
+  src/databroker_shield/__init__.py, store.py, requests.py, people.py, settings.py,
     mailbox_check.py, scan.py, service.py, ha_state.py, ha_store.py, cli.py,
-    ingress.py, ui_forms.py, ui_pages.py, ui_text.py   (modified)
+    ingress.py, ui_forms.py, ui_pages.py, ui_text.py, style.css,
+    databroker-shield-card.js   (modified)
   tests/smtp_fake.py                     (new)
   tests/test_contacts.py, test_sending.py, test_letters.py,
     test_confirmation.py, test_smtp_client.py, test_sender.py   (new)
   tests/test_store.py, test_requests.py, test_people.py, test_settings.py,
     test_mailbox_check.py, test_scan.py, test_service.py, test_ha_state.py,
     test_ha_store.py, test_cli.py, test_ingress.py, test_ui_forms.py, test_ui_pages.py,
-    test_app_package.py                   (modified)
+    test_app_package.py, test_card_js.py, test_card_resource.py   (modified)
+  tests/js/card_view.test.mjs            (modified)
 docs/konzept.md, docs/glossar.md, docs/installation.md (modified)
 ```
 
@@ -497,7 +508,8 @@ docs/konzept.md, docs/glossar.md, docs/installation.md (modified)
 - **Shared quota.** Every person's letters and every code mail come out of one daily budget, so a large batch delays everyone (R15).
 - **Data lifecycle.** Deleting a person deletes their letters and codes, but `contacted_broker` stays. It holds only broker keys and times, so a deleted person's brokers keep being treated as repliers (R18, R19).
 - **Drafts change without a user action.** One sync or one date can add or remove hundreds of drafts in a cycle, and the person sensor's `drafts` attribute follows. Only drafts change; nothing is approved or sent (R27, R28).
-- **Threads.** `serve` gains a fourth thread. Nothing it meets stops the app; only start-time errors do.
+- **Dashboard card.** The card is a shipped module that reads sensor attributes by name. 6a only adds attributes, so a card still cached from 0.5.0 shows the old three numbers; the 0.6.0 module shows the new ones once the browser reloads (U9).
+- **Threads.** `serve` gains a sender thread next to the panel, the publisher and the card installer's start-time step. Nothing it meets stops the app; only start-time errors do.
 - **Docs.** Every text that says "nothing is sent" or names the draft buttons changes, together with the tests that assert it: `ui_text.DRAFTS_NOT_SENT`, `CREATE_DRAFTS_BUTTON`, `DISCARD_DRAFTS_BUTTON`, `NO_REGION_FOR_DRAFTS`, `Notice.DRAFTED` and `Notice.DISCARDED`, the DOCS.md section "Request drafts", the README line about the draft button, the concept, the glossary entries for drafts and triggers, installation step 7, and the module docstrings of `requests.py`, `ha_state.py` and `imap_client.py`.
 
 ### Assumptions
@@ -529,12 +541,12 @@ U1 first. U2 and U3 need U1. U12 needs U2 and comes right after it, so the draft
 | U3 | Letter and code mail texts | `letters.py` | U1 |
 | U4 | SMTP transport, options and connection test | `smtp_client.py`, `settings.py`, `mailbox_check.py`, `config.yaml` | none |
 | U5 | Confirming addresses by code | `confirmation.py`, `people.py`, panel files | U1, U4 |
-| U6 | Approval on the person's page | `requests.py`, panel files | U2, U3, U12 |
+| U6 | Approval, rename and name rule on the person's page | `requests.py`, `people.py`, panel files | U2, U3, U12 |
 | U7 | Sender thread | `sender.py`, `cli.py`, `ingress.py` | U2–U6 |
 | U8 | Replies are not evidence | `scan.py` | U1 |
-| U9 | Sensors show sending | `ha_state.py`, `ha_store.py` | U1, U7 |
+| U9 | Sensors and the dashboard card show sending | `ha_state.py`, `ha_store.py`, `databroker-shield-card.js` | U1, U7 |
 | U10 | Sending in the Docker smoke run | `scripts/*` | U1–U9, U12 |
-| U11 | Documentation and release 0.5.0 | docs, `config.yaml`, `pyproject.toml` | U1–U10, U12 |
+| U11 | Documentation and release 0.6.0 | docs, `config.yaml`, `pyproject.toml` | U1–U10, U12 |
 
 ### U1. Approval, letter and ledger data
 
@@ -552,7 +564,7 @@ U1 first. U2 and U3 need U1. U12 needs U2 and comes right after it, so the draft
 
 **Approach:**
 1. Append migration 7 to `store._MIGRATIONS` per KTD1, in the order KTD1 gives. It follows migration 2's create, copy, drop and rename pattern for `request`.
-2. Widen `RequestStatus` (`DRAFT`, `APPROVED`, `SENT`), replace `Trigger.MANUAL` with `Trigger.DERIVED` (Slice 5's `create_owned_drafts` writes it until U12 removes that function), and add `LetterState` and `CodeState` as `StrEnum`s whose values match the CHECK lists.
+2. Widen `RequestStatus` (`DRAFT`, `APPROVED`, `SENT`), replace `Trigger.MANUAL` with `Trigger.DERIVED`; Slice 5's `create_owned_drafts` then writes `Trigger.DERIVED` until U12 removes that function, so the button keeps working between U1 and U12, and add `LetterState` and `CodeState` as `StrEnum`s whose values match the CHECK lists.
 3. Update every upgrade test that pins `user_version` 6, and add an `UpgradeFromSixTest` with drafts, evidence and identities in place.
 
 **Execution note:** start with failing CHECK tests for each illegal combination.
@@ -590,13 +602,15 @@ U1 first. U2 and U3 need U1. U12 needs U2 and comes right after it, so the draft
 - `databroker_shield/src/databroker_shield/contacts.py`
 - `databroker_shield/src/databroker_shield/sending.py`
 - `databroker_shield/src/databroker_shield/requests.py`
+- `databroker_shield/src/databroker_shield/people.py`
+- `databroker_shield/tests/test_people.py`
 - `databroker_shield/tests/test_contacts.py`
 - `databroker_shield/tests/test_sending.py`
 - `databroker_shield/tests/test_requests.py`
 
 **Approach:**
 1. `contacts.resolve` implements KTD3 over `StoredRecord` fields.
-2. `sending.sendable` implements KTD2. `sending.budget` computes from KTD7 whether a code or a letter may go now, and the estimated days for N letters.
+2. `people.usable_name` is R10's pure name rule. It normalises to NFC, then allows letters (`str.isalpha`), combining marks (Unicode categories Mn and Mc) directly after a letter or another mark, spaces, hyphens, periods and the apostrophes U+0027 and U+2019, with at least one letter. The name is stored as entered; the rule only checks it. `sending.sendable` implements KTD2 and calls it. `sending.budget` computes from KTD7 whether a code or a letter may go now, and the estimated days for N letters.
 3. `requests.drafts_for` becomes KTD15's pure core and returns the target draft set: it also takes the person's stored drafts, approved requests and letters per broker, adds new pairs only outside the interval, keeps stored drafts whatever the interval, and returns the round and previous ID for a broker mailed before.
 
 **Execution note:** implement test-first; these modules are pure and in mutation scope.
@@ -610,6 +624,7 @@ U1 first. U2 and U3 need U1. U12 needs U2 and comes right after it, so the draft
 - An alias resolves through its main entry; a broker with no email anywhere resolves to none.
 - A request for a person without a confirmed current address is `no_confirmed_address`, even when a confirmed former address exists.
 - A person without an owner is `no_owner`, and one named `Erika (call +49…)` or `x@example.org` is `name_not_usable`.
+- `usable_name` accepts `Erika Muster`, `Jean-Luc O'Neil`, `O’Neil` with a typographic apostrophe, `J. R. Ewing`, `Zoë Ånström` precomposed and decomposed, and a Devanagari name, and refuses a combining mark with no letter before it, `Erika 2`, `<b>Ruf an</b>`, a name of only spaces or periods, and a name with a tab or line break.
 - A broker whose upstream email is `a@example.org, b@example.org`, `Name <a@example.org>`, or contains a line break resolves to none.
 - A broker whose upstream email equals the work mailbox or a person's address resolves to none.
 - A GDPR request whose person no longer has `eu` is `no_longer_applies`; so is one whose broker was removed upstream.
@@ -777,7 +792,7 @@ U1 first. U2 and U3 need U1. U12 needs U2 and comes right after it, so the draft
 - After the call, no live object reachable from the client holds the password.
 - Options without `smtp_host` give no `SmtpSettings`; with `smtp_host` but no mailbox, start refuses with a message naming the key, not the value.
 - `daily_send_limit` outside 1–450 is refused.
-- The packaging test: `config.yaml` lists the new options with their defaults, both translations describe exactly the option keys, and the version is 0.5.0.
+- The packaging test: `config.yaml` lists the new options with their defaults next to the existing `dashboard_card`, and both translations describe exactly the option keys. The version bump itself is U11's.
 - The packaging test: `smtplib` appears only in `smtp_client.py`, and port 465 appears only in `settings.py`'s SMTP default.
 - The connection test logs in to IMAP and SMTP, sends nothing, and reports an SMTP login refusal as a refusal.
 
@@ -797,6 +812,7 @@ U1 first. U2 and U3 need U1. U12 needs U2 and comes right after it, so the draft
 - `databroker_shield/src/databroker_shield/ui_forms.py`
 - `databroker_shield/src/databroker_shield/ui_pages.py`
 - `databroker_shield/src/databroker_shield/ui_text.py`
+- `databroker_shield/src/databroker_shield/style.css`
 - `databroker_shield/src/databroker_shield/ingress.py`
 - `databroker_shield/tests/test_confirmation.py`
 - `databroker_shield/tests/test_people.py`
@@ -837,6 +853,7 @@ U1 first. U2 and U3 need U1. U12 needs U2 and comes right after it, so the draft
 - A second request within 10 minutes is refused, and one after 10 minutes replaces the row.
 - Covers AE2. Asking for a code for the work mailbox address, or for a dotted, `+tag` or `googlemail.com` spelling of it, is refused before anything is queued.
 - Asking for a code for a former, confirmed or foreign identity answers like a missing one.
+- Entering a code for another owner's identity answers like a missing one and uses up no attempt.
 - Marking the address former deletes its pending code; deleting the identity deletes it by cascade.
 - A process key different from the one that made the MAC refuses the right code, which is what a restart does.
 - Covers AE3 (part). Without SMTP settings the person page shows no "Code senden" button and shows the hint.
@@ -844,21 +861,26 @@ U1 first. U2 and U3 need U1. U12 needs U2 and comes right after it, so the draft
 
 **Verification:** both runners green; the cross-owner scenarios pass.
 
-### U6. Approval on the person's page
+### U6. Approval, rename and name rule on the person's page
 
-**Goal:** the owner reads the letters and the brokers they go to, then approves, withdraws or queues again, all without JavaScript.
+**Goal:** the owner reads the letters and the brokers they go to, then approves, withdraws or queues again, and can give a person a name letters can use, all without JavaScript.
 
-**Requirements:** R8, R9, R11, R12, R16, R21, R28
+**Requirements:** R8, R9, R11, R12, R16, R21, R28, R29; Settled Questions Q4, Q5, Q11, Q12, Q13
 
 **Dependencies:** U2, U3, U12
 
 **Files:**
 - `databroker_shield/src/databroker_shield/requests.py`
+- `databroker_shield/src/databroker_shield/people.py`
+- `databroker_shield/src/databroker_shield/cli.py`
+- `databroker_shield/src/databroker_shield/style.css`
 - `databroker_shield/src/databroker_shield/ui_forms.py`
 - `databroker_shield/src/databroker_shield/ui_pages.py`
 - `databroker_shield/src/databroker_shield/ui_text.py`
 - `databroker_shield/src/databroker_shield/ingress.py`
 - `databroker_shield/tests/test_requests.py`
+- `databroker_shield/tests/test_people.py`
+- `databroker_shield/tests/test_cli.py`
 - `databroker_shield/tests/test_ui_forms.py`
 - `databroker_shield/tests/test_ui_pages.py`
 - `databroker_shield/tests/test_ingress.py`
@@ -870,12 +892,13 @@ U1 first. U2 and U3 need U1. U12 needs U2 and comes right after it, so the draft
 
    It also gains `review_owned`, which returns counts per law, per reason, per state, and the estimate, computed over letters (one per broker with a sendable request), not drafts.
 2. A "Briefe" card shows, per law the person has drafts or approved, unclaimed requests under, one closed `<details>` element whose summary names the law and its broker count. Inside, the preview from U3 comes first, then a nested closed `<details>` with the brokers sorted by name, one per row with name and recipient address (KTD10). It is shown whenever the person has drafts or approved, unclaimed requests, also without a confirmed address or SMTP settings (R9). The "Freigeben…" button sits at the end of this card and appears when at least one draft passes `sending.sendable`, or an approved, unclaimed request's stored hashes differ from what the page now renders.
-3. The "Stand" card shows drafts, approved, sent and "Zustellung unklar oder abgelehnt", with the unsendable reasons as short lines. Below it, one row per unknown or refused letter names the broker, the state in plain German (unknown: "kam vielleicht an"; refused: "nicht zugestellt") and the date, with a per-letter "Erneut senden" form whose text for unknown letters warns about a possible duplicate. A status line shows the sending state (R16): ready, or paused until a local time with a plain-German reason, read from the `send_pause` row. U7 adds the in-memory login block when it wires the sender into the panel, so the line can also say blocked, with the instruction to check the app password and restart. The person's identity items and the mailbox page show the same line.
+3. The "Stand" card shows drafts, approved, sent and "Zustellung unklar oder abgelehnt", with the unsendable reasons as short lines. Below it, one row per unknown or refused letter names the broker, the state in plain German (unknown: "kam vielleicht an"; refused: "nicht zugestellt") and the date, with a per-letter "Erneut senden" form whose text for unknown letters warns about a possible duplicate. A status line shows the sending state (R16): ready, or paused until a time formatted by `ui_text.moment` (UTC, like every time on the panel) with a plain-German reason, read from the `send_pause` row. U7 adds the in-memory login block when it wires the sender into the panel, so the line can also say blocked, with the instruction to check the app password and restart. The person's identity items and the mailbox page show the same line.
 4. A "Freigeben…" button opens a `popover` dialog with the counts, the reasons, the estimate, a required checkbox and "Jetzt freigeben".
 5. Replace `DRAFTS_NOT_SENT` with a text that says drafts follow the person's regions on their own and go out only after approval.
 6. The delete dialog adds the number of sent letters and that later replies are no longer assigned to the person.
+7. Name rule and rename (R29, Q12): `people._person_name` refuses a name that fails `usable_name` with `InvalidValue`, so `add_person`, `add_owned_person` and the CLI's `person add` refuse it; `ui_forms` parses the add-person name with the same rule into a field error with its own German problem text. `people.rename_owned_person` updates `display_name` owner-scoped in SQL and raises `NotFound` for a foreign ID. `Form.RENAME_PERSON` and its dialog follow KTD10. A rename is a person-scoped write, so `ingress._submit` derives afterwards (KTD15) and wakes the publisher, whose next state carries the new `friendly_name`.
 
-**Patterns to follow:** `ui_pages._delete_dialog` (popover, refusal re-render as a card, `Field.CONFIRM`); `ui_forms._PARSERS`.
+**Patterns to follow:** `ui_pages._delete_dialog` (popover, refusal re-render as a card, `Field.CONFIRM`); `ui_forms._PARSERS`; `people.delete_owned_person` for an owner-scoped write.
 
 **Test scenarios:**
 - Covers AE3. With 807 drafts and a confirmed address, the page shows the GDPR preview with the person's name and confirmed address and the brokers with their recipients, and the dialog shows counts per law that add up to the sendable drafts, the reason counts and "≈ 9 Tage" at a limit of 100. Nothing has been handed to the sender.
@@ -888,15 +911,20 @@ U1 first. U2 and U3 need U1. U12 needs U2 and comes right after it, so the draft
 - With 300 of 800 approved requests claimed, confirming a second address shows the "Freigeben…" button, and approving once re-stamps the other 500 in one transaction.
 - With 807 drafts, the "Briefe" card renders every broker, and every `<details>` element is closed until the owner opens it.
 - Covers AE9. After an approval, a draft derived later stays a draft, the page counts it, and the approval button offers it again.
-- A foreign person ID answers like a missing one for approve, withdraw and requeue.
+- A foreign person ID answers like a missing one for approve and withdraw, and Requeue with a letter ID of another owner's person answers like a missing one and leaves that letter as it was.
 - Covers AE6. Withdrawing after two letters were sent returns all other approved requests to draft and leaves the sent ones sent.
 - Requeue marks unknown and refused letters `superseded` and frees their requests; a sent letter is untouched.
 - Withdrawing while a letter is `sending` leaves its requests approved and linked; a later `Sent` makes them sent.
 - The "Zustellung unklar oder abgelehnt" list shows each such letter with broker name, state and date, and an unknown row says the letter may have arrived.
-- Withdrawing requests whose letter is `unknown` makes them drafts, and approving them again is refused with `interval`.
+- Withdrawing requests whose letter is `unknown` makes them drafts, and approving them again is refused with `interval`; afterwards that letter shows no "Erneut senden" row and no longer counts as needing attention.
 - A person without a confirmed current address shows no approval button and the reason line.
 - Without SMTP settings, the preview is shown and no approval button is.
 - The page lists each broker with its recipient address and never shows a reference or a Message-ID.
+- Covers AE10. Adding a person named `Erika 2` on the panel re-renders the add form with the name's field error and adds nobody; `person add` on the CLI with that name exits with an error naming the field, not the value.
+- Covers AE10. Renaming `Erika (alt)` to `Erika Muster` changes the preview's name, leaves every draft row as it was, and the "Freigeben…" button appears; renaming to `Erika 2` re-renders the dialog with the field error and changes nothing.
+- Renaming a person of another owner answers like a missing one.
+- Renaming a person with 3 approved, unclaimed requests shows the "Freigeben…" button again, and one approval re-stamps them (Q13).
+- The page head shows "Umbenennen" beside "Person löschen", and the rename dialog opens closed until the button is pressed.
 
 **Verification:** both runners green; `ui_pages.py` and `ui_forms.py` changes in mutation scope.
 
@@ -979,33 +1007,52 @@ U1 first. U2 and U3 need U1. U12 needs U2 and comes right after it, so the draft
 
 **Verification:** both runners green.
 
-### U9. Sensors show sending
+### U9. Sensors and the dashboard card show sending
 
-**Goal:** the household sees on the dashboard how far each person's requests are and whether sending runs.
+**Goal:** the household sees on the dashboard, in the sensors and in the Databroker Shield card, how far each person's requests are and whether sending runs.
 
-**Requirements:** R20
+**Requirements:** R20; Settled Question Q9
 
 **Dependencies:** U1, U7
 
 **Files:**
 - `databroker_shield/src/databroker_shield/ha_state.py`
 - `databroker_shield/src/databroker_shield/ha_store.py`
+- `databroker_shield/src/databroker_shield/ha_publisher.py`
+- `databroker_shield/src/databroker_shield/cli.py`
+- `databroker_shield/src/databroker_shield/ui_text.py`
+- `databroker_shield/src/databroker_shield/databroker-shield-card.js`
+- `databroker_shield/scripts/card_harness.py`
 - `databroker_shield/tests/test_ha_state.py`
 - `databroker_shield/tests/test_ha_store.py`
+- `databroker_shield/tests/test_ha_publisher.py`
+- `databroker_shield/tests/test_card_js.py`
+- `databroker_shield/tests/js/card_view.test.mjs`
 
-**Approach:** KTD12. The snapshot query counts approved and sent requests and unknown or refused letters per person, next to the existing draft count. It reads `send_pause`, the in-memory block from the sender, and the 24-hour `send_log` count. The `ha_state` module docstring stops calling `drafts` the only attribute.
+**Approach:**
+1. KTD12 on the sensors. The snapshot query counts approved and sent requests and unknown or refused letters per person, next to the existing draft and region counts. It reads `send_pause`, the in-memory block from the sender, and the 24-hour `send_log` count. The `ha_state` module docstring names every attribute.
+2. KTD12 on the card. `cardView` reads `approved`, `sent`, `needs_attention`, `sending` and `sent_24h`; the element and its style use the existing `stat`, `badge` and `hint` classes. The labels the panel also shows ("freigegeben", "gesendet", "Zustellung unklar oder abgelehnt") come from `ui_text` and join `SHARED_LABELS`; the `sending` words come from the `ha_state` enum, like the sync and scan words.
+3. `card_harness.py` adds a person with progress and a paused mailbox to its states, so the browser check sees the new tiles and badges.
 
-**Patterns to follow:** `ha_state.desired_states`, `SyncWord` and `ScanWord`.
+**Execution note:** start with the failing node tests for the new view fields; the card's contract tests in `test_card_js.py` stay green throughout.
+
+**Patterns to follow:** `ha_state.desired_states`, `SyncWord` and `ScanWord`; the card's `badge` table and `count`; `regions` on the person sensor in the card plan (U6 there).
 
 **Test scenarios:**
-- A person with 3 approved, 2 sent and 1 unknown has attributes `approved: 3`, `sent: 2` and `needs_attention: 1`, and an unchanged state.
+- A person with 3 approved, 2 sent and 1 unknown letter with linked requests has attributes `approved: 3`, `sent: 2` and `needs_attention: 1`, and an unchanged state; after the owner withdraws that letter's requests, `needs_attention` is 0.
 - A person with 5 drafts, 3 approved and 2 sent requests has `drafts: 5`.
 - The work mailbox sensor shows `sending: off` without SMTP settings, `ready` when idle, `paused` during a pause and `blocked` after a refused login.
 - `sent_24h` counts codes and letters.
 - No state or attribute contains an address, a broker key, a reference or a region.
 - Covers AE8 (part). The sentinel appears in no state body.
+- A person sensor still carries `friendly_name` with the suffix ": zutreffende Broker", `regions` and `drafts` with their 0.5.0 meaning. The node tests that pin the three tiles and the dash values grow to five tiles, and the "unknown attributes change nothing" test switches to attribute names the card does not read, because `approved` and `sending` become known.
+- Card: a person with `approved: 3`, `sent: 2`, `needs_attention: 0` shows the tiles Regionen, zutreffende Broker, Entwürfe, freigegeben 3 and gesendet 2 in that order, and no warn badge.
+- Card: `needs_attention: 1` adds the warn badge "Zustellung unklar oder abgelehnt: 1"; a missing or non-numeric `approved` shows "–".
+- Card: the work mailbox with `sending: paused` shows a warn badge "Versand pausiert", `blocked` "Versand gesperrt", `ready` an ok badge, `off` a neutral one, and `sent_24h: 4` the number 4; without `sending` it shows only the cycle badge, as in 0.5.0.
+- Card: attributes the card does not read still change nothing in the view.
+- Card contract: every `SendingWord` value appears in the card source, and the shared labels come from `ui_text`.
 
-**Verification:** both runners green; `ha_state.py` in mutation scope.
+**Verification:** both Python runners and `node --test tests/js/` green; `ha_state.py` in mutation scope.
 
 ### U10. Sending in the Docker smoke run
 
@@ -1041,7 +1088,7 @@ U1 first. U2 and U3 need U1. U12 needs U2 and comes right after it, so the draft
 
 **Verification:** `scripts/docker_smoke.sh` exits 0 and leaves no container, network or image tag other than `local/databroker-shield`.
 
-### U11. Documentation and release 0.5.0
+### U11. Documentation and release 0.6.0
 
 **Goal:** users and admins know how sending works, what it costs and how to stop it, and the concept matches what is built.
 
@@ -1056,6 +1103,10 @@ U1 first. U2 and U3 need U1. U12 needs U2 and comes right after it, so the draft
 - `README.md`
 - `databroker_shield/config.yaml`
 - `databroker_shield/pyproject.toml`
+- `databroker_shield/uv.lock`
+- `databroker_shield/src/databroker_shield/__init__.py`
+- `databroker_shield/tests/test_app_package.py`
+- `databroker_shield/tests/test_card_resource.py`
 - `docs/konzept.md`
 - `docs/glossar.md`
 - `docs/installation.md`
@@ -1068,16 +1119,19 @@ U1 first. U2 and U3 need U1. U12 needs U2 and comes right after it, so the draft
    - the letter preview on the person's page, the approval dialog, what a letter contains and never contains, and that later drafts and a change of name or confirmed addresses need a new approval (R28, Q13);
    - withdraw and queue again;
    - the pause states, the new sensor attributes, and that `drafts` now moves without a press;
+   - in the section "Dashboard card", the new numbers and badges, and that a browser reload shows them;
+   - renaming a person and the name rule for new persons (R29);
    - the new log lines;
    - how an admin stops an orphaned person's queue;
    - the authority caveat (Q1), California's DROP, and where the app password is now used;
-   - that 0.5.0 does not read broker replies: until reply recognition lands, someone with access to the work mailbox checks its inbox and spam folder at least every two weeks (Gmail deletes spam after 30 days) and answers verification requests by hand, because an unanswered one can let the request lapse while the 6-month interval blocks a resend.
-2. CHANGELOG lists the removed draft buttons under "Removed"; both READMEs drop the sentence about the draft button.
-3. The concept marks Slice 6a built and splits row 6 into 6a and 6b. It adds the request and letter states to the state machine and a table of reversible decisions from this plan's Assumptions and Open Questions. The rows on triggers ("Auslöser"), the request entity and Slice 5, and the decision row on drafts, say that drafts are derived automatically instead of pressed.
-4. The glossary adds Bestätigungscode, Freigabe, Brief, Aktenzeichen (reference), Versandbudget, angeschriebener Broker and Antwort, and rewrites Entwurf and Auslöser for `Trigger.DERIVED`. The Adresshändler entry drops its code term `BrokerCategory.ADDRESS_TRADER`, because no such code exists.
-5. `installation.md` rewrites step 7 so that drafts appear without a press, gets the steps of R26 in German, each marked as needing the user's go, and a German step to read broker replies in the work mailbox by hand until 6b.
+   - that 0.6.0 does not read broker replies: until reply recognition lands, someone with access to the work mailbox checks its inbox and spam folder at least every two weeks (Gmail deletes spam after 30 days) and answers verification requests by hand, because an unanswered one can let the request lapse while the 6-month interval blocks a resend.
+2. CHANGELOG gets a `## 0.6.0` entry in the existing style: sending with approval and confirmed addresses, the new options, sensor attributes and card numbers, the rename form and name rule under "Added" or "Changed", and the removed draft buttons under "Removed". Both READMEs drop the sentence about the draft button.
+3. The version becomes 0.6.0 per KTD11; `test_app_package.py` pins 0.6.0, and `test_card_resource.py` follows where it pins the current version.
+4. The concept marks Slice 6a built and splits row 6 into 6a and 6b. It adds the request and letter states to the state machine and a table of reversible decisions from this plan's Assumptions and Settled Questions. The rows on triggers ("Auslöser"), the request entity and Slice 5, and the decision row on drafts, say that drafts are derived automatically instead of pressed.
+5. The glossary adds Bestätigungscode, Freigabe, Brief, Aktenzeichen (reference), Versandbudget, angeschriebener Broker and Antwort, and rewrites Entwurf and Auslöser for `Trigger.DERIVED`. The Adresshändler entry drops its code term `BrokerCategory.ADDRESS_TRADER`, because no such code exists.
+6. `installation.md` rewrites step 7 so that drafts appear without a press, gets the steps of R26 in German, each marked as needing the user's go, and a German step to read broker replies in the work mailbox by hand until 6b.
 
-**Test expectation:** none — documentation and version only; the version pin and translation tests from U4 cover the packaging side.
+**Test expectation:** none beyond the version pins — documentation and version only; the version pin in `test_app_package.py` is changed to 0.6.0 first and seen failing.
 
 **Verification:** every statement in DOCS.md matches a test or a KTD. No real address or household data appears in any changed file.
 
@@ -1092,6 +1146,7 @@ All commands run from `databroker_shield/` with the pinned Python 3.14, except t
 | Tests (pytest) | `uv run pytest -q` | every unit | all green |
 | Tests (stdlib runner) | `uv run python -m unittest discover -s tests` | every unit | all green, same count as pytest |
 | Coverage | `uv run coverage run -m pytest && uv run coverage report` | U1–U9, U12 | at least 95 % branch coverage on `src/` |
+| Tests (card) | `node --test tests/js/` | U9, U11 | all green |
 | Lint and format | `uv run ruff check src tests scripts` and `uv run ruff format --check src tests scripts` | U1–U10, U12 | no findings |
 | Duplication | `uv run pylint --disable=all --enable=duplicate-code src` | U1–U9, U12 | 10.00/10 |
 | Mutation | `uv run mutmut run` with `contacts.py`, `sending.py`, `letters.py`, `confirmation.py`, `ha_state.py` and the touched parts of `requests.py`, `service.py`, `scan.py`, `ui_forms.py` and `ui_pages.py` in scope | U1–U9, U12 | no surviving mutants, or each survivor justified in the commit message |
@@ -1106,7 +1161,8 @@ All commands run from `databroker_shield/` with the pinned Python 3.14, except t
 
 ## Definition of Done
 
-- AE1–AE9 pass in unit tests, and AE1, AE3–AE5 and AE8 also in the Docker smoke run.
+- AE1–AE10 pass in unit tests, and AE1, AE3–AE5 and AE8 also in the Docker smoke run.
+- The 0.5.0 dashboard card's node tests and contract tests pass, extended for the new numbers and badges (U9), and the Docker smoke's card steps pass with version 0.6.0.
 - Every gate in the Verification Contract passes, except the real-Gmail row, which belongs to the user.
 - No test or smoke run contacts a real mail server, GitHub or Home Assistant. Every person, address, user ID, token and password in the repository is invented, with `example.org`-style domains.
 - `smtplib` is imported only by `smtp_client.py`, and no letter can leave without an approval row and a sendability check. No code path approves a draft except the owner's approval form.
@@ -1138,6 +1194,14 @@ All commands run from `databroker_shield/` with the pinned Python 3.14, except t
   - `requests.drafts_for` depends on the person's regions, the upstream records and `now`; `applicability._in_force` switches bases at fixed local dates in 2027.
   - `service.run_cycle` runs sync then scan every `interval_hours` (default 24); `store.transaction` opens `BEGIN IMMEDIATE` and does not nest.
   - `ha_store.read_snapshot` already computes `applicable_brokers` for every person and counts drafts per person for the `drafts` attribute.
+- Repository facts after the dashboard card, checked 2026-12-18 at `dcbd26c` (0.5.0):
+  - `store._MIGRATIONS` holds six scripts, so migration 7 is the next number.
+  - `ha_state._person_state` publishes `friendly_name`, `unit_of_measurement`, `icon`, `regions` and `drafts`; `PersonFacts` carries `regions`. `card_harness.py` and `test_card_js.py` build `PersonFacts` directly.
+  - `databroker-shield-card.js` exports `cardView` and reads only the states and `friendly_name`, `regions`, `drafts`, `last_cycle`, `sync` and `scan`; `tests/js/card_view.test.mjs` pins that unknown attributes change nothing, and `test_card_js.SHARED_LABELS` pins labels shared with `ui_text`.
+  - `cli._serve` starts the panel, the publisher and the card installer; `Panel.on_change` is the publisher's `changed`.
+  - The person page's head holds the name and "Person löschen" in `page-head`; the "Stand" card still carries `CREATE_DRAFTS` and `DISCARD_DRAFTS`. The region picker offers only first-build-out regions. `people._person_name` only strips and refuses an empty name; no rename exists.
+  - The version 0.5.0 sits in `config.yaml`, `pyproject.toml`, `uv.lock` and `__init__.py`.
+- Dashboard card plan: `docs/plans/2026-12-18-0230-feat-dashboard-card-plan.md` (R7: 6a's attributes must break nothing; KTD7, KTD8).
 - Slice 5 plan and review: `docs/plans/2026-12-17-1141-feat-ha-sensors-notifications-plan.md` (KTD5 publisher, KTD7 ledger, KTD8 request table), review residual RR3 and testing gap TG1 (person-scope baseline at confirmation).
 - Gmail: sending limits https://support.google.com/mail/answer/22839; SMTP error codes https://knowledge.workspace.google.com/admin/support/troubleshooting/gmail-smtp-errors-and-codes; app passwords https://support.google.com/accounts/answer/185833; sender guidelines https://support.google.com/a/answer/81126.
 - Python 3.14 `smtplib` and `email.utils`: https://docs.python.org/3.14/library/smtplib.html, https://docs.python.org/3.14/library/email.utils.html. RFC 1047 and RFC 5321 §4.5.3.2 on mail accepted with the reply lost.
