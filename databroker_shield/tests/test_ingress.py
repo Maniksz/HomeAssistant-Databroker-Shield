@@ -24,6 +24,7 @@ from unittest import mock
 from databroker_shield import confirmation, ingress, people, requests, store, ui_pages, ui_text
 from databroker_shield.applicability import applicable_entries
 from databroker_shield.people import HaUser
+from databroker_shield.sending import Hold, PauseReason
 from databroker_shield.settings import MailboxSettings, Secret, SmtpSecurity, SmtpSettings
 from databroker_shield.ui_forms import Form, Problem, mint_token
 from databroker_shield.ui_text import Banner, FixedPage, Notice
@@ -191,7 +192,7 @@ class PanelTestCase(unittest.TestCase):
     def dump(self) -> list[list[tuple]]:
         return [
             self.query(f"SELECT * FROM {table} ORDER BY 1, 2")
-            for table in ("person", "identity", "person_region", "request")
+            for table in ("person", "identity", "person_region", "request", "letter")
         ]
 
     def drafts(self) -> int:
@@ -319,15 +320,19 @@ class IsolationTest(PanelTestCase):
         self.assertEqual(self.query("SELECT owner_user_id FROM person"), [(USER_A,)])
 
     def test_every_request_of_b_naming_a_ids_answers_like_a_missing_id(self) -> None:
-        """Covers AE1: same status, headers and bytes as for an ID that does not exist."""
+        """Covers AE1, R28: same status, headers and bytes as for an ID that does not exist."""
+        self.start(smtp=SMTP)
         self.sync()
         person = str(self.add_person())
         (identity,) = map(str, self.identity_ids(int(person)))
         self.assertEqual(self.post(Form.ADD_REGION, {"person": person, "region": "eu"}).status, 303)
         self.assertGreater(self.drafts(), 0)
+        letter = str(add_letter(self.db, int(person), "unknown"))
         before = self.dump()
 
-        def requests(person_id: str, identity_id: str) -> dict[str, Callable[[], Reply]]:
+        def requests(
+            person_id: str, identity_id: str, letter_id: str
+        ) -> dict[str, Callable[[], Reply]]:
             both = {"person": person_id, "identity": identity_id}
             return {
                 "view": lambda: self.get(f"/person?id={person_id}", USER_B),
@@ -356,16 +361,75 @@ class IsolationTest(PanelTestCase):
                 "delete-unconfirmed": lambda: self.post(
                     Form.DELETE_PERSON, {"person": person_id}, USER_B
                 ),
+                Form.RENAME_PERSON: lambda: self.post(
+                    Form.RENAME_PERSON, {"person": person_id, "name": "Max Beispiel"}, USER_B
+                ),
+                "rename-unusable": lambda: self.post(
+                    Form.RENAME_PERSON, {"person": person_id, "name": "Max 2"}, USER_B
+                ),
+                Form.APPROVE_ALL: lambda: self.post(
+                    Form.APPROVE_ALL,
+                    {"person": person_id, "digest": "0" * 64, "confirm": "yes"},
+                    USER_B,
+                ),
+                "approve-unticked": lambda: self.post(
+                    Form.APPROVE_ALL, {"person": person_id, "digest": "0" * 64}, USER_B
+                ),
+                Form.WITHDRAW_APPROVAL: lambda: self.post(
+                    Form.WITHDRAW_APPROVAL, {"person": person_id}, USER_B
+                ),
+                Form.REQUEUE: lambda: self.post(
+                    Form.REQUEUE, {"person": person_id, "letter": letter_id}, USER_B
+                ),
+                "requeue-own-person-foreign-letter": lambda: self.post(
+                    Form.REQUEUE, {"person": own, "letter": letter_id}, USER_B
+                ),
             }
 
-        foreign = requests(person, identity)
-        missing = requests(MISSING, MISSING)
+        own = str(self.add_person(USER_B, "Max Beispiel"))
+        before = self.dump()
+        foreign = requests(person, identity, letter)
+        missing = requests(MISSING, MISSING, MISSING)
         for name, send in foreign.items():
             with self.subTest(request=name):
                 answer = send()
                 self.assertEqual(answer, missing[name]())
                 self.assert_fixed(answer, 404, FixedPage.NOT_FOUND)
         self.assertEqual(self.dump(), before)
+
+
+def add_letter(db: str, person_id: int, state: str) -> int:
+    """A letter of the person's first request, with that request linked to it."""
+    with contextlib.closing(store.connect(db)) as conn, store.transaction(conn):
+        request_id, broker = conn.execute(
+            "SELECT id, broker_key FROM request WHERE person_id = ? ORDER BY id LIMIT 1",
+            (person_id,),
+        ).fetchone()
+        letter_id = conn.execute(
+            "INSERT INTO letter (person_id, broker_key, recipient, sender, laws, reference,"
+            " message_id, state, smtp_code, created_at, sent_at)"
+            " VALUES (?, ?, 'privacy@broker.example', ?, '[\"gdpr\"]', 'REF0000001',"
+            " '<1@mail.example.org>', ?, ?, ?, NULL)",
+            (
+                person_id,
+                broker,
+                MAILBOX,
+                state,
+                "550" if state == "refused" else None,
+                store.utc_iso(NOW - timedelta(days=1)),
+            ),
+        ).lastrowid
+        conn.execute(
+            "UPDATE request SET status = 'approved', approved_at = ?, letter_id = ?,"
+            " approved_recipient = 'privacy@broker.example', approved_text_sha = ?,"
+            " approved_broker_sha = ? WHERE id = ?",
+            (store.utc_iso(NOW), letter_id, "a" * 64, "b" * 64, request_id),
+        )
+    return letter_id
+
+
+SENDING_OFF = f"{ui_text.SENDING_OFF} {ui_text.SENDING_OFF_TEXT}"
+"""The status card's last line while the panel runs without SMTP settings."""
 
 
 class DraftsTest(PanelTestCase):
@@ -418,7 +482,7 @@ class DraftsTest(PanelTestCase):
         self.assertEqual(reply.status, 303)
         count, text, forms = self.shown_drafts(person)
         self.assertEqual((count, forms), (0, []))
-        self.assertTrue(text.endswith(ui_text.NO_REGION_FOR_DRAFTS), text)
+        self.assertTrue(text.endswith(ui_text.NO_REGION_FOR_DRAFTS + SENDING_OFF), text)
         self.assertEqual(self.drafts(), 0)
 
     def test_a_region_change_for_one_person_leaves_every_other_person_as_they_were(self) -> None:
@@ -547,7 +611,7 @@ class DraftsTest(PanelTestCase):
         for name, ((count, text, forms), why) in cases.items():
             with self.subTest(name):
                 self.assertEqual((count, forms), (0, []))
-                self.assertTrue(text.endswith(why), text)
+                self.assertTrue(text.endswith(why + SENDING_OFF), text)
         self.assertEqual(self.drafts(), 0)
 
 
@@ -664,7 +728,8 @@ class FormTest(PanelTestCase):
         self.assertNotIn(b"<script>", reply.body)
         form = Parsed(reply.body).form(Form.ADD_PERSON)
         self.assertEqual(form.field("name").attrs["value"], "<script>x</script>")
-        self.assertEqual(len(form.by_tag("p", **{"class": "field-error"})), 1)
+        # Both fields are refused: the name has characters a letter cannot use (R29).
+        self.assertEqual(len(form.by_tag("p", **{"class": "field-error"})), 2)
         self.assertEqual(self.query("SELECT count(*) FROM person"), [(0,)])
 
     def test_field_error_on_a_person_page_refills_that_form(self) -> None:
@@ -1294,6 +1359,256 @@ class ConfirmationTest(PanelTestCase):
         self.assertEqual(reply.body, ui_pages.fixed_page(FixedPage.BAD_REQUEST))
         self.assertEqual(self.codes(), [])
         self.assertEqual(len(self.calls), calls)
+
+
+EU_BROKERS = 807
+SENDABLE = 782
+
+
+def card_text(parsed: Parsed, heading: str) -> str:
+    (section,) = [e for e in parsed.by_tag("section") if e.text.startswith(heading)]
+    return section.text
+
+
+class ApprovalTest(PanelTestCase):
+    """Covers R8, R9, R11, R28, AE3, AE6 through the panel."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.calls: list[None] = []
+        self.start(smtp=SMTP, on_change=lambda: self.calls.append(None))
+        self.sync()
+        self.person = str(self.add_person())
+        self.assertEqual(
+            self.post(Form.ADD_REGION, {"person": self.person, "region": "eu"}).status, 303
+        )
+        self.query_write("UPDATE identity SET verified_at = ?", (store.utc_iso(NOW),))
+
+    def query_write(self, sql: str, params: tuple = ()) -> None:
+        with contextlib.closing(store.connect(self.db)) as conn, store.transaction(conn):
+            conn.execute(sql, params)
+
+    def page(self) -> Parsed:
+        reply = self.get(f"/person?id={self.person}")
+        self.assertEqual(reply.status, 200)
+        return Parsed(reply.body)
+
+    def approve(self, digest: str | None = None, **extra: str) -> Reply:
+        if digest is None:
+            digest = self.page().form("approve-all").value("digest")
+        fields = {"person": self.person, "digest": digest, "confirm": "yes"} | extra
+        return self.post(Form.APPROVE_ALL, fields)
+
+    def statuses(self) -> dict[str, int]:
+        rows = self.query("SELECT status, count(*) FROM request GROUP BY status")
+        return dict(rows)
+
+    def test_the_page_shows_every_letter_and_broker_and_approving_takes_what_it_showed(
+        self,
+    ) -> None:
+        """Covers AE3: 807 brokers listed, 782 with an address, about 9 days at 100 a day."""
+        page = self.page()
+
+        self.assertEqual(len(page.by_class("broker")), EU_BROKERS)
+        self.assertEqual(len(page.by_class("letter")), 1)
+        (dialog,) = [e for e in page.elements if e.attrs.get("id") == "approve-all"]
+        self.assertIn(f"{SENDABLE} Briefe, beim Tageslimit ≈ 9 Tage", dialog.text)
+        self.assertIn("25 Entwürfe: nur per Formular, keine Mail-Adresse", dialog.text)
+        for absent in ("REF", "Message-ID", SENTINEL):
+            self.assertNotIn(absent, page.text)
+        calls = len(self.calls)
+
+        reply = self.approve()
+
+        self.assertEqual(
+            (reply.status, reply.header("Location")),
+            (303, f"person?id={self.person}&done={Notice.APPROVED}"),
+        )
+        self.assertEqual(self.statuses(), {"approved": SENDABLE, "draft": EU_BROKERS - SENDABLE})
+        self.assertEqual(len(self.calls), calls + 1)
+        after = self.page()
+        self.assertIn(f"{SENDABLE} freigegeben", after.text)
+        self.assertEqual(after.forms_to("approve-all"), [])
+        self.assertEqual(len(after.forms_to("withdraw-approval")), 1)
+
+    def test_a_second_click_on_the_same_page_changes_nothing(self) -> None:
+        digest = self.page().form("approve-all").value("digest")
+        self.assertEqual(self.approve(digest).status, 303)
+        before = self.dump()
+
+        reply = self.approve(digest)
+
+        self.assertEqual(
+            reply.header("Location"), f"person?id={self.person}&done={Notice.APPROVAL_UNCHANGED}"
+        )
+        self.assertEqual(self.dump(), before)
+
+    def test_without_the_tick_the_dialog_comes_back_with_its_error(self) -> None:
+        digest = self.page().form("approve-all").value("digest")
+        calls = len(self.calls)
+
+        reply = self.post(Form.APPROVE_ALL, {"person": self.person, "digest": digest})
+
+        self.assertEqual(reply.status, 400)
+        form = Parsed(reply.body).form("approve-all")
+        self.assertEqual(form.field("confirm").attrs["aria-invalid"], "true")
+        self.assertEqual(self.statuses(), {"draft": EU_BROKERS})
+        self.assertEqual(len(self.calls), calls)
+
+    def test_data_changed_since_the_page_shows_the_banner_and_approves_nothing(self) -> None:
+        """Covers R9: what was approved is what was shown."""
+        digest = self.page().form("approve-all").value("digest")
+        self.query_write("UPDATE person SET display_name = 'Erika Beispiel'")
+        calls = len(self.calls)
+
+        reply = self.approve(digest)
+
+        self.assertEqual(reply.status, 400)
+        (banner,) = Parsed(reply.body).by_class("banner")
+        self.assertEqual(banner.text, ui_text.BANNERS[Banner.DATA_CHANGED])
+        self.assertEqual(self.statuses(), {"draft": EU_BROKERS})
+        self.assertEqual(len(self.calls), calls)
+
+    def test_withdrawing_returns_the_approved_requests_to_drafts(self) -> None:
+        """Covers AE6."""
+        self.assertEqual(self.approve().status, 303)
+
+        reply = self.post(Form.WITHDRAW_APPROVAL, {"person": self.person})
+
+        self.assertEqual(
+            reply.header("Location"), f"person?id={self.person}&done={Notice.WITHDRAWN}"
+        )
+        self.assertEqual(self.statuses(), {"draft": EU_BROKERS})
+        self.assertEqual(len(self.page().forms_to("withdraw-approval")), 0)
+
+    def test_withdrawing_while_a_letter_is_handed_over_says_so(self) -> None:
+        self.assertEqual(self.approve().status, 303)
+        add_letter(self.db, int(self.person), "sending")
+
+        reply = self.post(Form.WITHDRAW_APPROVAL, {"person": self.person})
+
+        self.assertEqual(
+            reply.header("Location"),
+            f"person?id={self.person}&done={Notice.WITHDRAWN_IN_TRANSIT}",
+        )
+        self.assertEqual(self.statuses(), {"approved": 1, "draft": EU_BROKERS - 1})
+
+    def test_a_letter_of_unknown_delivery_can_be_sent_again(self) -> None:
+        letter = add_letter(self.db, int(self.person), "unknown")
+        page = self.page()
+        self.assertIn(ui_text.DUPLICATE_HINT, page.text)
+
+        reply = self.post(Form.REQUEUE, {"person": self.person, "letter": str(letter)})
+
+        self.assertEqual(
+            reply.header("Location"), f"person?id={self.person}&done={Notice.REQUEUED}"
+        )
+        self.assertEqual(
+            self.query("SELECT state FROM letter WHERE id = ?", (letter,)), [("superseded",)]
+        )
+        self.assertEqual(
+            self.query("SELECT count(*) FROM request WHERE letter_id IS NOT NULL"), [(0,)]
+        )
+        self.assertEqual(self.page().by_class("letter-row"), [])
+
+    def test_without_smtp_settings_nothing_is_approved_or_requeued(self) -> None:
+        """Covers R21."""
+        digest = self.page().form("approve-all").value("digest")
+        letter = add_letter(self.db, int(self.person), "refused")
+        self.start(smtp=None, on_change=lambda: self.calls.append(None))
+        before = self.dump()
+        calls = len(self.calls)
+
+        page = self.page()
+        approve = self.approve(digest)
+        requeue = self.post(Form.REQUEUE, {"person": self.person, "letter": str(letter)})
+
+        self.assertEqual(page.forms_to("approve-all"), [])
+        self.assertEqual(len(page.by_class("letter-row")), 1)
+        self.assertEqual(page.forms_to("requeue-letter"), [])
+        self.assertIn(ui_text.SENDING_OFF_TEXT, page.text)
+        for reply in (approve, requeue):
+            self.assertEqual(reply.body, ui_pages.fixed_page(FixedPage.BAD_REQUEST))
+        self.assertEqual(self.dump(), before)
+        self.assertEqual(len(self.calls), calls)
+
+    def test_a_stored_name_a_letter_cannot_use_holds_the_drafts_until_renamed(self) -> None:
+        """Covers AE10: a legacy name loads, says why, and a rename makes the drafts sendable."""
+        self.query_write("UPDATE person SET display_name = 'Erika (alt)'")
+        rows = self.query("SELECT * FROM request ORDER BY id")
+
+        held = self.page()
+
+        self.assertIn(
+            ui_text.held(Hold.NAME_NOT_USABLE, EU_BROKERS), card_text(held, ui_text.STATUS_HEADING)
+        )
+        self.assertEqual(held.forms_to("approve-all"), [])
+        self.assertEqual(held.form("rename-person").field("name").attrs["value"], "Erika (alt)")
+        reply = self.post(Form.RENAME_PERSON, {"person": self.person, "name": "Erika Muster"})
+        self.assertEqual(reply.status, 303)
+        renamed = self.page()
+        self.assertEqual(self.query("SELECT * FROM request ORDER BY id"), rows)
+        self.assertEqual(len(renamed.forms_to("approve-all")), 1)
+        (preview,) = renamed.by_class("letter")
+        self.assertIn("Erika Muster", preview.text)
+        self.assertNotIn("Erika (alt)", renamed.text)
+
+    def test_a_pause_shows_on_the_person_and_the_mailbox_page(self) -> None:
+        """Covers R16."""
+        until = NOW + timedelta(hours=3)
+        self.query_write(
+            "INSERT INTO send_pause (id, until, reason) VALUES (1, ?, 'quota')",
+            (store.utc_iso(until),),
+        )
+        wanted = f"{ui_text.SENDING_PAUSED} {ui_text.paused_until(until, PauseReason.QUOTA)}"
+
+        person = self.page()
+        mailbox = Parsed(self.get("/mailbox").body)
+
+        self.assertEqual(person.by_class("sending")[0].text, wanted)
+        (line,) = mailbox.by_class("sending")
+        self.assertEqual(line.text, wanted)
+
+
+class RenameTest(PanelTestCase):
+    """Covers R29, AE10 through the panel."""
+
+    def test_a_name_a_letter_cannot_use_is_refused_on_add_and_nobody_is_added(self) -> None:
+        """Covers AE10."""
+        reply = self.post(Form.ADD_PERSON, {"name": "Erika 2", "email": "erika@example.org"})
+
+        self.assertEqual(reply.status, 400)
+        (error,) = Parsed(reply.body).by_class("field-error")
+        self.assertEqual(error.text, ui_text.PROBLEMS[Problem.NAME_NOT_USABLE])
+        self.assertEqual(self.query("SELECT count(*) FROM person"), [(0,)])
+
+    def test_renaming_saves_the_name_and_derives_for_the_person(self) -> None:
+        calls: list[None] = []
+        self.start(on_change=lambda: calls.append(None))
+        person = str(self.add_person())
+        before = len(calls)
+
+        with mock.patch.object(requests, "derive_drafts", wraps=requests.derive_drafts) as spy:
+            reply = self.post(Form.RENAME_PERSON, {"person": person, "name": " Erika Beispiel "})
+
+        self.assertEqual(reply.header("Location"), f"person?id={person}&done={Notice.SAVED}")
+        self.assertEqual(self.query("SELECT display_name FROM person"), [("Erika Beispiel",)])
+        self.assertEqual([c.kwargs["person_id"] for c in spy.call_args_list], [int(person)])
+        self.assertEqual(len(calls), before + 1)
+        page = Parsed(self.get(f"/person?id={person}").body)
+        self.assertEqual(page.form("rename-person").field("name").attrs["value"], "Erika Beispiel")
+
+    def test_a_name_a_letter_cannot_use_is_refused_on_rename_and_kept(self) -> None:
+        person = str(self.add_person())
+
+        reply = self.post(Form.RENAME_PERSON, {"person": person, "name": "Erika <2>"})
+
+        self.assertEqual(reply.status, 400)
+        parsed = Parsed(reply.body)
+        (dialog,) = [e for e in parsed.elements if e.attrs.get("id") == "rename-person"]
+        self.assertEqual(dialog.attrs["class"], "card")
+        self.assertEqual(parsed.form("rename-person").field("name").attrs["value"], "Erika <2>")
+        self.assertEqual(self.query("SELECT display_name FROM person"), [("Erika Muster",)])
 
 
 class WalTest(PanelTestCase):

@@ -271,9 +271,17 @@ def _new_ha_key() -> str:
 
 
 def _person_name(display_name: str) -> str:
+    """The name trimmed; refused when blank or when a letter could not use it (R29).
+
+    The message names the rule, never the value.
+    """
     name = display_name.strip()
     if not name:
         raise InvalidValue("a person needs a name")
+    if not usable_name(name):
+        raise InvalidValue(
+            "a name may contain only letters, spaces, hyphens, apostrophes and periods"
+        )
     return name
 
 
@@ -482,6 +490,18 @@ def delete_owned_person(conn: sqlite3.Connection, owner: HaUser, person_id: int)
     """Delete a person ``owner`` owns; their identities and regions go with them."""
     cursor = conn.execute(
         "DELETE FROM person WHERE id = ? AND owner_user_id = ?", (person_id, owner.id)
+    )
+    if cursor.rowcount == 0:
+        raise NotFound()
+
+
+def rename_owned_person(
+    conn: sqlite3.Connection, owner: HaUser, person_id: int, display_name: str
+) -> None:
+    """Give a person ``owner`` owns a new name, under the same rule as at add."""
+    cursor = conn.execute(
+        "UPDATE person SET display_name = ? WHERE id = ? AND owner_user_id = ?",
+        (_person_name(display_name), person_id, owner.id),
     )
     if cursor.rowcount == 0:
         raise NotFound()

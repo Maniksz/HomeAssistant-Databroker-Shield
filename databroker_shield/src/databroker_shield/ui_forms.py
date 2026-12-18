@@ -32,6 +32,7 @@ from databroker_shield.people import (
 MAX_BODY_BYTES = 16 * 1024
 # At most 18 digits, so every accepted ID fits SQLite's 64-bit integer.
 _ROW_ID = re.compile(r"[1-9][0-9]{0,17}")
+_DIGEST = re.compile(r"[0-9a-f]{64}")
 
 
 class Form(StrEnum):
@@ -47,6 +48,10 @@ class Form(StrEnum):
     MAILBOX_TEST = "mailbox-test"
     REQUEST_CODE = "request-code"
     CONFIRM_CODE = "confirm-code"
+    RENAME_PERSON = "rename-person"
+    APPROVE_ALL = "approve-all"
+    WITHDRAW_APPROVAL = "withdraw-approval"
+    REQUEUE = "requeue-letter"
 
 
 class Field(StrEnum):
@@ -67,6 +72,8 @@ class Field(StrEnum):
     REGION = "region"
     CONFIRM = "confirm"
     CODE = "code"
+    DIGEST = "digest"
+    LETTER = "letter"
 
 
 FIELD_LIMITS: Mapping[Field, int] = {
@@ -88,6 +95,8 @@ class Problem(StrEnum):
     INVALID = "invalid"
     NOT_LISTED = "not_listed"
     NOT_A_CODE = "not_a_code"
+    NAME_NOT_USABLE = "name_not_usable"
+    """A name a letter cannot use (R29)."""
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -159,6 +168,32 @@ class ConfirmCode:
     code: Code
 
 
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class RenamePerson:
+    person_id: int
+    name: str
+    """Trimmed, within its limit, and usable in a letter."""
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class ApproveAll:
+    person_id: int
+    digest: str
+    """What the page showed, as ``approval.digest`` computes it: 64 lowercase hex digits."""
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class WithdrawApproval:
+    person_id: int
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class Requeue:
+    person_id: int
+    """The person whose page the panel returns to; the letter must be theirs."""
+    letter_id: int
+
+
 type Command = (
     AddPerson
     | AddIdentity
@@ -169,6 +204,10 @@ type Command = (
     | DeletePerson
     | RequestCode
     | ConfirmCode
+    | RenamePerson
+    | ApproveAll
+    | WithdrawApproval
+    | Requeue
 )
 
 
@@ -284,6 +323,13 @@ class _Reader:
             self.fail(field, Problem.TOO_LONG)
         return value
 
+    def name(self) -> str:
+        """A person's name, under the rule a letter needs (R29)."""
+        name = self.text(Field.NAME)
+        if name and Field.NAME not in self.errors and not people.usable_name(name):
+            self.fail(Field.NAME, Problem.NAME_NOT_USABLE)
+        return name
+
     def value[T](self, field: Field, parse: Callable[[str], T]) -> T | None:
         """A required value made by one of ``people``'s parsers."""
         text = self.required(field)
@@ -338,7 +384,7 @@ def _parsed_or_none[T](parse: Callable[[str], T | None], text: str) -> T | None:
 
 
 def _add_person(reader: _Reader) -> AddPerson | None:
-    name = reader.text(Field.NAME)
+    name = reader.name()
     email = reader.value(Field.EMAIL, people.parse_email)
     return None if reader.errors else AddPerson(name=name, email=email)
 
@@ -419,6 +465,27 @@ def _confirm_code(reader: _Reader) -> ConfirmCode | None:
     )
 
 
+def _rename_person(reader: _Reader) -> RenamePerson | None:
+    person_id = reader.person()
+    name = reader.name()
+    return None if reader.errors else RenamePerson(person_id=person_id, name=name)
+
+
+def _approve_all(reader: _Reader) -> ApproveAll | None:
+    person_id = reader.person()
+    digest = reader.hidden(Field.DIGEST, lambda text: text if _DIGEST.fullmatch(text) else None)
+    confirmed = reader.required(Field.CONFIRM)
+    return None if confirmed is None else ApproveAll(person_id=person_id, digest=digest)
+
+
+def _withdraw_approval(reader: _Reader) -> WithdrawApproval:
+    return WithdrawApproval(person_id=reader.person())
+
+
+def _requeue(reader: _Reader) -> Requeue:
+    return Requeue(person_id=reader.person(), letter_id=reader.row_id(Field.LETTER))
+
+
 _PARSERS: Mapping[Form, Callable[[_Reader], Command | None]] = {
     # Every form but the mailbox test, which the shell runs before parsing.
     Form.ADD_PERSON: _add_person,
@@ -430,6 +497,10 @@ _PARSERS: Mapping[Form, Callable[[_Reader], Command | None]] = {
     Form.DELETE_PERSON: _delete_person,
     Form.REQUEST_CODE: _request_code,
     Form.CONFIRM_CODE: _confirm_code,
+    Form.RENAME_PERSON: _rename_person,
+    Form.APPROVE_ALL: _approve_all,
+    Form.WITHDRAW_APPROVAL: _withdraw_approval,
+    Form.REQUEUE: _requeue,
 }
 
 

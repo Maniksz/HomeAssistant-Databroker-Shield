@@ -16,7 +16,7 @@ from pathlib import Path
 
 from databroker_shield import people, store
 from databroker_shield.applicability import Entry, applicable_entries
-from databroker_shield.people import NotFound, PersonRegion
+from databroker_shield.people import PersonRegion
 from databroker_shield.requests import (
     Derived,
     Draft,
@@ -28,7 +28,6 @@ from databroker_shield.requests import (
     StoredRequest,
     Trigger,
     applicable_brokers,
-    count_owned_drafts,
     derive_drafts,
     drafts_for,
     interval_ends,
@@ -499,6 +498,12 @@ class DraftStoreTestCase(unittest.TestCase):
             (person_id,),
         ).fetchall()
 
+    def drafts(self, person_id: int) -> int:
+        (count,) = self.conn.execute(
+            "SELECT count(*) FROM request WHERE person_id = ? AND status = 'draft'", (person_id,)
+        ).fetchone()
+        return count
+
     def all_rows(self) -> list[tuple]:
         return self.conn.execute("SELECT * FROM request ORDER BY id").fetchall()
 
@@ -614,7 +619,7 @@ class DeriveDraftsTest(DraftStoreTestCase):
         derived = self.derive(self.erika)
 
         self.assertEqual(derived, Derived(added=expected))
-        self.assertEqual(count_owned_drafts(self.conn, self.a, self.erika), expected)
+        self.assertEqual(self.drafts(self.erika), expected)
         rows = self.rows(self.erika)
         self.assertEqual(len(rows), expected)
         self.assertEqual(
@@ -819,7 +824,7 @@ class DeriveDraftsTest(DraftStoreTestCase):
         thread.join()
 
         self.assertEqual(results, [Derived()])
-        self.assertEqual(count_owned_drafts(self.conn, self.a, self.erika), 0)
+        self.assertEqual(self.drafts(self.erika), 0)
         pairs = self.conn.execute(
             "SELECT broker_key, law, count(*) FROM request WHERE person_id = ?"
             " AND status IN ('draft', 'approved') GROUP BY broker_key, law HAVING count(*) > 1",
@@ -916,7 +921,7 @@ class DeriveDraftsTest(DraftStoreTestCase):
         self.assertEqual(
             sorted(results, key=lambda derived: derived.added), [Derived(), Derived(added=expected)]
         )
-        self.assertEqual(count_owned_drafts(self.conn, self.a, self.erika), expected)
+        self.assertEqual(self.drafts(self.erika), expected)
 
     def test_deleting_the_person_deletes_their_drafts(self) -> None:
         """Covers R12."""
@@ -929,23 +934,6 @@ class DeriveDraftsTest(DraftStoreTestCase):
 
         self.assertEqual(self.rows(self.erika), [])
         self.assertEqual(len(self.rows(self.max)), drafted)
-
-
-class CrossOwnerDraftsTest(DraftStoreTestCase):
-    def test_foreign_owner_less_and_missing_ids_count_with_the_same_not_found(self) -> None:
-        """Covers the isolation gate: B's count of A's person equals a missing ID."""
-        self.add_region(self.a, self.erika, "eu")
-        cli = people.add_person(self.conn, "Cli Person", now=NOW)
-        people.add_region(self.conn, cli, "eu", now=NOW)
-        self.derive()
-        messages = set()
-        for person_id in (self.erika, cli, 999):
-            with self.subTest(person=person_id), self.assertRaises(NotFound) as raised:
-                count_owned_drafts(self.conn, self.b, person_id)
-            messages.add(str(raised.exception))
-
-        self.assertEqual(messages, {str(NotFound())})
-        self.assertEqual(count_owned_drafts(self.conn, self.b, self.max), 0)
 
 
 if __name__ == "__main__":

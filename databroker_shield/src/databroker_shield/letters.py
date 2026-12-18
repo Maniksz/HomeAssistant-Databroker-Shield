@@ -28,12 +28,13 @@ import dataclasses
 import hashlib
 import re
 import secrets
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import date
 from email.message import EmailMessage
 
 from databroker_shield.people import Email, Person
-from databroker_shield.upstream import Law
+from databroker_shield.sync import StoredRecord
+from databroker_shield.upstream import Law, RecordKey, RecordKind
 
 FIXED_SUBJECT = "Data protection request"
 PLACEHOLDER_BROKER = "<broker name>"
@@ -169,6 +170,16 @@ class Letter:
         if not self.person.addresses:
             raise ValueError("a letter names at least one confirmed address")
         _check_reference(self.reference)
+
+
+def law_part(records: Mapping[RecordKey, StoredRecord], key: str) -> LawPart:
+    """The law-table entry of ``key`` as stored, also once upstream no longer lists it.
+
+    Approval and the sender both build the part here, so the previews they hash agree.
+    """
+    fields = records[(RecordKind.LAW, key)].fields
+    law = Law(**{field.name: fields[field.name] for field in dataclasses.fields(Law)})
+    return LawPart(key=key, law=law)
 
 
 def data_subject(person: Person) -> DataSubject:

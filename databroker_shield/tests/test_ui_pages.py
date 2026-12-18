@@ -8,9 +8,11 @@ from datetime import UTC, datetime, timedelta, timezone
 from html.parser import HTMLParser
 
 from databroker_shield import ui_pages
+from databroker_shield.approval import AttentionLetter, BrokerRow, LawLetter, Review
 from databroker_shield.imap_client import MailboxFailure
 from databroker_shield.mailbox_check import Failed, LastCheck, Ok, Unexpected
-from databroker_shield.requests import CodeState, NothingToDraft
+from databroker_shield.requests import CodeState, LetterState, NothingToDraft
+from databroker_shield.sending import Hold, Pause, PauseReason
 from databroker_shield.matching import FolderRole
 from databroker_shield.people import (
     Email,
@@ -181,15 +183,38 @@ PLACES = (
 )
 
 
+DIGEST = "ab" * 32
+
+
+def review(**changes: object) -> Review:
+    """What the page shows about requests; by default a person without any."""
+    fields: dict[str, object] = {
+        "drafts": 0,
+        "approved": 0,
+        "sent": 0,
+        "laws": (),
+        "holds": {},
+        "letters": 0,
+        "days": None,
+        "approvable": False,
+        "digest": DIGEST,
+        "attention": (),
+        "sent_letters": 0,
+    }
+    fields.update(changes)
+    return Review(**fields)  # type: ignore[arg-type]
+
+
 def person_page(**changes: object) -> bytes:
     view = {
         "tokens": ui_pages.form_tokens(KEY, USER),
         "person": person(),
         "places": PLACES,
         "brokers": 0,
-        "drafts": 0,
+        "review": review(),
         "nothing_to_draft": None,
         "sending": False,
+        "pause": None,
         "codes": {},
     }
     view.update(changes)
@@ -211,6 +236,8 @@ def mailbox_page(**changes: object) -> bytes:
         "tokens": ui_pages.form_tokens(KEY, USER),
         "mailbox": MAILBOX,
         "last": None,
+        "sending": True,
+        "pause": None,
     }
     view.update(changes)
     return ui_pages.mailbox_page(ui_pages.MailboxView(**view))  # type: ignore[arg-type]
@@ -332,6 +359,11 @@ class ParseNoticeTest(unittest.TestCase):
                 "blocked",
                 "code-queued",
                 "confirmed",
+                "approved",
+                "approval-unchanged",
+                "withdrawn",
+                "withdrawn-in-transit",
+                "requeued",
             ],
         )
 
@@ -539,7 +571,9 @@ class PersonPageTest(unittest.TestCase):
         self.assertEqual(len(parsed.by_class("identity")), 3)
         self.assertEqual(contacts.attrs["class"], "card")
         headings = [h2.text for h2 in parsed.by_tag("h2")]
-        self.assertEqual(headings, ["Person löschen", "Stand", "Kontaktdaten", "Regionen"])
+        self.assertEqual(
+            headings, ["Person umbenennen", "Person löschen", "Stand", "Kontaktdaten", "Regionen"]
+        )
 
     def test_confirmed_mail_shows_no_unconfirmed_hint(self) -> None:
         confirmed = StoredIdentity(
@@ -910,8 +944,10 @@ class PersonPageTest(unittest.TestCase):
         parsed = Parsed(person_page())
 
         (head,) = parsed.by_class("page-head")
-        self.assertEqual(head.text, "Erika MusterPerson löschen")
-        opener = [b for b in parsed.by_tag("button") if b.attrs.get("popovertarget")]
+        self.assertEqual(head.text, "Erika MusterUmbenennenPerson löschen")
+        opener = [
+            b for b in parsed.by_tag("button") if b.attrs.get("popovertarget") == "delete-person"
+        ]
         self.assertEqual(
             [(b.attrs, b.text) for b in opener],
             [
@@ -944,7 +980,7 @@ class PersonPageTest(unittest.TestCase):
         self.assertTrue(dialog.text.startswith("Person löschenLöscht die Person"))
         # The popover covers the page and catches every click outside its box, so none
         # reaches a button behind the scrim; the box holds the whole dialog.
-        (box,) = parsed.by_class("dialog-box")
+        _rename, box = parsed.by_class("dialog-box")
         self.assertEqual(box.text, dialog.text)
         rules = style_rules()
         cover = rules[".dialog:popover-open"]
@@ -1170,6 +1206,11 @@ def draft_forms(parsed: Parsed) -> list[str]:
 DRAFTS_FOLLOW = (
     "Entwürfe folgen den Regionen der Person von selbst. Gesendet wird erst, wenn du sie freigibst."
 )
+PROGRESS = "0 freigegeben0 gesendet0 Zustellung unklar oder abgelehnt"
+SENDING_OFF = (
+    "Versand aus Zum Senden den SMTP-Server im Tab „Konfiguration“ der App eintragen"
+    " und die App neu starten."
+)
 
 
 class DraftsSectionTest(unittest.TestCase):
@@ -1177,16 +1218,23 @@ class DraftsSectionTest(unittest.TestCase):
         """Covers R27: the panel has no button to create or discard drafts."""
         text, parsed = drafts_section(person_page())
 
-        self.assertEqual(text, f"Stand0 Regionen0 zutreffende Broker0 Entwürfe{DRAFTS_FOLLOW}")
+        self.assertEqual(
+            text,
+            f"Stand0 Regionen0 zutreffende Broker0 Entwürfe{PROGRESS}{DRAFTS_FOLLOW}{SENDING_OFF}",
+        )
         self.assertEqual(draft_forms(parsed), [])
         self.assertEqual(parsed.by_class("card-actions"), [])
         self.assertNotIn("create-drafts", list(Form))
         self.assertNotIn("discard-drafts", list(Form))
 
     def test_with_drafts_it_shows_their_count_and_no_form(self) -> None:
-        text, parsed = drafts_section(person_page(drafts=231))
+        text, parsed = drafts_section(person_page(review=review(drafts=231)))
 
-        self.assertEqual(text, f"Stand0 Regionen0 zutreffende Broker231 Entwürfe{DRAFTS_FOLLOW}")
+        self.assertEqual(
+            text,
+            f"Stand0 Regionen0 zutreffende Broker231 Entwürfe{PROGRESS}{DRAFTS_FOLLOW}"
+            f"{SENDING_OFF}",
+        )
         self.assertEqual(draft_forms(parsed), [])
 
     def test_nothing_to_draft_shows_why(self) -> None:
@@ -1201,12 +1249,13 @@ class DraftsSectionTest(unittest.TestCase):
         for reason, why in reasons.items():
             for drafts in (0, 3):
                 with self.subTest(reason=reason, drafts=drafts):
-                    page = person_page(drafts=drafts, nothing_to_draft=reason)
+                    page = person_page(review=review(drafts=drafts), nothing_to_draft=reason)
                     text, parsed = drafts_section(page)
 
                     self.assertEqual(
                         text,
-                        f"Stand0 Regionen0 zutreffende Broker{drafts} Entwürfe{DRAFTS_FOLLOW}{why}",
+                        f"Stand0 Regionen0 zutreffende Broker{drafts} Entwürfe{PROGRESS}"
+                        f"{DRAFTS_FOLLOW}{why}{SENDING_OFF}",
                     )
                     self.assertEqual(parsed.by_class("card-actions"), [])
                     (shown,) = [e for e in parsed.by_class("empty") if e.text == why]
@@ -1217,15 +1266,26 @@ class DraftsSectionTest(unittest.TestCase):
             PersonRegion(code="eu", listed=True, first_buildout=True),
             PersonRegion(code="brazil", listed=True, first_buildout=False),
         )
-        page = person_page(person=person(regions=regions), brokers=807, drafts=12)
+        page = person_page(
+            person=person(regions=regions),
+            brokers=807,
+            review=review(drafts=12, approved=3, sent=2, attention=(UNKNOWN,)),
+        )
         parsed = Parsed(page)
 
         stats = [(s.text, s.tag) for s in parsed.by_class("stat")]
         self.assertEqual(
             stats,
-            [("2 Regionen", "p"), ("807 zutreffende Broker", "p"), ("12 Entwürfe", "p")],
+            [
+                ("2 Regionen", "p"),
+                ("807 zutreffende Broker", "p"),
+                ("12 Entwürfe", "p"),
+                ("3 freigegeben", "p"),
+                ("2 gesendet", "p"),
+                ("1 Zustellung unklar oder abgelehnt", "p"),
+            ],
         )
-        self.assertEqual(texts(page, "h2")[1:], [DRAFTS_HEADING, "Kontaktdaten", "Regionen"])
+        self.assertEqual(texts(page, "h2")[2:], [DRAFTS_HEADING, "Kontaktdaten", "Regionen"])
         (columns,) = parsed.by_class("columns")
         self.assertEqual(columns.tag, "div")
 
@@ -1234,6 +1294,379 @@ class DraftsSectionTest(unittest.TestCase):
             "Löscht die Person mit allen Mail-Adressen, Telefonnummern, Postanschriften,"
             " Regionen und Antrags-Entwürfen.",
             Parsed(person_page()).text,
+        )
+
+
+PREVIEW = (
+    "To <broker name>,\n\nMy name is Erika Muster. You may hold personal data about me"
+    " under these email addresses:\n- erika@example.org\n"
+)
+GDPR = LawLetter(
+    key="gdpr",
+    name="GDPR Article 17 erasure",
+    preview=PREVIEW,
+    brokers=(
+        BrokerRow(key="b-acme", name="Acme <Data>", recipient="privacy@acme.example"),
+        BrokerRow(key="b-form", name="Formular GmbH", recipient=None),
+    ),
+    sendable=1,
+)
+CCPA = LawLetter(
+    key="ccpa",
+    name="CCPA",
+    preview="CCPA letter",
+    brokers=(BrokerRow(key="b-acme", name="Acme <Data>", recipient="privacy@acme.example"),),
+    sendable=0,
+)
+UNKNOWN = AttentionLetter(id=41, broker="Acme <Data>", state=LetterState.UNKNOWN, created_at=AT)
+REFUSED = AttentionLetter(
+    id=42,
+    broker="Formular GmbH",
+    state=LetterState.REFUSED,
+    created_at=AT + timedelta(days=1),
+)
+READY = review(
+    drafts=2,
+    laws=(GDPR,),
+    holds={Hold.NO_MAIL_CONTACT: 1},
+    letters=1,
+    days=1,
+    approvable=True,
+)
+
+
+def by_id(parsed: Parsed, element_id: str) -> list[_Element]:
+    return [e for e in parsed.elements if e.attrs.get("id") == element_id]
+
+
+def card(parsed: Parsed, heading: str) -> _Element:
+    (section,) = [e for e in parsed.by_tag("section") if e.text.startswith(heading)]
+    return section
+
+
+class LettersCardTest(unittest.TestCase):
+    """Covers R9, AE3: the letter of each law and the brokers it goes to, before approving."""
+
+    def test_each_law_shows_its_letter_and_its_brokers_folded(self) -> None:
+        page = person_page(review=review(drafts=3, laws=(CCPA, GDPR)), sending=True)
+        parsed = Parsed(page)
+
+        letters = card(parsed, "Briefe")
+        self.assertIn(
+            "So lautet der Brief je Gesetz an jeden Broker, mit Name und bestätigten"
+            " Mail-Adressen. Broker-Name und Aktenzeichen setzt die App beim Senden ein.",
+            letters.text,
+        )
+        folds = [e for e in parsed.by_tag("details") if "law" in e.attrs.get("class", "")]
+        self.assertEqual(len(folds), 2)
+        summaries = [e.text for e in parsed.by_tag("summary")]
+        self.assertIn("CCPA – 1 Broker", summaries)
+        self.assertIn("GDPR Article 17 erasure – 2 Broker", summaries)
+        self.assertEqual([e.text for e in parsed.by_class("letter")], ["CCPA letter", PREVIEW])
+        self.assertEqual({e.tag for e in parsed.by_class("letter")}, {"pre"})
+        rows = [e.text for e in parsed.by_class("broker")]
+        self.assertEqual(
+            rows,
+            [
+                "Acme <Data>privacy@acme.example",
+                "Acme <Data>privacy@acme.example",
+                "Formular GmbHnur per Formular",
+            ],
+        )
+        self.assertIn(b"Acme &lt;Data&gt;", page)
+        self.assertIn(b"To &lt;broker name&gt;,", page)
+
+    def test_every_fold_is_closed_until_the_owner_opens_it(self) -> None:
+        parsed = Parsed(person_page(review=READY, sending=True))
+
+        folds = [e for e in parsed.by_tag("details") if e.attrs.get("class") in ("law", "brokers")]
+        self.assertEqual(len(folds), 2)
+        for fold in folds:
+            self.assertNotIn("open", fold.attrs)
+
+    def test_without_open_requests_there_is_no_letters_card(self) -> None:
+        parsed = Parsed(person_page(review=review(drafts=0, approved=3)))
+
+        self.assertEqual(
+            texts(person_page(), "h2")[2:], [DRAFTS_HEADING, "Kontaktdaten", "Regionen"]
+        )
+        self.assertNotIn("Briefe", [e.text for e in parsed.by_tag("h2")])
+
+    def test_the_approval_button_appears_only_when_something_can_be_approved(self) -> None:
+        """Covers R8, R21: never without SMTP settings, never with nothing sendable."""
+        cases = {
+            "approvable": (READY, True, True),
+            "nothing to approve": (dataclasses.replace(READY, approvable=False), True, False),
+            "without SMTP settings": (READY, False, False),
+        }
+        for name, (shown, sending, offered) in cases.items():
+            with self.subTest(name):
+                parsed = Parsed(person_page(review=shown, sending=sending))
+                openers = [
+                    b
+                    for b in parsed.by_tag("button")
+                    if b.attrs.get("popovertarget") == "approve-all"
+                ]
+                self.assertEqual(len(openers), 2 if offered else 0)
+                self.assertEqual(len(parsed.forms_to("approve-all")), 1 if offered else 0)
+                self.assertIn("Formular GmbH", parsed.text)
+
+    def test_the_approval_dialog_shows_counts_reasons_and_the_estimate(self) -> None:
+        shown = dataclasses.replace(
+            READY,
+            laws=(GDPR, dataclasses.replace(CCPA, sendable=1)),
+            holds={Hold.NO_MAIL_CONTACT: 1, Hold.INTERVAL: 2},
+            letters=807,
+            days=9,
+        )
+        parsed = Parsed(person_page(review=shown, sending=True))
+
+        (cancel, opener) = [
+            b for b in parsed.by_tag("button") if b.attrs.get("popovertarget") == "approve-all"
+        ]
+        self.assertEqual(
+            (opener.attrs, opener.text),
+            (
+                {"class": "button", "type": "button", "popovertarget": "approve-all"},
+                "Freigeben…",
+            ),
+        )
+        (dialog,) = by_id(parsed, "approve-all")
+        self.assertEqual(
+            dialog.attrs,
+            {
+                "class": "dialog",
+                "id": "approve-all",
+                "popover": None,
+                "role": "dialog",
+                "aria-labelledby": "approve-all-heading",
+            },
+        )
+        text = dialog.text
+        self.assertTrue(text.startswith("Anträge freigeben"), text)
+        for line in (
+            "GDPR Article 17 erasure: 1 Entwurf",
+            "CCPA: 1 Entwurf",
+            "1 Entwurf: nur per Formular, keine Mail-Adresse",
+            "2 Entwürfe: Broker in den letzten 6 Monaten schon angeschrieben",
+            "807 Briefe, beim Tageslimit ≈ 9 Tage",
+        ):
+            self.assertIn(line, text)
+        form = parsed.form("approve-all")
+        self.assertEqual(
+            (form.value("csrf"), form.value("person"), form.value("digest")),
+            (TOKENS[Form.APPROVE_ALL], "7", DIGEST),
+        )
+        self.assertEqual(
+            form.field("confirm").attrs,
+            {
+                "id": "approve-all-confirm",
+                "type": "checkbox",
+                "name": "confirm",
+                "value": "yes",
+                "required": None,
+            },
+        )
+        cancel_button, submit = form.by_tag("button")
+        self.assertEqual(cancel_button.text, "Abbrechen")
+        self.assertEqual((submit.attrs, submit.text), ({"class": "button"}, "Jetzt freigeben"))
+
+    def test_an_approval_without_the_tick_shows_its_form_as_a_card_with_the_error(self) -> None:
+        refused = FormErrors(
+            form=Form.APPROVE_ALL,
+            person_id=7,
+            values={"person": "7", "digest": DIGEST},
+            errors={Field.CONFIRM: FieldError(problem=Problem.REQUIRED)},
+        )
+        parsed = Parsed(person_page(review=READY, sending=True, refill=refused))
+
+        (dialog,) = by_id(parsed, "approve-all")
+        self.assertEqual(dialog.attrs["class"], "card")
+        self.assertNotIn("popover", dialog.attrs)
+        form = parsed.form("approve-all")
+        self.assertEqual(form.field("confirm").attrs["aria-invalid"], "true")
+        (error,) = form.by_tag("p", id="approve-all-confirm-error")
+        self.assertEqual(error.text, "Bitte ausfüllen.")
+        self.assertEqual([b.text for b in form.by_tag("button")], ["Jetzt freigeben"])
+
+
+class ProgressTest(unittest.TestCase):
+    """Covers R11, R16: reasons, letters that need attention, withdrawing and the sending state."""
+
+    def test_reasons_a_draft_cannot_go_out_are_short_lines_in_the_status_card(self) -> None:
+        holds = {Hold.NO_CONFIRMED_ADDRESS: 1, Hold.NAME_NOT_USABLE: 3}
+        parsed = Parsed(person_page(review=review(drafts=4, holds=holds)))
+
+        (reasons,) = parsed.by_class("reasons")
+        self.assertEqual(
+            [li.text for li in parsed.by_tag("li") if li.text.startswith(("1 ", "3 "))],
+            [
+                "1 Entwurf: wartet auf eine bestätigte Mail-Adresse",
+                "3 Entwürfe: Der Name enthält Zeichen, die ein Brief nicht nennen kann;"
+                " bitte umbenennen",
+            ],
+        )
+        self.assertIn(reasons.text, card(parsed, "Stand").text)
+
+    def test_every_reason_has_its_text(self) -> None:
+        for hold in Hold:
+            with self.subTest(hold):
+                parsed = Parsed(person_page(review=review(drafts=1, holds={hold: 1})))
+                (reasons,) = parsed.by_class("reasons")
+                self.assertTrue(reasons.text.startswith("1 Entwurf: "))
+                self.assertGreater(len(reasons.text), len("1 Entwurf: "))
+
+    def test_letters_that_need_attention_list_broker_state_date_and_a_requeue_form(self) -> None:
+        shown = review(approved=2, attention=(UNKNOWN, REFUSED))
+        parsed = Parsed(person_page(review=shown, sending=True))
+
+        rows = parsed.by_class("letter-row")
+        self.assertEqual(
+            [row.text for row in rows],
+            [
+                "Acme <Data>kam vielleicht an17.12.2026, 10:15:03 UTC"
+                "Erneutes Senden kann einen zweiten Brief bringen.Erneut senden",
+                "Formular GmbHnicht zugestellt18.12.2026, 10:15:03 UTCErneut senden",
+            ],
+        )
+        for letter_id in ("41", "42"):
+            form = parsed.form("requeue-letter", letter=letter_id)
+            self.assertEqual(form.value("person"), "7")
+            self.assertEqual(form.value("csrf"), TOKENS[Form.REQUEUE])
+
+    def test_without_smtp_settings_a_letter_is_listed_but_not_offered_again(self) -> None:
+        """Covers R21: sending again needs the SMTP settings, as approving does."""
+        parsed = Parsed(person_page(review=review(attention=(REFUSED,)), sending=False))
+
+        (row,) = parsed.by_class("letter-row")
+        self.assertTrue(row.text.startswith("Formular GmbHnicht zugestellt"))
+        self.assertEqual(parsed.forms_to("requeue-letter"), [])
+
+    def test_withdrawing_is_offered_while_something_is_approved(self) -> None:
+        for approved, offered in ((0, False), (3, True)):
+            with self.subTest(approved=approved):
+                parsed = Parsed(person_page(review=review(approved=approved)))
+                forms = parsed.forms_to("withdraw-approval")
+                self.assertEqual(len(forms), int(offered))
+        form = Parsed(person_page(review=review(approved=3))).form("withdraw-approval")
+        self.assertEqual(form.value("person"), "7")
+        (button,) = form.by_tag("button")
+        self.assertEqual(
+            (button.attrs, button.text), ({"class": "button secondary"}, "Freigabe zurücknehmen")
+        )
+
+    def test_the_sending_line_says_off_ready_or_paused_until_when_and_why(self) -> None:
+        until = AT + timedelta(hours=24)
+        cases = {
+            "off": (False, None, SENDING_OFF, "badge"),
+            "ready": (True, None, "Versand bereit", "badge ok"),
+            "paused": (
+                True,
+                Pause(until=until, reason=PauseReason.QUOTA),
+                "Versand pausiert bis 18.12.2026, 10:15:03 UTC:"
+                " Der Mailserver meldet sein Tageslimit erreicht.",
+                "badge warn",
+            ),
+        }
+        for name, (sending, pause, text, badge) in cases.items():
+            with self.subTest(name):
+                parsed = Parsed(person_page(sending=sending, pause=pause))
+                line, *_ = parsed.by_class("sending")
+                self.assertEqual((line.tag, line.text), ("p", text))
+                self.assertIn(line.text, card(parsed, "Stand").text)
+                first = parsed.elements[parsed.elements.index(line) + 1]
+                self.assertEqual((first.tag, first.attrs["class"]), ("span", badge))
+
+    def test_every_pause_reason_has_its_text(self) -> None:
+        for reason in PauseReason:
+            with self.subTest(reason):
+                pause = Pause(until=AT, reason=reason)
+                parsed = Parsed(person_page(sending=True, pause=pause))
+                line, beside_addresses = parsed.by_class("sending")
+                self.assertEqual(beside_addresses.text, line.text)
+                self.assertRegex(line.text, r"UTC: Der Mailserver .+\.$")
+
+    def test_a_pause_shows_beside_the_addresses_too(self) -> None:
+        pause = Pause(until=AT, reason=PauseReason.SPAM)
+        paused = Parsed(person_page(sending=True, pause=pause))
+        ready = Parsed(person_page(sending=True))
+
+        self.assertIn("Versand pausiert", card(paused, "Kontaktdaten").text)
+        self.assertNotIn("Versand", card(ready, "Kontaktdaten").text)
+
+
+class RenameTest(unittest.TestCase):
+    """Covers R29, AE10: a rename dialog beside the delete button."""
+
+    def test_rename_opens_as_a_dialog_from_a_button_beside_delete(self) -> None:
+        parsed = Parsed(person_page())
+
+        (head,) = parsed.by_class("page-head")
+        self.assertEqual(head.text, "Erika MusterUmbenennenPerson löschen")
+        (dialog,) = by_id(parsed, "rename-person")
+        self.assertEqual(
+            dialog.attrs,
+            {
+                "class": "dialog",
+                "id": "rename-person",
+                "popover": None,
+                "role": "dialog",
+                "aria-labelledby": "rename-person-heading",
+            },
+        )
+        self.assertNotIn("open", dialog.attrs)
+        self.assertTrue(dialog.text.startswith("Person umbenennenEin Brief nennt die Person"))
+        form = parsed.form("rename-person")
+        self.assertEqual(
+            (form.value("person"), form.value("csrf")), ("7", TOKENS[Form.RENAME_PERSON])
+        )
+        self.assertEqual(form.field("name").attrs["value"], "Erika Muster")
+        self.assertEqual([b.text for b in form.by_tag("button")], ["Abbrechen", "Speichern"])
+
+    def test_a_refused_name_shows_the_form_as_a_card_with_the_posted_name_and_error(self) -> None:
+        refused = FormErrors(
+            form=Form.RENAME_PERSON,
+            person_id=7,
+            values={"person": "7", "name": "Erika <2>"},
+            errors={Field.NAME: FieldError(problem=Problem.NAME_NOT_USABLE)},
+        )
+        page = person_page(refill=refused)
+        parsed = Parsed(page)
+
+        (dialog,) = by_id(parsed, "rename-person")
+        self.assertEqual(dialog.attrs["class"], "card")
+        form = parsed.form("rename-person")
+        self.assertEqual(form.field("name").attrs["value"], "Erika <2>")
+        self.assertIn(b'value="Erika &lt;2&gt;"', page)
+        (error,) = form.by_tag("p", id="rename-person-name-error")
+        self.assertEqual(
+            error.text,
+            "Nur Buchstaben, Leerzeichen, Bindestriche, Apostrophe und Punkte;"
+            " so kann ein Brief den Namen nennen.",
+        )
+        self.assertEqual([b.text for b in form.by_tag("button")], ["Speichern"])
+
+    def test_the_add_form_words_the_name_rule_too(self) -> None:
+        refused = FormErrors(
+            form=Form.ADD_PERSON,
+            person_id=None,
+            values={"name": "Erika 2", "email": "e@example.org"},
+            errors={Field.NAME: FieldError(problem=Problem.NAME_NOT_USABLE)},
+        )
+        parsed = Parsed(overview(refill=refused))
+
+        (error,) = [e for e in parsed.by_class("field-error")]
+        self.assertTrue(error.text.startswith("Nur Buchstaben, Leerzeichen"))
+
+    def test_the_delete_dialog_names_the_sent_letters_and_what_replies_do(self) -> None:
+        none_sent = Parsed(person_page())
+        sent = Parsed(person_page(review=review(sent=3, sent_letters=2)))
+
+        self.assertNotIn("Briefe gesendet", by_id(none_sent, "delete-person")[0].text)
+        self.assertIn(
+            "Bisher 2 Briefe gesendet. Antworten, die danach eintreffen, ordnet die App"
+            " der Person nicht mehr zu.",
+            by_id(sent, "delete-person")[0].text,
         )
 
 
@@ -1246,6 +1679,24 @@ class MailboxPageTest(unittest.TestCase):
                     "Status und Test nutzen die Einstellungen vom letzten Start der App.",
                     parsed.text,
                 )
+
+    def test_the_sending_state_shows_in_the_setup_card(self) -> None:
+        """Covers R16: the same line as on a person's page."""
+        pause = Pause(until=AT, reason=PauseReason.RATE_LIMITED)
+        cases = {
+            "ready": ({}, "Versand bereit"),
+            "paused": (
+                {"pause": pause},
+                "Versand pausiert bis 17.12.2026, 10:15:03 UTC: Der Mailserver bremst den Versand.",
+            ),
+            "off": ({"sending": False}, SENDING_OFF),
+        }
+        for name, (changes, text) in cases.items():
+            with self.subTest(name):
+                parsed = Parsed(mailbox_page(**changes))
+                (line,) = parsed.by_class("sending")
+                self.assertEqual(line.text, text)
+                self.assertIn(text, card(parsed, "Einrichtung").text)
 
     def test_configured_mailbox_shows_server_and_port_only(self) -> None:
         page = mailbox_page()
@@ -1285,7 +1736,7 @@ class MailboxPageTest(unittest.TestCase):
         self.assertIn(b"<dd>&lt;b&gt;imap&lt;/b&gt;.example.org</dd>", page)
 
     def test_without_mailbox_it_lists_the_setup_steps_and_offers_no_test(self) -> None:
-        parsed = Parsed(mailbox_page(mailbox=None))
+        parsed = Parsed(mailbox_page(mailbox=None, sending=False))
 
         (state,) = parsed.by_class("state")
         self.assertEqual(
@@ -1437,7 +1888,7 @@ def every_page() -> dict[str, bytes]:
         "person without places": person_page(
             places=(), nothing_to_draft=NothingToDraft.NO_BROKER_LIST
         ),
-        "person with drafts": person_page(drafts=12, notice=Notice.ADDED),
+        "person with drafts": person_page(review=review(drafts=12), notice=Notice.ADDED),
         "person with codes": person_page(
             person=person(identities=(ERIKA_MAIL, CodeItemTest.SECOND, CodeItemTest.FORMER)),
             sending=True,
@@ -1452,8 +1903,40 @@ def every_page() -> dict[str, bytes]:
             notice=Notice.CODE_QUEUED,
         ),
         "person with a code to ask for": person_page(sending=True, notice=Notice.CONFIRMED),
+        "person with letters to approve": person_page(
+            review=dataclasses.replace(
+                READY,
+                laws=(GDPR, CCPA),
+                approved=2,
+                sent=1,
+                sent_letters=1,
+                attention=(UNKNOWN, REFUSED),
+            ),
+            sending=True,
+            pause=Pause(until=AT, reason=PauseReason.RATE_LIMITED),
+            notice=Notice.APPROVED,
+        ),
+        "person with refused approval and rename": person_page(
+            review=READY,
+            sending=True,
+            refill=FormErrors(
+                form=Form.APPROVE_ALL,
+                person_id=7,
+                values={"person": "7", "digest": DIGEST},
+                errors={Field.CONFIRM: FieldError(problem=Problem.REQUIRED)},
+            ),
+            banner=Banner.DATA_CHANGED,
+        ),
+        "person with a refused rename": person_page(
+            refill=FormErrors(
+                form=Form.RENAME_PERSON,
+                person_id=7,
+                values={"person": "7", "name": "Erika 2"},
+                errors={Field.NAME: FieldError(problem=Problem.NAME_NOT_USABLE)},
+            ),
+        ),
         "person with drafts outside the first build-out": person_page(
-            drafts=2, nothing_to_draft=NothingToDraft.OUTSIDE_FIRST_BUILDOUT
+            review=review(drafts=2), nothing_to_draft=NothingToDraft.OUTSIDE_FIRST_BUILDOUT
         ),
         "person without region": person_page(
             nothing_to_draft=NothingToDraft.NO_REGION, notice=Notice.REMOVED
@@ -1463,7 +1946,8 @@ def every_page() -> dict[str, bytes]:
             last=LastCheck(outcome=Ok(roles=()), at=AT), notice=Notice.COOLING
         ),
         "mailbox blocked": mailbox_page(last=blocked, notice=Notice.BLOCKED),
-        "mailbox not configured": mailbox_page(mailbox=None),
+        "mailbox not configured": mailbox_page(mailbox=None, sending=False),
+        "mailbox paused": mailbox_page(pause=Pause(until=AT, reason=PauseReason.SPAM)),
         "mailbox untested": mailbox_page(),
     }
     return pages
@@ -1471,7 +1955,7 @@ def every_page() -> dict[str, bytes]:
 
 HTML_TAGS = frozenset(
     "html head meta title link body header nav main a h1 h2 p section ul ol li form input"
-    " button div label span fieldset legend dl dt dd details summary strong".split()
+    " button div label span fieldset legend dl dt dd details summary strong pre".split()
 )
 """Every tag the panel writes, lowercase as the pages write them."""
 
@@ -1775,7 +2259,7 @@ class OutlineTest(unittest.TestCase):
             ),
             places=PLACES[2:3],
             banner=Banner.BUSY,
-            drafts=4,
+            review=review(drafts=4),
             nothing_to_draft=NothingToDraft.OUTSIDE_FIRST_BUILDOUT,
         )
         add_identity = ["details.add", "summary", *ADD_IDENTITY]
@@ -1786,8 +2270,21 @@ class OutlineTest(unittest.TestCase):
                 "a.back",
                 "div.page-head",
                 "h1",
+                "div.head-actions",
+                "button.button.secondary",
                 "button.button.danger",
                 "p.banner",
+                "div.dialog",
+                "div.dialog-box",
+                "h2",
+                "p",
+                "form",
+                "input",
+                "input",
+                *FIELD,
+                "div.dialog-actions",
+                "button.button.secondary",
+                "button.button",
                 "div.dialog",
                 "div.dialog-box",
                 "h2",
@@ -1805,9 +2302,11 @@ class OutlineTest(unittest.TestCase):
                 "section.card",
                 "h2",
                 "div.stats",
-                *stat * 3,
+                *stat * 6,
                 "p.hint",
                 "p.empty",
+                "p.sending",
+                "span.badge",
                 "div.columns",
                 "section.card",
                 "h2",
@@ -1879,13 +2378,15 @@ class OutlineTest(unittest.TestCase):
                 "p.notice",
                 *setup,
                 *["dl", "dt", "dd", "dt", "dd"],
+                "p.sending",
+                "span.badge.ok",
                 "p.hint",
                 *test,
                 *["p", "p.result.failed", "p.blocked", "p.hint"],
             ],
         )
         self.assertEqual(
-            outline(mailbox_page(mailbox=None)),
+            outline(mailbox_page(mailbox=None, sending=False)),
             [
                 *intro,
                 "section.card",
@@ -1894,6 +2395,8 @@ class OutlineTest(unittest.TestCase):
                 "span.badge.warn.state",
                 "ol.steps",
                 *["li"] * 4,
+                "p.sending",
+                "span.badge",
                 "p.hint",
                 *test,
                 "p.empty",

@@ -14,7 +14,8 @@ from databroker_shield.imap_client import MailboxFailure
 from databroker_shield.mailbox_check import CheckOutcome, Failed, Ok, Unexpected
 from databroker_shield.matching import FolderRole
 from databroker_shield.people import IdentityKind, IdentityStatus, PostalAddress
-from databroker_shield.requests import NothingToDraft
+from databroker_shield.requests import LetterState, NothingToDraft
+from databroker_shield.sending import Hold, PauseReason
 from databroker_shield.ui_forms import Problem
 
 
@@ -32,6 +33,11 @@ class Notice(StrEnum):
     BLOCKED = "blocked"
     CODE_QUEUED = "code-queued"
     CONFIRMED = "confirmed"
+    APPROVED = "approved"
+    APPROVAL_UNCHANGED = "approval-unchanged"
+    WITHDRAWN = "withdrawn"
+    WITHDRAWN_IN_TRANSIT = "withdrawn-in-transit"
+    REQUEUED = "requeued"
 
 
 class Banner(StrEnum):
@@ -45,6 +51,7 @@ class Banner(StrEnum):
     CODE_WRONG = "code-wrong"
     CODE_EXPIRED = "code-expired"
     NO_CODE = "no-code"
+    DATA_CHANGED = "data-changed"
 
 
 class FixedPage(Enum):
@@ -108,6 +115,14 @@ NOTICES: Mapping[Notice, str] = {
     Notice.BLOCKED: "Kein weiterer Test bis zum Neustart der App.",
     Notice.CODE_QUEUED: "Der Code wird gleich an die Adresse gesendet. Er gilt 24 Stunden.",
     Notice.CONFIRMED: "Adresse bestätigt; sie ist jetzt geschützt.",
+    Notice.APPROVED: "Freigegeben. Die Briefe gehen nach und nach unter dem Tageslimit hinaus.",
+    Notice.APPROVAL_UNCHANGED: "Es war schon alles freigegeben; nichts geändert.",
+    Notice.WITHDRAWN: "Freigabe zurückgenommen; die Anträge sind wieder Entwürfe.",
+    Notice.WITHDRAWN_IN_TRANSIT: (
+        "Freigabe zurückgenommen. Ein Brief wird gerade an den Mailserver übergeben;"
+        " seine Anträge bleiben freigegeben."
+    ),
+    Notice.REQUEUED: "Der Brief wird erneut gesendet.",
 }
 
 BANNERS: Mapping[Banner, str] = {
@@ -128,6 +143,9 @@ BANNERS: Mapping[Banner, str] = {
     Banner.CODE_WRONG: "Der Code stimmt nicht. Nach fünf falschen Eingaben verfällt er.",
     Banner.CODE_EXPIRED: "Der Code ist abgelaufen. Lass dir einen neuen senden.",
     Banner.NO_CODE: "Für diese Adresse gilt gerade kein Code. Lass dir einen neuen senden.",
+    Banner.DATA_CHANGED: (
+        "Die Daten haben sich geändert, bitte erneut prüfen. Nichts wurde freigegeben."
+    ),
 }
 
 # Overview
@@ -219,6 +237,9 @@ STATUS_HEADING = "Stand"
 STAT_REGIONS = "Regionen"
 STAT_BROKERS = "zutreffende Broker"
 STAT_DRAFTS = "Entwürfe"
+STAT_APPROVED = "freigegeben"
+STAT_SENT = "gesendet"
+STAT_ATTENTION = "Zustellung unklar oder abgelehnt"
 DRAFTS_FOLLOW_REGIONS = (
     "Entwürfe folgen den Regionen der Person von selbst. Gesendet wird erst, wenn du sie freigibst."
 )
@@ -230,6 +251,92 @@ NOTHING_TO_DRAFT: Mapping[NothingToDraft, str] = {
 }
 """Why the person gets no draft now; shown below the counts."""
 
+HOLDS: Mapping[Hold, str] = {
+    Hold.NO_OWNER: "gehört keinem Home-Assistant-Nutzer",
+    Hold.NO_CONFIRMED_ADDRESS: "wartet auf eine bestätigte Mail-Adresse",
+    Hold.NAME_NOT_USABLE: (
+        "Der Name enthält Zeichen, die ein Brief nicht nennen kann; bitte umbenennen"
+    ),
+    Hold.NO_LONGER_APPLIES: "Broker gilt nicht mehr für die Regionen",
+    Hold.NO_MAIL_CONTACT: "nur per Formular, keine Mail-Adresse",
+    Hold.INTERVAL: "Broker in den letzten 6 Monaten schon angeschrieben",
+}
+"""Why a draft may not go out, as R10 checks it."""
+
+
+def drafts_count(count: int) -> str:
+    return "1 Entwurf" if count == 1 else f"{count} Entwürfe"
+
+
+def letters_count(count: int) -> str:
+    return "1 Brief" if count == 1 else f"{count} Briefe"
+
+
+def held(hold: Hold, count: int) -> str:
+    return f"{drafts_count(count)}: {HOLDS[hold]}"
+
+
+SENDING_OFF = "Versand aus"
+SENDING_OFF_TEXT = (
+    "Zum Senden den SMTP-Server im Tab „Konfiguration“ der App eintragen und die App neu starten."
+)
+SENDING_READY = "Versand bereit"
+SENDING_PAUSED = "Versand pausiert"
+PAUSE_REASONS: Mapping[PauseReason, str] = {
+    PauseReason.QUOTA: "Der Mailserver meldet sein Tageslimit erreicht",
+    PauseReason.RATE_LIMITED: "Der Mailserver bremst den Versand",
+    PauseReason.SPAM: "Der Mailserver hält die Mails für Spam",
+}
+
+
+def paused_until(until: datetime, reason: PauseReason) -> str:
+    return f"bis {moment(until)}: {PAUSE_REASONS[reason]}."
+
+
+ATTENTION_STATES: Mapping[LetterState, str] = {
+    LetterState.UNKNOWN: "kam vielleicht an",
+    LetterState.REFUSED: "nicht zugestellt",
+}
+DUPLICATE_HINT = "Erneutes Senden kann einen zweiten Brief bringen."
+REQUEUE_BUTTON = "Erneut senden"
+WITHDRAW_BUTTON = "Freigabe zurücknehmen"
+
+LETTERS_HEADING = "Briefe"
+LETTERS_EXPLAINED = (
+    "So lautet der Brief je Gesetz an jeden Broker, mit Name und bestätigten Mail-Adressen."
+    " Broker-Name und Aktenzeichen setzt die App beim Senden ein."
+)
+RECIPIENTS = "Broker und ihre Adressen"
+FORM_ONLY = "nur per Formular"
+
+
+def law_summary(name: str, brokers: int) -> str:
+    return f"{name} – {brokers} Broker"
+
+
+APPROVE_BUTTON = "Freigeben…"
+APPROVE_HEADING = "Anträge freigeben"
+APPROVE_TEXT = (
+    "Die App sendet jedem Broker einen Brief vom Arbeits-Postfach, nach und nach unter dem"
+    " Tageslimit. Entwürfe, die später entstehen, warten auf die nächste Freigabe."
+)
+APPROVE_CONFIRM = "Ja, diese Anträge im Namen der Person senden"
+APPROVE_NOW = "Jetzt freigeben"
+
+
+def law_drafts(name: str, count: int) -> str:
+    return f"{name}: {drafts_count(count)}"
+
+
+def estimate(letters: int, days: int) -> str:
+    return f"{letters_count(letters)}, beim Tageslimit ≈ {days} Tage"
+
+
+RENAME_BUTTON = "Umbenennen"
+RENAME_HEADING = "Person umbenennen"
+RENAME_TEXT = "Ein Brief nennt die Person mit diesem Namen."
+SAVE_BUTTON = "Speichern"
+
 
 DELETE_PERSON_HEADING = "Person löschen"
 DELETE_PERSON_TEXT = (
@@ -238,6 +345,16 @@ DELETE_PERSON_TEXT = (
 )
 DELETE_PERSON_CONFIRM = "Ja, diese Person endgültig löschen"
 DELETE_PERSON_BUTTON = "Person löschen"
+
+
+def delete_letters(count: int) -> str:
+    """What deleting does to the person's letters; shown once any was sent."""
+    return (
+        f"Bisher {letters_count(count)} gesendet. Antworten, die danach eintreffen, ordnet die App"
+        " der Person nicht mehr zu."
+    )
+
+
 CANCEL_BUTTON = "Abbrechen"
 
 PROBLEMS: Mapping[Problem, str] = {
@@ -246,6 +363,10 @@ PROBLEMS: Mapping[Problem, str] = {
     Problem.INVALID: "Ungültige Eingabe.",
     Problem.NOT_LISTED: "Diese Region steht nicht zur Wahl.",
     Problem.NOT_A_CODE: "Bitte die sechs Ziffern aus der Mail eingeben.",
+    Problem.NAME_NOT_USABLE: (
+        "Nur Buchstaben, Leerzeichen, Bindestriche, Apostrophe und Punkte;"
+        " so kann ein Brief den Namen nennen."
+    ),
 }
 
 

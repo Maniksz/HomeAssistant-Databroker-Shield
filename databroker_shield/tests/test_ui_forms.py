@@ -12,6 +12,7 @@ from databroker_shield.ui_forms import (
     AddIdentity,
     AddPerson,
     AddRegion,
+    ApproveAll,
     BadForm,
     ConfirmCode,
     DeleteIdentity,
@@ -22,8 +23,11 @@ from databroker_shield.ui_forms import (
     FormErrors,
     Problem,
     RemoveRegion,
+    RenamePerson,
     RequestCode,
+    Requeue,
     SetIdentityStatus,
+    WithdrawApproval,
 )
 
 
@@ -191,6 +195,25 @@ class AddPersonTest(unittest.TestCase):
             "a" * 120,
         )
         result = parse(Form.ADD_PERSON, name="a" * 121, email="a@example.org")
+        self.assertEqual(result.errors, {Field.NAME: field_error(Problem.TOO_LONG)})
+
+    def test_a_name_a_letter_cannot_use_is_a_field_error_of_its_own(self) -> None:
+        """Covers R29 and AE10: digits, brackets or an @ in the name are refused."""
+        for name in ("Erika 2", "Erika (alt)", "<b>Ruf an</b>", "erika@example.org"):
+            with self.subTest(name):
+                self.assertEqual(
+                    parse(Form.ADD_PERSON, name=name, email="a@example.org"),
+                    FormErrors(
+                        form=Form.ADD_PERSON,
+                        person_id=None,
+                        values={"name": name, "email": "a@example.org"},
+                        errors={Field.NAME: field_error(Problem.NAME_NOT_USABLE)},
+                    ),
+                )
+
+    def test_a_name_too_long_is_refused_for_its_length_alone(self) -> None:
+        result = parse(Form.ADD_PERSON, name="1" * 121, email="a@example.org")
+
         self.assertEqual(result.errors, {Field.NAME: field_error(Problem.TOO_LONG)})
 
     def test_unknown_fields_are_ignored(self) -> None:
@@ -471,6 +494,83 @@ class DeletePersonTest(unittest.TestCase):
                 )
 
 
+class RenamePersonTest(unittest.TestCase):
+    def test_a_usable_name_yields_the_command_trimmed(self) -> None:
+        self.assertEqual(
+            parse(Form.RENAME_PERSON, person="3", name=" Erika Muster "),
+            RenamePerson(person_id=3, name="Erika Muster"),
+        )
+
+    def test_the_name_follows_the_rule_of_the_add_form(self) -> None:
+        """Covers R29 and AE10."""
+        cases = {
+            "Erika 2": Problem.NAME_NOT_USABLE,
+            " ": Problem.REQUIRED,
+            "a" * 121: Problem.TOO_LONG,
+        }
+        for name, problem in cases.items():
+            with self.subTest(name):
+                self.assertEqual(
+                    parse(Form.RENAME_PERSON, person="3", name=name),
+                    FormErrors(
+                        form=Form.RENAME_PERSON,
+                        person_id=3,
+                        values={"person": "3", "name": name},
+                        errors={Field.NAME: field_error(problem)},
+                    ),
+                )
+
+    def test_without_a_person_it_is_a_bad_form(self) -> None:
+        with self.assertRaises(BadForm):
+            parse(Form.RENAME_PERSON, name="Erika Muster")
+
+
+DIGEST = "0123456789abcdef" * 4
+
+
+class ApprovalFormTest(unittest.TestCase):
+    """Covers R8, R11: approving needs the tick and the digest of the page shown."""
+
+    def test_a_ticked_approval_carries_person_and_digest(self) -> None:
+        self.assertEqual(
+            parse(Form.APPROVE_ALL, person="3", digest=DIGEST, confirm="yes"),
+            ApproveAll(person_id=3, digest=DIGEST),
+        )
+
+    def test_an_approval_without_the_tick_is_a_field_error(self) -> None:
+        for fields in ({}, {"confirm": ""}):
+            with self.subTest(fields):
+                self.assertEqual(
+                    parse(Form.APPROVE_ALL, person="3", digest=DIGEST, **fields),
+                    FormErrors(
+                        form=Form.APPROVE_ALL,
+                        person_id=3,
+                        values={"person": "3", "digest": DIGEST, **fields},
+                        errors={Field.CONFIRM: field_error(Problem.REQUIRED)},
+                    ),
+                )
+
+    def test_a_missing_or_malformed_digest_is_a_bad_form(self) -> None:
+        for digest in (None, "", DIGEST[:-1], DIGEST.upper(), DIGEST + "0", "g" * 64):
+            fields = {} if digest is None else {"digest": digest}
+            with self.subTest(digest), self.assertRaises(BadForm) as caught:
+                parse(Form.APPROVE_ALL, person="3", confirm="yes", **fields)
+            self.assertEqual(str(caught.exception), "form field digest is missing or malformed")
+
+    def test_withdraw_carries_the_person(self) -> None:
+        self.assertEqual(parse(Form.WITHDRAW_APPROVAL, person="3"), WithdrawApproval(person_id=3))
+        with self.assertRaises(BadForm):
+            parse(Form.WITHDRAW_APPROVAL)
+
+    def test_requeue_carries_person_and_letter(self) -> None:
+        self.assertEqual(
+            parse(Form.REQUEUE, person="3", letter="41"), Requeue(person_id=3, letter_id=41)
+        )
+        for fields in ({"person": "3"}, {"person": "3", "letter": "041"}, {"letter": "41"}):
+            with self.subTest(fields), self.assertRaises(BadForm):
+                parse(Form.REQUEUE, **fields)
+
+
 class CodeFormTest(unittest.TestCase):
     """Covers R1, R2: asking for a code and entering it name one address."""
 
@@ -544,6 +644,10 @@ class FormPathTest(unittest.TestCase):
             "mailbox-test": Form.MAILBOX_TEST,
             "request-code": Form.REQUEST_CODE,
             "confirm-code": Form.CONFIRM_CODE,
+            "rename-person": Form.RENAME_PERSON,
+            "approve-all": Form.APPROVE_ALL,
+            "withdraw-approval": Form.WITHDRAW_APPROVAL,
+            "requeue-letter": Form.REQUEUE,
         }
         self.assertEqual(len(paths), len(Form))
         for path, form in paths.items():

@@ -22,6 +22,7 @@ from databroker_shield.letters import (
     broker_sha,
     code_message,
     data_subject,
+    law_part,
     letter_message,
     new_message_id,
     new_reference,
@@ -36,6 +37,7 @@ from databroker_shield.people import (
     PostalAddress,
     StoredIdentity,
 )
+from databroker_shield.sync import StoredRecord
 from databroker_shield.upstream import Law, RecordKind
 from tests.upstream_fixture import UPSTREAM
 
@@ -342,6 +344,25 @@ class LetterTest(unittest.TestCase):
             "Kind regards,\n"
             "Erika Muster\n",
         )
+
+
+class LawPartTest(unittest.TestCase):
+    def test_a_stored_law_record_gives_the_part_its_letter_section_needs(self) -> None:
+        """Approval and the sender build the part alike, so their hashes agree (KTD2)."""
+        records = {
+            key: StoredRecord(fields=record.fields(), removed=False)
+            for key, record in _TABLE.items()
+        }
+
+        self.assertEqual(law_part(records, "gdpr"), GDPR)
+        self.assertEqual(law_part(records, "ccpa"), CCPA)
+
+    def test_a_law_upstream_no_longer_lists_still_gives_its_part(self) -> None:
+        """An approved request outlives its law's removal until the sender returns it."""
+        key = (RecordKind.LAW, "gdpr")
+        records = {key: StoredRecord(fields=_TABLE[key].fields(), removed=True)}
+
+        self.assertEqual(law_part(records, "gdpr"), GDPR)
 
 
 class WireTest(unittest.TestCase):

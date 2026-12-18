@@ -1,7 +1,8 @@
 """The panel's HTTP shell behind Home Assistant Ingress.
 
 Thin I/O around the pure core: ``ui_forms`` parses a submission, the owned
-functions of ``people`` and ``requests`` read and write, ``ui_pages`` renders.
+functions of ``people``, ``confirmation`` and ``approval`` read and write,
+``ui_pages`` renders.
 After each person-scoped write the person's drafts are derived again. Each
 submission carried out calls ``on_change`` once. A connection
 from any peer but the trusted one is closed before a handler thread starts
@@ -28,7 +29,8 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import BinaryIO, TextIO
 
-from databroker_shield import confirmation, people, requests, ui_pages
+from databroker_shield import approval, confirmation, people, requests, ui_pages
+from databroker_shield.approval import Approval
 from databroker_shield.confirmation import CodeRefused, Entry, Refusal
 from databroker_shield.imap_client import Factory
 from databroker_shield.mailbox_check import (
@@ -48,6 +50,7 @@ from databroker_shield.ui_forms import (
     AddIdentity,
     AddPerson,
     AddRegion,
+    ApproveAll,
     BadForm,
     Command,
     ConfirmCode,
@@ -59,8 +62,11 @@ from databroker_shield.ui_forms import (
     FormErrors,
     Problem,
     RemoveRegion,
+    RenamePerson,
     RequestCode,
+    Requeue,
     SetIdentityStatus,
+    WithdrawApproval,
     check_token,
     decode_body,
     form_for_path,
@@ -107,7 +113,7 @@ _CODE_BANNERS: Mapping[Refusal | Entry, Banner] = {
 
 
 class _NotDone(Exception):
-    """A code command that was refused; the page says why with its banner."""
+    """A code or approval command that was refused; the page says why with its banner."""
 
     def __init__(self, banner: Banner) -> None:
         super().__init__(banner.value)
@@ -129,7 +135,7 @@ class Panel:
     """The mailbox settings the app started with; the options file is never read again."""
     imap_factory: Factory
     smtp: SmtpSettings | None
-    """The sending settings the app started with; without them no code is offered or queued."""
+    """The sending settings the app started with; without them nothing is offered to send."""
     key: bytes
     """The per-process CSRF key."""
     code_key: bytes
@@ -247,10 +253,14 @@ class _Handler(BaseHTTPRequestHandler):
             case "/style.css":
                 return Answer(status=HTTPStatus.OK, body=_STYLE, content_type=_CSS)
             case "/mailbox":
+                with closing(panel.open_database()) as conn:
+                    pause = approval.active_pause(conn, panel.clock())
                 view = MailboxView(
                     tokens=form_tokens(panel.key, user),
                     mailbox=panel.mailbox,
                     last=self.server.check.last(),
+                    sending=panel.smtp is not None,
+                    pause=pause,
                     notice=notice,
                 )
                 return Answer(status=HTTPStatus.OK, body=ui_pages.mailbox_page(view))
@@ -379,15 +389,8 @@ def _execute(
         case AddPerson(name=name, email=email):
             person_id = people.add_owned_person(conn, user, name, email, now=now)
             return _person_url(person_id, Notice.ADDED), person_id
-        case AddIdentity(person_id=person_id, value=value, status=status):
-            created = people.add_owned_identity(conn, user, person_id, value, status, now=now)
-            return _person_url(person_id, _added(created)), person_id
-        case SetIdentityStatus(person_id=person_id, identity_id=identity_id, status=status):
-            people.set_owned_identity_status(conn, user, identity_id, status)
-            return _person_url(person_id, Notice.SAVED), person_id
-        case DeleteIdentity(person_id=person_id, identity_id=identity_id):
-            people.delete_owned_identity(conn, user, identity_id)
-            return _person_url(person_id, Notice.DELETED), person_id
+        case AddIdentity() | SetIdentityStatus() | DeleteIdentity():
+            return _execute_identity(conn, user, command, now)
         case AddRegion(person_id=person_id, region=region):
             created = people.add_owned_region(conn, user, person_id, region, now=now)
             return _person_url(person_id, _added(created)), person_id
@@ -397,8 +400,32 @@ def _execute(
         case DeletePerson(person_id=person_id):
             people.delete_owned_person(conn, user, person_id)
             return f"./?done={Notice.DELETED}", None
+        case RenamePerson(person_id=person_id, name=name):
+            people.rename_owned_person(conn, user, person_id, name)
+            return _person_url(person_id, Notice.SAVED), person_id
         case RequestCode() | ConfirmCode():
             return _execute_code(conn, panel, user, command, now)
+        case ApproveAll() | WithdrawApproval() | Requeue():
+            return _execute_approval(conn, panel, user, command, now)
+
+
+def _execute_identity(
+    conn: sqlite3.Connection,
+    user: HaUser,
+    command: AddIdentity | SetIdentityStatus | DeleteIdentity,
+    now: datetime,
+) -> tuple[str, int | None]:
+    """Add an identity, change its status or delete it."""
+    match command:
+        case AddIdentity(person_id=person_id, value=value, status=status):
+            created = people.add_owned_identity(conn, user, person_id, value, status, now=now)
+            return _person_url(person_id, _added(created)), person_id
+        case SetIdentityStatus(person_id=person_id, identity_id=identity_id, status=status):
+            people.set_owned_identity_status(conn, user, identity_id, status)
+            return _person_url(person_id, Notice.SAVED), person_id
+        case DeleteIdentity(person_id=person_id, identity_id=identity_id):
+            people.delete_owned_identity(conn, user, identity_id)
+            return _person_url(person_id, Notice.DELETED), person_id
 
 
 def _execute_code(
@@ -422,16 +449,51 @@ def _execute_code(
             return _person_url(person_id, Notice.CONFIRMED), person_id
 
 
+def _execute_approval(
+    conn: sqlite3.Connection,
+    panel: Panel,
+    user: HaUser,
+    command: ApproveAll | WithdrawApproval | Requeue,
+    now: datetime,
+) -> tuple[str, int | None]:
+    """Approve, withdraw or send a letter again; data changed since the page raises ``_NotDone``.
+
+    The page offers approving and sending again only with SMTP settings, so such a
+    post without them is malformed (R21). Approving derives in its own transaction.
+    """
+    match command:
+        case ApproveAll(person_id=person_id, digest=digest):
+            smtp = _smtp(panel)
+            outcome = approval.approve_owned(
+                conn, user, person_id, digest, now=now, work_mailbox=smtp.address
+            )
+            if outcome is Approval.CHANGED:
+                raise _NotDone(Banner.DATA_CHANGED)
+            notice = Notice.APPROVED if outcome is Approval.APPROVED else Notice.APPROVAL_UNCHANGED
+            return _person_url(person_id, notice), None
+        case WithdrawApproval(person_id=person_id):
+            withdrawn = approval.withdraw_owned(conn, user, person_id)
+            notice = Notice.WITHDRAWN_IN_TRANSIT if withdrawn.in_transit else Notice.WITHDRAWN
+            return _person_url(person_id, notice), person_id
+        case Requeue(person_id=person_id, letter_id=letter_id):
+            _smtp(panel)
+            approval.requeue_owned(conn, user, person_id, letter_id)
+            return _person_url(person_id, Notice.REQUEUED), person_id
+
+
+def _smtp(panel: Panel) -> SmtpSettings:
+    if panel.smtp is None:
+        raise BadForm("nothing is sent without SMTP settings")
+    return panel.smtp
+
+
 def _request_code(
     conn: sqlite3.Connection, panel: Panel, user: HaUser, identity_id: int, now: datetime
 ) -> None:
     """Queue a code; the page offers none without sending, so such a post is malformed (R21)."""
-    if panel.smtp is None:
-        raise BadForm("no code is sent without SMTP settings")
+    smtp = _smtp(panel)
     try:
-        confirmation.request_code_owned(
-            conn, user, identity_id, work_mailbox=panel.smtp.address, now=now
-        )
+        confirmation.request_code_owned(conn, user, identity_id, work_mailbox=smtp.address, now=now)
     except CodeRefused as refused:
         raise _NotDone(_CODE_BANNERS[refused.reason]) from None
 
@@ -495,9 +557,10 @@ def _form_page(
             person=person,
             places=places,
             brokers=0 if isinstance(applicable, NothingToDraft) else len(applicable),
-            drafts=requests.count_owned_drafts(conn, user, person_id),
+            review=approval.review_owned(conn, user, person_id, now=now, smtp=panel.smtp),
             nothing_to_draft=applicable if isinstance(applicable, NothingToDraft) else None,
             sending=panel.smtp is not None,
+            pause=approval.active_pause(conn, now),
             codes=confirmation.live_codes(conn, user, person_id, now=now),
             refill=refill,
             banner=banner,

@@ -223,6 +223,18 @@ class PeopleCommandTest(CliTestCase):
         self.assertIn("1  Test Person", listing)
         self.assertIn("email  test@example.com  current  unverified", listing)
 
+    def test_a_name_a_letter_cannot_use_exits_1_naming_the_rule_not_the_value(self) -> None:
+        """Covers R29 and AE10."""
+        code, out, err = self.run_cli("person", "add", "Erika 2")
+        _, listing, _ = self.run_cli("person", "list")
+
+        self.assertEqual((code, out), (1, ""))
+        self.assertEqual(
+            err,
+            "error: a name may contain only letters, spaces, hyphens, apostrophes and periods\n",
+        )
+        self.assertIn("No persons.", listing)
+
     def test_invalid_phone_exits_1_and_writes_nothing(self) -> None:
         self.run_cli("person", "add", "Test Person")
 

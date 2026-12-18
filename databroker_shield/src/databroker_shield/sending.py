@@ -122,6 +122,22 @@ def _person_hold(person: Person) -> Held | None:
     return None
 
 
+class PauseReason(StrEnum):
+    """Why all sending pauses; ``send_pause.reason`` holds the same list."""
+
+    QUOTA = "quota"
+    RATE_LIMITED = "rate_limited"
+    SPAM = "spam"
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class Pause:
+    """A pause of all sending that survives a restart (R16)."""
+
+    until: datetime
+    reason: PauseReason
+
+
 class MailKind(StrEnum):
     """What a mail in the send log was; ``send_log.kind`` holds the same list."""
 

@@ -167,7 +167,14 @@ main.wide {
   margin: 0;
 }
 
-.page-head .button.danger {
+.head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.page-head .button.danger,
+.page-head .button.secondary {
   background-color: var(--bg);
 }
 
@@ -204,6 +211,7 @@ h2 {
   gap: 0 16px;
 }
 
+/* Three counts a row: what is drafted, then where the letters stand. */
 .stats {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -546,6 +554,71 @@ fieldset.field.choices .field-error {
   display: flex;
   flex-direction: column;
   padding: 4px 0;
+}
+
+/* Why drafts wait, and per law how many go out; short lines without bullets. */
+.reasons {
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.reasons li {
+  padding: 4px 0;
+}
+
+/* Whether mail can go out: a badge, then until when and why it pauses. */
+.sending {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin: 12px 0 0;
+}
+
+.letter-row .actions {
+  margin-right: -12px;
+}
+
+/* The letter of one law, folded: its text as the broker reads it, then its brokers. */
+details.law {
+  margin: 0 -16px;
+  border-top: 1px solid var(--border);
+}
+
+details.law > summary,
+details.brokers > summary {
+  min-height: 48px;
+  padding: 0 16px;
+  line-height: 48px;
+  font-weight: 500;
+  cursor: pointer;
+  color: var(--link);
+}
+
+.letter {
+  margin: 0 16px 8px;
+  padding: 12px 16px;
+  border-radius: 8px;
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 20px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text);
+  background-color: var(--field);
+}
+
+details.brokers {
+  margin: 0 0 8px;
+}
+
+details.brokers > .list {
+  margin: 0;
+}
+
+.broker {
+  min-height: 48px;
 }
 
 /* The regions no request is drafted for yet: folded, only named. */

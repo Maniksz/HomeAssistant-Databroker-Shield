@@ -9,6 +9,11 @@ It follows upstream's correction rules, in this order:
 3. otherwise a ``found`` email;
 4. otherwise none, so the broker takes requests by form only.
 
+``recipient`` names the broker of a letter to the chosen address: the
+entry's name, and the request subject of the found contact, else the entry's.
+Approval and the sender both build it here, so the broker part they hash is
+the same.
+
 An alias resolves through its main entry. Upstream is third-party text on a
 moving branch, so the chosen candidate counts only as one plain ASCII address
 (an RFC 5322 dot-atom before the ``@``, letters, digits and hyphens after it),
@@ -22,6 +27,7 @@ from enum import StrEnum
 
 from databroker_shield.applicability import active_fields
 from databroker_shield.domains import InvalidDomain, encode_domain
+from databroker_shield.letters import Recipient
 from databroker_shield.sync import StoredRecord
 from databroker_shield.upstream import RecordKey, RecordKind
 
@@ -59,6 +65,26 @@ def resolve(
     if candidate.lower() in {address.lower() for address in own_addresses}:
         return NoContact.OWN_ADDRESS
     return candidate
+
+
+def recipient(
+    records: Mapping[RecordKey, StoredRecord], broker_key: str, address: str
+) -> Recipient:
+    """The broker as a letter to ``address`` names it, as upstream lists it now.
+
+    An alias reads its main entry and keeps its own key. A found contact's request
+    subject corrects the entry's; its name does not replace the entry's.
+    """
+    brokers = active_fields(records, RecordKind.BROKER)
+    key = brokers.get(broker_key, {}).get("same_as") or broker_key
+    entry = brokers.get(key, {})
+    found = active_fields(records, RecordKind.FOUND_CONTACT).get(key, {})
+    return Recipient(
+        key=broker_key,
+        name=entry.get("name"),
+        address=address,
+        request_subject=found.get("request_subject") or entry.get("request_subject"),
+    )
 
 
 def _candidate(records: Mapping[RecordKey, StoredRecord], broker_key: str) -> str | None:

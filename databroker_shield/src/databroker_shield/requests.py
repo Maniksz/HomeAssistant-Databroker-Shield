@@ -17,10 +17,8 @@ Platforms and business data get none: a request to them is an account or company
 matter. ``applicable_brokers`` is that selection, so whatever counts the brokers
 that apply to a person counts exactly what the drafts come from.
 
-``count_owned_drafts`` carries the owner inside its SQL, like ``people``'s owned
-functions: a person the user does not own raises the same ``NotFound`` as one
-that does not exist. The derivation is not owner-scoped: it writes only what
-the rule derives from a person's own data.
+The derivation is not owner-scoped: it writes only what the rule derives from
+a person's own data. ``approval`` holds the owner's approval writes.
 """
 
 import dataclasses
@@ -31,7 +29,7 @@ from enum import StrEnum
 
 from databroker_shield import people
 from databroker_shield.applicability import Entry, Reason, active_fields, applicable_entries
-from databroker_shield.people import HaUser, NotFound, PersonRegion
+from databroker_shield.people import PersonRegion
 from databroker_shield.store import canonical_json, load_current, transaction, utc_iso
 from databroker_shield.sync import StoredRecord
 from databroker_shield.upstream import RecordKey, RecordKind
@@ -257,22 +255,25 @@ def derive_drafts(
     derived = Derived()
     for row_id in person_ids:
         with transaction(conn):
-            derived += _derive_person(conn, row_id, now)
+            derived += derive_person(conn, row_id, now)
     return derived
 
 
-def _derive_person(conn: sqlite3.Connection, person_id: int, now: datetime) -> Derived:
-    """Insert missing drafts, update changed ones and delete gone ones; never a non-draft."""
+def derive_person(conn: sqlite3.Connection, person_id: int, now: datetime) -> Derived:
+    """Insert missing drafts, update changed ones and delete gone ones; never a non-draft.
+
+    Runs inside the caller's transaction, such as an approval's.
+    """
     person = people.find_person(conn, person_id)
     if person is None:
         return Derived()
-    stored = _stored_requests(conn, person_id)
+    stored = stored_requests(conn, person_id)
     target = drafts_for(
         person.regions,
         load_current(conn),
         now,
         requests=stored,
-        letters=_stored_letters(conn, person_id),
+        letters=stored_letters(conn, person_id),
     )
     # Nothing to draft leaves no draft standing.
     wanted = {} if isinstance(target, NothingToDraft) else {_pair(d): d for d in target}
@@ -324,7 +325,8 @@ def _regions_json(draft: Draft) -> str:
     return canonical_json([region.code for region in draft.regions])
 
 
-def _stored_requests(conn: sqlite3.Connection, person_id: int) -> tuple[StoredRequest, ...]:
+def stored_requests(conn: sqlite3.Connection, person_id: int) -> tuple[StoredRequest, ...]:
+    """The person's requests in every status, in ID order."""
     rows = conn.execute(
         "SELECT id, broker_key, law, status, round, previous_id FROM request"
         " WHERE person_id = ? ORDER BY id",
@@ -343,7 +345,8 @@ def _stored_requests(conn: sqlite3.Connection, person_id: int) -> tuple[StoredRe
     )
 
 
-def _stored_letters(conn: sqlite3.Connection, person_id: int) -> tuple[StoredLetter, ...]:
+def stored_letters(conn: sqlite3.Connection, person_id: int) -> tuple[StoredLetter, ...]:
+    """The person's letters in every state, as the interval reads them."""
     rows = conn.execute(
         "SELECT broker_key, state, created_at FROM letter WHERE person_id = ?", (person_id,)
     )
@@ -355,15 +358,3 @@ def _stored_letters(conn: sqlite3.Connection, person_id: int) -> tuple[StoredLet
         )
         for broker_key, state, created_at in rows
     )
-
-
-def count_owned_drafts(conn: sqlite3.Connection, owner: HaUser, person_id: int) -> int:
-    """The number of the person's drafts."""
-    row = conn.execute(
-        "SELECT (SELECT count(*) FROM request r WHERE r.person_id = p.id AND r.status = ?)"
-        " FROM person p WHERE p.id = ? AND p.owner_user_id = ?",
-        (RequestStatus.DRAFT.value, person_id, owner.id),
-    ).fetchone()
-    if row is None:
-        raise NotFound()
-    return row[0]

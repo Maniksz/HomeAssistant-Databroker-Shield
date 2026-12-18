@@ -30,6 +30,7 @@ ADDRESS = {
     "country": "DE",
 }
 UPSTREAM = Path(__file__).parent / "fixtures" / "upstream" / "new"
+NAME_RULE = "a name may contain only letters, spaces, hyphens, apostrophes and periods"
 
 
 class EmailTest(unittest.TestCase):
@@ -213,6 +214,16 @@ class PersonTest(PeopleStoreTestCase):
     def test_blank_name_is_rejected(self) -> None:
         with self.assertRaisesRegex(InvalidValue, "^a person needs a name$"):
             self.add_person("   ")
+
+        self.assertEqual(self.count("person"), 0)
+
+    def test_a_name_a_letter_cannot_use_is_refused_without_repeating_it(self) -> None:
+        """Covers R29: the CLI's add refuses the name and names the rule, not the value."""
+        for name in ("Erika 2", "Erika (alt)", "<b>Ruf an</b>", "a@example.org"):
+            with self.subTest(name), self.assertRaises(InvalidValue) as raised:
+                self.add_person(name)
+            self.assertEqual(str(raised.exception), NAME_RULE)
+            self.assertNotIn(name, str(raised.exception))
 
         self.assertEqual(self.count("person"), 0)
 
@@ -726,6 +737,17 @@ class OwnedPersonTest(OwnedPersonsTestCase):
 
         self.assertEqual(self.dump(), before)
 
+    def test_a_name_a_letter_cannot_use_stores_neither_person_nor_email(self) -> None:
+        """Covers R29 and AE10 for the panel's add."""
+        before = self.dump()
+
+        with self.assertRaisesRegex(InvalidValue, f"^{NAME_RULE}$"):
+            people.add_owned_person(
+                self.conn, self.a, "Erika 2", people.parse_email("new@example.org"), now=NOW
+            )
+
+        self.assertEqual(self.dump(), before)
+
     def test_failing_email_insert_leaves_no_person(self) -> None:
         """Person and first email are one transaction."""
         before = self.dump()
@@ -751,6 +773,48 @@ class OwnedPersonTest(OwnedPersonsTestCase):
         self.assertEqual([row[0] for row in rows["person"]], [self.max, self.cli])
         self.assertNotIn(self.erika, [row[1] for row in rows["identity"]])
         self.assertEqual(rows["person_region"], [])
+
+
+class RenameTest(OwnedPersonsTestCase):
+    def name_of(self, person_id: int) -> str:
+        return self.conn.execute(
+            "SELECT display_name FROM person WHERE id = ?", (person_id,)
+        ).fetchone()[0]
+
+    def test_the_owner_renames_a_person_and_nothing_else_changes(self) -> None:
+        """Covers R29 and Q12: the name is trimmed like at add."""
+        self.conn.execute(
+            "UPDATE person SET display_name = 'Erika (alt)' WHERE id = ?", (self.erika,)
+        )
+        before = self.dump()
+
+        people.rename_owned_person(self.conn, self.a, self.erika, "  Erika Muster ")
+
+        after = self.dump()
+        self.assertEqual(self.name_of(self.erika), "Erika Muster")
+        self.assertEqual(after["identity"], before["identity"])
+        self.assertEqual(
+            [row for row in after["person"] if row[0] != self.erika],
+            [row for row in before["person"] if row[0] != self.erika],
+        )
+
+    def test_a_name_a_letter_cannot_use_or_a_blank_one_changes_nothing(self) -> None:
+        before = self.dump()
+        for name, message in (("Erika 2", NAME_RULE), ("   ", "a person needs a name")):
+            with self.subTest(name), self.assertRaisesRegex(InvalidValue, f"^{message}$"):
+                people.rename_owned_person(self.conn, self.a, self.erika, name)
+
+        self.assertEqual(self.dump(), before)
+
+    def test_a_foreign_owner_less_or_missing_person_raises_the_same_not_found(self) -> None:
+        """Covers the isolation gate for the rename."""
+        before = self.dump()
+        for person_id in (self.erika, self.cli, 99):
+            with self.subTest(person_id), self.assertRaises(NotFound) as raised:
+                people.rename_owned_person(self.conn, self.b, person_id, "Max Beispiel")
+            self.assertEqual(str(raised.exception), "not found")
+
+        self.assertEqual(self.dump(), before)
 
 
 class OwnedIdentityTest(OwnedPersonsTestCase):

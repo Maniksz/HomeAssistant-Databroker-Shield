@@ -12,6 +12,7 @@ import html
 from collections.abc import Callable, Iterable, Mapping, Sequence
 
 from databroker_shield import region_names, ui_text
+from databroker_shield.approval import AttentionLetter, LawLetter, Review
 from databroker_shield.mailbox_check import COOLDOWN, LOGIN_REFUSED, LastCheck, Ok
 from databroker_shield.people import (
     Email,
@@ -26,7 +27,8 @@ from databroker_shield.people import (
     PostalAddress,
     StoredIdentity,
 )
-from databroker_shield.requests import CodeState, NothingToDraft
+from databroker_shield.requests import CodeState, LetterState, NothingToDraft
+from databroker_shield.sending import Pause
 from databroker_shield.settings import MailboxSettings
 from databroker_shield.ui_forms import FIELD_LIMITS, Field, FieldError, Form, FormErrors, mint_token
 from databroker_shield.ui_text import Banner, FixedPage, Notice
@@ -61,12 +63,14 @@ class PersonView:
     """Every place upstream lists; empty before the first sync."""
     brokers: int
     """How many brokers apply to the person's regions; 0 when nothing can be drafted."""
-    drafts: int
-    """How many drafts the person has, as the last derivation left them."""
+    review: Review
+    """The person's requests and letters, as the last derivation left them."""
     nothing_to_draft: NothingToDraft | None
     """Why the person gets no draft now; None when drafts follow the regions."""
     sending: bool
-    """Whether the app started with SMTP settings; without, no code is offered (R21)."""
+    """Whether the app started with SMTP settings; without, no code or approval is offered."""
+    pause: Pause | None
+    """The pause of all sending while it lasts."""
     codes: Mapping[int, CodeState]
     """By identity ID, each code that can still be sent or entered; never the code itself."""
     refill: FormErrors | None = None
@@ -81,6 +85,10 @@ class MailboxView:
     mailbox: MailboxSettings | None
     """The settings the app started with; the page shows only server and port."""
     last: LastCheck | None
+    sending: bool
+    """Whether the app started with SMTP settings."""
+    pause: Pause | None
+    """The pause of all sending while it lasts."""
     notice: Notice | None = None
 
 
@@ -369,7 +377,7 @@ def _field_error(
 
 
 def person_page(view: PersonView) -> bytes:
-    """One person: name with the delete button, the status, contact data and regions."""
+    """One person: name with rename and delete, the status, the letters, contacts and regions."""
     person = view.person
     top = (
         _el("a", ui_text.BACK_TO_PERSONS, class_="back", href="./"),
@@ -377,11 +385,10 @@ def person_page(view: PersonView) -> bytes:
             "div",
             _el("h1", person.display_name),
             _el(
-                "button",
-                ui_text.DELETE_PERSON_BUTTON,
-                class_="button danger",
-                type="button",
-                popovertarget=_DELETE_DIALOG,
+                "div",
+                _opener(ui_text.RENAME_BUTTON, Form.RENAME_PERSON, "secondary"),
+                _opener(ui_text.DELETE_PERSON_BUTTON, Form.DELETE_PERSON, "danger"),
+                class_="head-actions",
             ),
             class_="page-head",
         ),
@@ -389,8 +396,11 @@ def person_page(view: PersonView) -> bytes:
     return _document(
         person.display_name,
         _alerts(view.banner, view.notice),
+        _rename_dialog(view),
         _delete_dialog(view),
+        _approve_dialog(view),
         _status_section(view),
+        _letters_section(view),
         _el("div", _contacts_section(view), _region_section(view), class_="columns"),
         tab="./",
         top_of_main=top,
@@ -398,8 +408,12 @@ def person_page(view: PersonView) -> bytes:
     )
 
 
-_DELETE_DIALOG = "delete-person"
-"""The id of the delete dialog, which the button beside the name opens."""
+def _opener(text: str, dialog: Form, variant: str | None = None) -> Markup:
+    """A button that opens the dialog of ``dialog``, whose id is the form's path."""
+    variant_class = "button" if variant is None else f"button {variant}"
+    return _el("button", text, class_=variant_class, type="button", popovertarget=dialog)
+
+
 _KIND_ORDER = (IdentityKind.EMAIL, IdentityKind.PHONE, IdentityKind.POSTAL_ADDRESS)
 _OTHER_STATUS = {
     IdentityStatus.CURRENT: IdentityStatus.FORMER,
@@ -408,12 +422,16 @@ _OTHER_STATUS = {
 
 
 def _status_section(view: PersonView) -> Markup:
-    """The counts, that drafts follow the regions and wait for approval, and why there are none."""
+    """The counts, why drafts cannot go out, the sending state and letters needing attention."""
+    review = view.review
     stats = _el(
         "div",
         _stat(len(view.person.regions), ui_text.STAT_REGIONS),
         _stat(view.brokers, ui_text.STAT_BROKERS),
-        _stat(view.drafts, ui_text.STAT_DRAFTS),
+        _stat(review.drafts, ui_text.STAT_DRAFTS),
+        _stat(review.approved, ui_text.STAT_APPROVED),
+        _stat(review.sent, ui_text.STAT_SENT),
+        _stat(len(review.attention), ui_text.STAT_ATTENTION),
         class_="stats",
     )
     why = (
@@ -421,11 +439,153 @@ def _status_section(view: PersonView) -> Markup:
         if view.nothing_to_draft is None
         else _empty(ui_text.NOTHING_TO_DRAFT[view.nothing_to_draft])
     )
+    withdraw = (
+        _el(
+            "div",
+            _form(
+                Form.WITHDRAW_APPROVAL,
+                view.tokens,
+                _button(ui_text.WITHDRAW_BUTTON, "secondary"),
+                person=view.person.id,
+            ),
+            class_="card-actions",
+        )
+        if review.approved
+        else None
+    )
     return _card(
         ui_text.STATUS_HEADING,
         stats,
         _el("p", ui_text.DRAFTS_FOLLOW_REGIONS, class_="hint"),
         why,
+        _reasons(review),
+        _sending_line(view.sending, view.pause),
+        _attention_list(view),
+        withdraw,
+    )
+
+
+def _reasons(review: Review) -> Markup | None:
+    """Why drafts may not go out, one short line per reason."""
+    if not review.holds:
+        return None
+    lines = (_el("li", ui_text.held(hold, count)) for hold, count in review.holds.items())
+    return _el("ul", lines, class_="reasons")
+
+
+def _sending_line(sending: bool, pause: Pause | None) -> Markup:
+    """Whether mail can go out now: off without SMTP settings, paused, or ready (R16, R21)."""
+    if not sending:
+        return _el(
+            "p",
+            _el("span", ui_text.SENDING_OFF, class_="badge"),
+            " ",
+            ui_text.SENDING_OFF_TEXT,
+            class_="sending",
+        )
+    if pause is None:
+        return _el("p", _el("span", ui_text.SENDING_READY, class_="badge ok"), class_="sending")
+    return _el(
+        "p",
+        _el("span", ui_text.SENDING_PAUSED, class_="badge warn"),
+        " ",
+        ui_text.paused_until(pause.until, pause.reason),
+        class_="sending",
+    )
+
+
+def _attention_list(view: PersonView) -> Markup | None:
+    """Each letter whose delivery is unknown or refused, with a way to send it again."""
+    if not view.review.attention:
+        return None
+    return _el(
+        "ul", (_attention_item(view, letter) for letter in view.review.attention), class_="list"
+    )
+
+
+def _attention_item(view: PersonView, letter: AttentionLetter) -> Markup:
+    duplicate = letter.state is LetterState.UNKNOWN
+    return _el(
+        "li",
+        _el(
+            "div",
+            _el("span", letter.broker, class_="value"),
+            _el(
+                "span",
+                _el("span", ui_text.ATTENTION_STATES[letter.state], class_="badge warn"),
+                _el("span", ui_text.moment(letter.created_at)),
+                _el("span", ui_text.DUPLICATE_HINT) if duplicate else None,
+                class_="supporting",
+            ),
+            class_="item-text",
+        ),
+        _requeue_form(view, letter) if view.sending else None,
+        class_="item letter-row",
+    )
+
+
+def _requeue_form(view: PersonView, letter: AttentionLetter) -> Markup:
+    """Send the letter again; offered only with SMTP settings, as approving is (R21)."""
+    return _el(
+        "div",
+        _form(
+            Form.REQUEUE,
+            view.tokens,
+            _button(ui_text.REQUEUE_BUTTON, "secondary"),
+            person=view.person.id,
+            letter=letter.id,
+        ),
+        class_="actions",
+    )
+
+
+def _letters_section(view: PersonView) -> Markup | None:
+    """The letter of each law with its brokers, folded, and the approval button (R9)."""
+    review = view.review
+    if not review.laws:
+        return None
+    approve = (
+        _el("div", _opener(ui_text.APPROVE_BUTTON, Form.APPROVE_ALL), class_="card-actions")
+        if _approvable(view)
+        else None
+    )
+    return _card(
+        ui_text.LETTERS_HEADING,
+        _el("p", ui_text.LETTERS_EXPLAINED, class_="hint"),
+        (_law_letter(law) for law in review.laws),
+        approve,
+    )
+
+
+def _approvable(view: PersonView) -> bool:
+    return view.sending and view.review.approvable
+
+
+def _law_letter(law: LawLetter) -> Markup:
+    rows = (
+        _el(
+            "li",
+            _el(
+                "div",
+                _el("span", row.name, class_="value"),
+                _el("span", row.recipient or ui_text.FORM_ONLY, class_="supporting"),
+                class_="item-text",
+            ),
+            class_="item broker",
+        )
+        for row in law.brokers
+    )
+    return _el(
+        "details",
+        _el("summary", ui_text.law_summary(law.name, len(law.brokers))),
+        _el("pre", law.preview, class_="letter"),
+        _el(
+            "details",
+            _el("summary", ui_text.RECIPIENTS),
+            _el("ul", rows, class_="list"),
+            class_="brokers",
+        ),
+        class_="law",
     )
 
 
@@ -453,9 +613,11 @@ def _contacts_section(view: PersonView) -> Markup:
         if not view.sending and any(map(_confirmable, held))
         else None
     )
+    paused = None if view.pause is None else _sending_line(view.sending, view.pause)
     return _card(
         ui_text.CONTACTS_HEADING,
         setup,
+        paused,
         _el("ul", items, class_="list") if items else None,
         (_add_identity_form(view, kind) for kind in _KIND_ORDER),
     )
@@ -795,17 +957,61 @@ def _more_regions(places: Iterable[ListedPlace]) -> Markup | None:
     )
 
 
-def _delete_dialog(view: PersonView) -> Markup:
-    """The delete confirmation: a dialog the button opens, or a card while its error shows.
+def _dialog(
+    dialog: Form,
+    view: PersonView,
+    heading: str,
+    intro: Node,
+    fields: Node,
+    *,
+    submit: Markup,
+    **hidden: str | int,
+) -> Markup:
+    """The dialog of one form: a popover its opener shows, or a card while its error shows.
 
-    A popover opens without script. The server cannot open it, so a refused delete
-    shows the same form as a card on the page instead.
+    A popover opens without script. The server cannot open it, so a refused form
+    shows the same content as a card on the page instead, without the cancel button.
     """
-    field_id = "delete-person-confirm"
-    refill = _refill_for(view.refill, Form.DELETE_PERSON)
+    as_dialog = _refill_for(view.refill, dialog) is _FRESH
+    cancel = (
+        _el(
+            "button",
+            ui_text.CANCEL_BUTTON,
+            class_="button secondary",
+            type="button",
+            popovertarget=dialog,
+            popovertargetaction="hide",
+        )
+        if as_dialog
+        else None
+    )
+    form = _form(
+        dialog,
+        view.tokens,
+        fields,
+        _el("div", cancel, submit, class_="dialog-actions"),
+        person=view.person.id,
+        **hidden,
+    )
+    box = _el("div", _el("h2", heading, id=f"{dialog}-heading"), intro, form, class_="dialog-box")
+    # The popover itself covers the page, so a click beside the box lands on it and
+    # never on a button behind the scrim; the box is what the user sees as the dialog.
+    return _el(
+        "div",
+        box,
+        class_="dialog" if as_dialog else "card",
+        id=dialog,
+        popover=as_dialog,
+        role="dialog" if as_dialog else None,
+        aria_labelledby=f"{dialog}-heading" if as_dialog else None,
+    )
+
+
+def _confirm_field(form: Form, label: str, refill: _Refill) -> Markup:
+    """The required tick of a dialog; a busy retry keeps it, a refused one shows the error."""
+    field_id = f"{form}-confirm"
     error = refill.errors.get(Field.CONFIRM)
     error_id = f"{field_id}-error"
-    as_dialog = refill is _FRESH
     confirm = _el(
         "input",
         id=field_id,
@@ -817,61 +1023,69 @@ def _delete_dialog(view: PersonView) -> Markup:
         aria_invalid=error and "true",
         aria_describedby=error and error_id,
     )
-    field = _el(
+    return _el(
         "div",
-        _el(
-            "label",
-            confirm,
-            " ",
-            ui_text.DELETE_PERSON_CONFIRM,
-            " ",
-            _required_mark(),
-            for_=field_id,
-        ),
+        _el("label", confirm, " ", label, " ", _required_mark(), for_=field_id),
         _field_error(error_id, error),
         class_="field",
     )
-    cancel = (
-        _el(
-            "button",
-            ui_text.CANCEL_BUTTON,
-            class_="button secondary",
-            type="button",
-            popovertarget=_DELETE_DIALOG,
-            popovertargetaction="hide",
-        )
-        if as_dialog
-        else None
-    )
-    form = _form(
+
+
+def _delete_dialog(view: PersonView) -> Markup:
+    """The delete confirmation, with how many letters went out and what replies then do."""
+    refill = _refill_for(view.refill, Form.DELETE_PERSON)
+    sent = view.review.sent_letters
+    return _dialog(
         Form.DELETE_PERSON,
-        view.tokens,
-        field,
-        _el(
-            "div",
-            cancel,
-            _button(ui_text.DELETE_PERSON_BUTTON, "loud-danger"),
-            class_="dialog-actions",
+        view,
+        ui_text.DELETE_PERSON_HEADING,
+        (
+            _el("p", ui_text.DELETE_PERSON_TEXT),
+            _el("p", ui_text.delete_letters(sent)) if sent else None,
         ),
-        person=view.person.id,
+        _confirm_field(Form.DELETE_PERSON, ui_text.DELETE_PERSON_CONFIRM, refill),
+        submit=_button(ui_text.DELETE_PERSON_BUTTON, "loud-danger"),
     )
-    box = _el(
-        "div",
-        _el("h2", ui_text.DELETE_PERSON_HEADING, id=f"{_DELETE_DIALOG}-heading"),
-        _el("p", ui_text.DELETE_PERSON_TEXT),
-        form,
-        class_="dialog-box",
+
+
+def _rename_dialog(view: PersonView) -> Markup:
+    """A new name under the rule letters need; it starts with the current name (R29)."""
+    refill = _refill_for(view.refill, Form.RENAME_PERSON)
+    if refill is _FRESH:
+        refill = _Refill({Field.NAME: view.person.display_name}, {})
+    return _dialog(
+        Form.RENAME_PERSON,
+        view,
+        ui_text.RENAME_HEADING,
+        _el("p", ui_text.RENAME_TEXT),
+        _text_field(Form.RENAME_PERSON, Field.NAME, ui_text.NAME_LABEL, refill),
+        submit=_button(ui_text.SAVE_BUTTON),
     )
-    # The popover itself covers the page, so a click beside the box lands on it and
-    # never on a button behind the scrim; the box is what the user sees as the dialog.
-    return _el(
-        "div",
-        box,
-        class_="dialog" if as_dialog else "card",
-        id=_DELETE_DIALOG,
-        popover=as_dialog,
-        role="dialog" if as_dialog else None,
-        aria_labelledby=f"{_DELETE_DIALOG}-heading" if as_dialog else None,
+
+
+def _approve_dialog(view: PersonView) -> Markup | None:
+    """Counts per law, the reasons, the estimate and the tick, for the drafts shown (R8, R9)."""
+    review = view.review
+    if not _approvable(view):
+        return None
+    refill = _refill_for(view.refill, Form.APPROVE_ALL)
+    counts = (_el("li", ui_text.law_drafts(law.name, law.sendable)) for law in review.laws)
+    estimate = (
+        None if review.days is None else _el("p", ui_text.estimate(review.letters, review.days))
+    )
+    return _dialog(
+        Form.APPROVE_ALL,
+        view,
+        ui_text.APPROVE_HEADING,
+        (
+            _el("p", ui_text.APPROVE_TEXT),
+            _el("ul", counts, class_="reasons"),
+            _reasons(review),
+            estimate,
+        ),
+        _confirm_field(Form.APPROVE_ALL, ui_text.APPROVE_CONFIRM, refill),
+        submit=_button(ui_text.APPROVE_NOW),
+        digest=review.digest,
     )
 
 
@@ -881,14 +1095,15 @@ def mailbox_page(view: MailboxView) -> bytes:
         ui_text.MAILBOX_HEADING,
         _el("p", ui_text.MAILBOX_EXPLAINED, class_="lead"),
         _alerts(None, view.notice),
-        _setup_section(view.mailbox),
+        _setup_section(view),
         _card(ui_text.TEST_HEADING, _el("p", ui_text.TEST_EXPLAINED, class_="hint"), _test(view)),
         tab="mailbox",
     )
 
 
-def _setup_section(mailbox: MailboxSettings | None) -> Markup:
-    """The state in the card's head; the steps while there is no mailbox, else server and port."""
+def _setup_section(view: MailboxView) -> Markup:
+    """The state in the card's head; the steps or server and port; whether mail goes out."""
+    mailbox = view.mailbox
     ready = mailbox is not None
     state = _el(
         "span",
@@ -909,6 +1124,7 @@ def _setup_section(mailbox: MailboxSettings | None) -> Markup:
         "section",
         _el("div", _el("h2", ui_text.SETUP_HEADING), state, class_="card-head"),
         content,
+        _sending_line(view.sending, view.pause),
         _el("p", ui_text.SETTINGS_FROM_START, class_="hint"),
         class_="card",
     )

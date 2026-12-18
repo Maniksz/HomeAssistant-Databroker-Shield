@@ -2,7 +2,8 @@
 
 import unittest
 
-from databroker_shield.contacts import NoContact, resolve
+from databroker_shield.contacts import NoContact, recipient, resolve
+from databroker_shield.letters import Recipient
 from databroker_shield.sync import StoredRecord
 from databroker_shield.upstream import RecordKind, parse_snapshot
 from tests.upstream_fixture import UPSTREAM
@@ -146,6 +147,80 @@ class ContactRuleTest(unittest.TestCase):
         for case, (records, contact) in cases.items():
             with self.subTest(case):
                 self.assertEqual(_resolve(*records), contact or NoContact.NO_ADDRESS)
+
+
+class RecipientTest(unittest.TestCase):
+    """The broker as a letter names it; approval and the sender build it alike (KTD2)."""
+
+    def entry(self, key: str = "b", **fields):
+        base = {"name": "Acme Data", "email": "privacy@example.org", "same_as": None}
+        return (RecordKind.BROKER, key), _record(base | {"request_subject": None} | fields)
+
+    def found(self, **fields):
+        base = {"name": "Acme Privacy Desk", "email": "found@example.org", "preferred": True}
+        return (RecordKind.FOUND_CONTACT, "b"), _record(base | fields)
+
+    def test_the_entry_gives_name_and_subject(self) -> None:
+        records = dict([self.entry(request_subject="Privacy request")])
+
+        self.assertEqual(
+            recipient(records, "b", "privacy@example.org"),
+            Recipient(
+                key="b",
+                name="Acme Data",
+                address="privacy@example.org",
+                request_subject="Privacy request",
+            ),
+        )
+
+    def test_a_found_contacts_subject_corrects_the_entrys_and_its_name_does_not(self) -> None:
+        records = dict(
+            [self.entry(request_subject="Old subject"), self.found(request_subject="New subject")]
+        )
+
+        self.assertEqual(
+            recipient(records, "b", "found@example.org"),
+            Recipient(
+                key="b",
+                name="Acme Data",
+                address="found@example.org",
+                request_subject="New subject",
+            ),
+        )
+
+    def test_a_found_contact_without_a_subject_keeps_the_entrys(self) -> None:
+        records = dict(
+            [self.entry(request_subject="Old subject"), self.found(request_subject=None)]
+        )
+
+        self.assertEqual(recipient(records, "b", "x@example.org").request_subject, "Old subject")
+
+    def test_an_alias_reads_its_main_entry_and_keeps_its_own_key(self) -> None:
+        records = dict(
+            [
+                self.entry("b", name="Acme Data", request_subject="Main subject"),
+                self.entry("alias", name="Acme Typo", same_as="b"),
+            ]
+        )
+
+        self.assertEqual(
+            recipient(records, "alias", "privacy@example.org"),
+            Recipient(
+                key="alias",
+                name="Acme Data",
+                address="privacy@example.org",
+                request_subject="Main subject",
+            ),
+        )
+
+    def test_a_broker_upstream_no_longer_lists_has_neither_name_nor_subject(self) -> None:
+        key, record = self.entry(request_subject="Old subject")
+        records = {key: _record(record.fields, removed=True)}
+
+        self.assertEqual(
+            recipient(records, "b", "privacy@example.org"),
+            Recipient(key="b", name=None, address="privacy@example.org", request_subject=None),
+        )
 
 
 class StrictAddressTest(unittest.TestCase):
