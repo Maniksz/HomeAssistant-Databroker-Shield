@@ -9,10 +9,10 @@ address (R2). Nothing in this slice confirms an address, so tests set
 import json
 import tempfile
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from databroker_shield import evidence, people, store
+from databroker_shield import approval, evidence, people, store
 from databroker_shield.applicability import applicable_entries
 from databroker_shield.ha_state import (
     WORK_MAILBOX,
@@ -21,6 +21,7 @@ from databroker_shield.ha_state import (
     PersonFacts,
     PersonScope,
     ScanWord,
+    SendingWord,
     Snapshot,
     SyncWord,
     desired_states,
@@ -31,7 +32,7 @@ from databroker_shield.ha_state import (
 from databroker_shield.ha_store import pending_notices, read_snapshot, record_sent
 from databroker_shield.matching import FolderRole, MatchKind
 from databroker_shield.people import IdentityStatus
-from databroker_shield.requests import derive_drafts
+from databroker_shield.requests import LetterState, RequestStatus, derive_drafts
 from tests.upstream_fixture import sync_fixture
 
 NOW = datetime(2026, 12, 17, 9, 0, tzinfo=UTC)
@@ -87,8 +88,84 @@ class HaStoreTestCase(unittest.TestCase):
             0
         ]
 
-    def snapshot(self, address: str | None = WORK_ADDRESS) -> Snapshot:
-        return read_snapshot(self.conn, mailbox_address=address, last_cycle=DONE, now=NOW)
+    def snapshot(
+        self,
+        address: str | None = WORK_ADDRESS,
+        *,
+        configured: bool = True,
+        blocked: bool = False,
+        now: datetime = NOW,
+    ) -> Snapshot:
+        return read_snapshot(
+            self.conn,
+            mailbox_address=address,
+            last_cycle=DONE,
+            now=now,
+            sending_configured=configured,
+            login_refused=blocked,
+        )
+
+    def request(
+        self,
+        person_id: int,
+        broker_key: str,
+        status: RequestStatus = RequestStatus.DRAFT,
+        letter_id: int | None = None,
+    ) -> None:
+        """One GDPR request to the broker, stamped like an approval unless it is a draft."""
+        stamp = None if status is RequestStatus.DRAFT else store.utc_iso(NOW)
+        self.conn.execute(
+            "INSERT INTO request (person_id, broker_key, law, basis, regions, round, trigger,"
+            " status, created_at, approved_at, approved_recipient, approved_text_sha,"
+            " approved_broker_sha, letter_id)"
+            " VALUES (?, ?, 'gdpr', 'statutory', '[\"eu\"]', 1, 'derived', ?, ?, ?, ?, ?, ?, ?)",
+            (
+                person_id,
+                broker_key,
+                status.value,
+                store.utc_iso(NOW),
+                stamp,
+                stamp and "privacy.sentinel@broker.example",
+                stamp and "a" * 64,
+                stamp and "b" * 64,
+                letter_id,
+            ),
+        )
+
+    def letter(self, person_id: int, broker_key: str, state: LetterState) -> int:
+        """A letter to the broker with an invented reference, recipient and Message-ID."""
+        sent = state is LetterState.SENT
+        cursor = self.conn.execute(
+            "INSERT INTO letter (person_id, broker_key, recipient, sender, laws, reference,"
+            " message_id, state, smtp_code, created_at, sent_at)"
+            " VALUES (?, ?, 'privacy.sentinel@broker.example', ?, '[\"gdpr\"]', ?, ?, ?, ?, ?, ?)",
+            (
+                person_id,
+                broker_key,
+                WORK_ADDRESS,
+                f"REF-SENTINEL-{person_id}-{broker_key}",
+                f"<{person_id}.{broker_key}.sentinel@mail.example.org>",
+                state.value,
+                "550" if state is LetterState.REFUSED else None,
+                store.utc_iso(NOW),
+                store.utc_iso(NOW) if sent else None,
+            ),
+        )
+        assert cursor.lastrowid is not None
+        return cursor.lastrowid
+
+    def log_mail(self, kind: str, age: timedelta) -> None:
+        code = kind == "code"
+        self.conn.execute(
+            "INSERT INTO send_log (kind, sent_at, owner_user_id, address_sha) VALUES (?, ?, ?, ?)",
+            (kind, store.utc_iso(NOW - age), OWNER if code else None, "c" * 64 if code else None),
+        )
+
+    def pause(self, until: datetime) -> None:
+        self.conn.execute(
+            "INSERT INTO send_pause (id, until, reason) VALUES (1, ?, 'quota')",
+            (store.utc_iso(until),),
+        )
 
     def pending(self, address: str | None = WORK_ADDRESS) -> tuple[Notices, ...]:
         return pending_notices(self.conn, mailbox_address=address)
@@ -267,6 +344,111 @@ class SnapshotTest(HaStoreTestCase):
         self.assertEqual(self.snapshot().work_mailbox_brokers, 0)
 
 
+class RequestCountsTest(HaStoreTestCase):
+    """Covers R20 and Q9: the person sensor counts requests by status and troubled letters."""
+
+    def progress(self) -> None:
+        """Erika: 3 approved requests, one of them in an unknown letter, and 2 sent ones."""
+        unknown = self.letter(self.erika, "ca-1000", LetterState.UNKNOWN)
+        self.request(self.erika, "ca-1000", RequestStatus.APPROVED, unknown)
+        self.request(self.erika, "ca-1001", RequestStatus.APPROVED)
+        self.request(self.erika, "ca-1002", RequestStatus.APPROVED)
+        for key in ("ca-1003", "ca-1004"):
+            self.request(
+                self.erika, key, RequestStatus.SENT, self.letter(self.erika, key, LetterState.SENT)
+            )
+
+    def counts(self) -> tuple[int, int, int, int]:
+        facts = self.person_facts(self.erika)
+        return facts.drafts, facts.approved, facts.sent, facts.needs_attention
+
+    def test_approved_sent_and_an_unknown_letter_with_requests_are_counted(self) -> None:
+        self.add_region(self.erika, "eu")
+        before = self.person_facts(self.erika).applicable
+        self.progress()
+
+        self.assertEqual(self.counts(), (0, 3, 2, 1))
+        self.assertEqual(self.person_facts(self.erika).applicable, before)
+
+    def test_after_the_owner_withdraws_the_unknown_letter_needs_no_attention(self) -> None:
+        self.progress()
+
+        approval.withdraw_owned(self.conn, self.a, self.erika)
+
+        self.assertEqual(self.counts(), (3, 0, 2, 0))
+        self.assertEqual(
+            self.conn.execute("SELECT state FROM letter WHERE broker_key = 'ca-1000'").fetchone(),
+            ("unknown",),
+        )
+
+    def test_drafts_count_only_drafts_next_to_approved_and_sent_requests(self) -> None:
+        self.progress()
+        for key in ("ca-1005", "ca-1006", "ca-1007", "ca-1008", "ca-1009"):
+            self.request(self.erika, key)
+
+        self.assertEqual(self.counts(), (5, 3, 2, 1))
+
+    def test_a_refused_letter_counts_and_letters_without_requests_do_not(self) -> None:
+        """The panel's rule: unknown or refused, and still holding a request (KTD10)."""
+        refused = self.letter(self.erika, "ca-1000", LetterState.REFUSED)
+        self.request(self.erika, "ca-1000", RequestStatus.APPROVED, refused)
+        self.letter(self.erika, "ca-1001", LetterState.UNKNOWN)
+        self.letter(self.erika, "ca-1002", LetterState.REFUSED)
+        superseded = self.letter(self.erika, "ca-1003", LetterState.SUPERSEDED)
+        self.request(self.erika, "ca-1003", RequestStatus.APPROVED, superseded)
+
+        self.assertEqual(self.counts(), (0, 2, 0, 1))
+
+    def test_each_person_counts_only_their_own_requests_and_letters(self) -> None:
+        self.progress()
+        max_id = self.add_person("Max Muster", "max@example.org")
+        refused = self.letter(max_id, "ca-1000", LetterState.REFUSED)
+        self.request(max_id, "ca-1000", RequestStatus.APPROVED, refused)
+        self.request(max_id, "ca-1001")
+
+        facts = self.person_facts(max_id)
+
+        self.assertEqual(
+            (facts.drafts, facts.approved, facts.sent, facts.needs_attention), (1, 1, 0, 1)
+        )
+        self.assertEqual(self.counts(), (0, 3, 2, 1))
+
+
+class SendingTest(HaStoreTestCase):
+    """Covers R20: the work mailbox sensor's sending word and its mails of the last 24 hours."""
+
+    def test_without_smtp_settings_sending_is_off(self) -> None:
+        self.pause(NOW + timedelta(hours=1))
+
+        self.assertIs(self.snapshot(configured=False, blocked=True).sending, SendingWord.OFF)
+
+    def test_idle_sending_is_ready(self) -> None:
+        self.assertIs(self.snapshot().sending, SendingWord.READY)
+
+    def test_a_lasting_pause_shows_paused_and_an_ended_one_ready(self) -> None:
+        self.pause(NOW + timedelta(hours=1))
+
+        self.assertIs(self.snapshot().sending, SendingWord.PAUSED)
+        self.assertIs(self.snapshot(now=NOW + timedelta(hours=1)).sending, SendingWord.READY)
+
+    def test_a_refused_login_shows_blocked_even_during_a_pause(self) -> None:
+        self.pause(NOW + timedelta(hours=1))
+
+        self.assertIs(self.snapshot(blocked=True).sending, SendingWord.BLOCKED)
+
+    def test_codes_and_letters_of_the_last_24_hours_are_counted(self) -> None:
+        self.log_mail("code", timedelta(minutes=1))
+        self.log_mail("letter", timedelta(hours=2))
+        self.log_mail("letter", timedelta(hours=24) - timedelta(seconds=1))
+        self.log_mail("letter", timedelta(hours=24))
+        self.log_mail("code", timedelta(hours=30))
+
+        self.assertEqual(self.snapshot().sent_24h, 3)
+
+    def test_nothing_sent_counts_zero(self) -> None:
+        self.assertEqual(self.snapshot().sent_24h, 0)
+
+
 class NoLeakTest(HaStoreTestCase):
     """Covers R4: states, attributes and the digest hold no address, region, broker or user."""
 
@@ -276,6 +458,11 @@ class NoLeakTest(HaStoreTestCase):
         self.confirm(self.erika, ERIKA_ADDRESS)
         self.observe(ERIKA_ADDRESS, "ca-1000")
         self.observe(WORK_ADDRESS, "ca-1001")
+        for key, state in (("ca-1002", LetterState.UNKNOWN), ("ca-1003", LetterState.SENT)):
+            status = RequestStatus.SENT if state is LetterState.SENT else RequestStatus.APPROVED
+            self.request(self.erika, key, status, self.letter(self.erika, key, state))
+        self.log_mail("code", timedelta(minutes=1))
+        self.pause(NOW + timedelta(hours=1))
 
         states = desired_states(self.snapshot())
         sent = digest(self.pending())
@@ -295,6 +482,11 @@ class NoLeakTest(HaStoreTestCase):
             OWNER,
             "ca-1000",
             "ca-1001",
+            "ca-1002",
+            "ca-1003",
+            "REF-SENTINEL",
+            "broker.example",
+            "quota",
             "01Advertising",
             "Swarm Holdings",
         )

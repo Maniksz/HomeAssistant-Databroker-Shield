@@ -1,5 +1,10 @@
 """The database side of Home Assistant: the snapshot, pending notices and the notice ledger.
 
+The snapshot counts each person's requests by status and the letters that need
+attention by ``approval``'s rule, so the sensor and the person's page agree. The
+sending word comes from the SMTP settings, the in-memory login block and the
+stored pause; the mails of the last 24 hours from the send log.
+
 A notification scope is the work mailbox or one person. Evidence reaches the
 work mailbox scope through the configured mailbox address. It reaches a
 person's scope only through a confirmed email address of that person, current
@@ -10,7 +15,7 @@ notices are its brokers with evidence minus the ``notified_broker`` ledger.
 import sqlite3
 from datetime import datetime
 
-from databroker_shield import people
+from databroker_shield import approval, people
 from databroker_shield.applicability import Entry
 from databroker_shield.ha_state import (
     WORK_MAILBOX,
@@ -20,8 +25,10 @@ from databroker_shield.ha_state import (
     PersonFacts,
     PersonScope,
     Snapshot,
+    sending_word,
 )
 from databroker_shield.requests import NothingToDraft, RequestStatus, applicable_brokers
+from databroker_shield.sending import DAY
 from databroker_shield.store import load_current, transaction, utc_iso
 
 
@@ -31,21 +38,32 @@ def read_snapshot(
     mailbox_address: str | None,
     last_cycle: CycleOutcome | None,
     now: datetime,
+    sending_configured: bool,
+    login_refused: bool,
 ) -> Snapshot:
-    """Every person with its regions, applicable brokers and drafts, and the work mailbox count."""
+    """Every person with its regions, applicable brokers and request counts, and the work mailbox.
+
+    ``sending_configured`` tells whether the app has SMTP settings, ``login_refused``
+    whether a mail server refused the login since the app started.
+    """
     with transaction(conn):
         persons = people.list_persons(conn)
         records = load_current(conn)
         keys = dict(conn.execute("SELECT id, ha_key FROM person"))
-        drafts = dict(
-            conn.execute(
-                "SELECT person_id, count(*) FROM request WHERE status = ? GROUP BY person_id",
-                (RequestStatus.DRAFT.value,),
+        statuses = {
+            (person_id, RequestStatus(status)): count
+            for person_id, status, count in conn.execute(
+                "SELECT person_id, status, count(*) FROM request GROUP BY 1, 2"
             )
-        )
+        }
+        attention = approval.attention_counts(conn)
         work_brokers = (
             None if mailbox_address is None else len(_work_mailbox_brokers(conn, mailbox_address))
         )
+        paused = approval.active_pause(conn, now) is not None
+        (sent_24h,) = conn.execute(
+            "SELECT count(*) FROM send_log WHERE sent_at > ?", (utc_iso(now - DAY),)
+        ).fetchone()
     return Snapshot(
         persons=tuple(
             PersonFacts(
@@ -53,12 +71,17 @@ def read_snapshot(
                 name=person.display_name,
                 regions=len(person.regions),
                 applicable=_count(applicable_brokers(person.regions, records, now)),
-                drafts=drafts.get(person.id, 0),
+                drafts=statuses.get((person.id, RequestStatus.DRAFT), 0),
+                approved=statuses.get((person.id, RequestStatus.APPROVED), 0),
+                sent=statuses.get((person.id, RequestStatus.SENT), 0),
+                needs_attention=attention.get(person.id, 0),
             )
             for person in persons
         ),
         work_mailbox_brokers=work_brokers,
         last_cycle=last_cycle,
+        sending=sending_word(configured=sending_configured, blocked=login_refused, paused=paused),
+        sent_24h=sent_24h,
     )
 
 

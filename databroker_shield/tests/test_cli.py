@@ -1368,8 +1368,10 @@ class _CoreHandler(http.server.BaseHTTPRequestHandler):
 class ServeWithCoreTest(ServeTestCase):
     """serve with a token against a loopback Core, a loopback mail server and a live panel."""
 
-    def run_scenario(self) -> dict:
+    def run_scenario(self, **changes) -> dict:
         """One cycle finds one broker; then A adds Erika in the panel; then serve stops.
+
+        ``changes`` go into the options; with ``smtp_host`` the sender runs and sends nothing.
 
         The publisher ticks every 30 seconds, so a Core request that follows a
         cycle or a panel write within the 10-second deadline came from that wake.
@@ -1380,7 +1382,7 @@ class ServeWithCoreTest(ServeTestCase):
         self.addCleanup(core.shutdown)
         imap = FakeImapServer(_gmail([mail(5)], []), Behaviour()).start()
         self.addCleanup(imap.stop)
-        options = self.options(mailbox_port=imap.port, notify_entity=NOTIFY_ENTITY)
+        options = self.options(mailbox_port=imap.port, notify_entity=NOTIFY_ENTITY, **changes)
         port = _free_port()
         slept, release = threading.Event(), threading.Event()
         self.addCleanup(release.set)
@@ -1407,6 +1409,8 @@ class ServeWithCoreTest(ServeTestCase):
                     environ={"SUPERVISOR_TOKEN": TOKEN},
                     core_base=core.base(),
                     hostname=lambda: "local-databroker-shield",
+                    smtp_send=self.no_smtp_send,
+                    smtp_login=self.no_smtp_login,
                 )
 
         loop = threading.Thread(target=run)
@@ -1471,6 +1475,9 @@ class ServeWithCoreTest(ServeTestCase):
         work = result["states"][WORK_SENSOR]
         self.assertEqual(work["state"], "1")
         self.assertEqual(work["attributes"]["last_cycle"], "2026-12-17T09:00:00+00:00")
+        self.assertEqual(
+            (work["attributes"]["sending"], work["attributes"]["sent_24h"]), ("off", 0)
+        )
         (person,) = [key for key in result["states"] if key.startswith(PERSON_SENSOR)]
         self.assertEqual(
             result["states"][person]["attributes"]["friendly_name"],
@@ -1497,8 +1504,25 @@ class ServeWithCoreTest(ServeTestCase):
         self.assertTrue(_eventually(lambda: CARD_THREAD not in _thread_names()))
 
     def test_token_and_password_appear_nowhere_but_the_authorization_header(self) -> None:
-        """Covers AE6, AE9, R4, R14 and R17; the WebSocket carries the token only in ``auth``."""
-        result = self.run_scenario()
+        """Covers AE6, AE9, R4, R14 and R17; the WebSocket carries the token only in ``auth``.
+
+        Also AE8 in part: with SMTP settings, whose password is the sentinel, the sensors
+        show sending, and no state body carries the token or the password.
+        """
+        result = self.run_scenario(smtp_host="smtp.test")
+
+        work = result["states"][WORK_SENSOR]
+        self.assertEqual(
+            (work["attributes"]["sending"], work["attributes"]["sent_24h"]), ("ready", 0)
+        )
+        (person,) = [key for key in result["states"] if key.startswith(PERSON_SENSOR)]
+        self.assertEqual(
+            {key: result["states"][person]["attributes"][key] for key in ("approved", "sent")},
+            {"approved": 0, "sent": 0},
+        )
+        bodies = json.dumps(result["states"])
+        for secret in (TOKEN, SENTINEL):
+            self.assertNotIn(secret, bodies)
 
         fake = result["websocket"]
         auth = [text for text in fake.texts() if json.loads(text)["type"] == "auth"]

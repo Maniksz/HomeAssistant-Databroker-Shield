@@ -20,6 +20,9 @@ function person(key, name, applicable, extra = {}) {
     icon: "mdi:account-search",
     regions: 2,
     drafts: 0,
+    approved: 0,
+    sent: 0,
+    needs_attention: 0,
     ...extra,
   };
   return [entity_id, { entity_id, state: String(applicable), attributes }];
@@ -38,6 +41,8 @@ function mailbox(state, extra = {}) {
     unit_of_measurement: "Broker",
     icon: "mdi:email-search",
     state_class: "measurement",
+    sending: "ready",
+    sent_24h: 0,
     ...extra,
   };
   return [MAILBOX, { entity_id: MAILBOX, state, attributes }];
@@ -64,13 +69,32 @@ test("two persons and a blanked sensor give two blocks sorted by name", () => {
   assert.equal(view.noPersons, false);
 });
 
-test("a person block shows Regionen, zutreffende Broker and Entwürfe as on the panel", () => {
-  const view = cardView(states(person("aaaaaaaaaaaa", "Anna", 1234, { regions: 3, drafts: 5 })), {}, "de");
+test("a person block shows the five counts in the panel's order and labels", () => {
+  const extra = { regions: 3, drafts: 5, approved: 3, sent: 2, needs_attention: 0 };
+  const view = cardView(states(person("aaaaaaaaaaaa", "Anna", 1234, extra)), {}, "de");
   assert.deepEqual(view.persons[0].tiles, [
     { value: "3", label: "Regionen" },
     { value: "1.234", label: "zutreffende Broker" },
     { value: "5", label: "Entwürfe" },
+    { value: "3", label: "freigegeben" },
+    { value: "2", label: "gesendet" },
   ]);
+  assert.equal(view.persons[0].attention, null);
+});
+
+test("letters that need attention add a warn badge with their number", () => {
+  const view = cardView(states(person("aaaaaaaaaaaa", "Anna", 1, { needs_attention: 1 })), {}, "de");
+  assert.deepEqual(view.persons[0].attention, { text: "Zustellung unklar oder abgelehnt: 1", tone: "warn" });
+  const many = cardView(states(person("aaaaaaaaaaaa", "Anna", 1, { needs_attention: 1200 })), {}, "de");
+  assert.equal(many.persons[0].attention.text, "Zustellung unklar oder abgelehnt: 1.200");
+});
+
+test("a missing, non-numeric or zero needs_attention shows no badge", () => {
+  for (const value of [undefined, "viele", -1, 0.5, 0, "0"]) {
+    const [id, state] = person("aaaaaaaaaaaa", "Anna", 1, { needs_attention: value });
+    if (value === undefined) delete state.attributes.needs_attention;
+    assert.equal(cardView({ [id]: state }, {}, "de").persons[0].attention, null, String(value));
+  }
 });
 
 test("a friendly name without the suffix is the whole name", () => {
@@ -79,19 +103,28 @@ test("a friendly name without the suffix is the whole name", () => {
   assert.equal(cardView({ [id]: state }, {}, "de").persons[0].name, "Anna");
 });
 
-test("a missing regions and a non-numeric drafts show a dash", () => {
-  const [id, state] = person("aaaaaaaaaaaa", "Anna", 1, { drafts: "viele" });
+test("a missing regions, a non-numeric drafts and approved and a missing sent show a dash", () => {
+  const [id, state] = person("aaaaaaaaaaaa", "Anna", 1, { drafts: "viele", approved: "drei" });
   delete state.attributes.regions;
+  delete state.attributes.sent;
   const values = cardView({ [id]: state }, {}, "de").persons[0].tiles.map((tile) => tile.value);
-  assert.deepEqual(values, ["–", "1", "–"]);
+  assert.deepEqual(values, ["–", "1", "–", "–", "–"]);
+});
+
+test("a person sensor of app 0.5.0 shows dashes for the new counts and no badge", () => {
+  const [id, state] = person("aaaaaaaaaaaa", "Anna", 1, { regions: 3, drafts: 5 });
+  for (const key of ["approved", "sent", "needs_attention"]) delete state.attributes[key];
+  const block = cardView({ [id]: state }, {}, "de").persons[0];
+  assert.deepEqual(block.tiles.map((tile) => tile.value), ["3", "1", "5", "–", "–"]);
+  assert.equal(block.attention, null);
 });
 
 test("unknown attributes change nothing", () => {
   const plain = cardView(states(person("aaaaaaaaaaaa", "Anna", 1), mailbox("2", CYCLE)), {}, "de");
   const extra = cardView(
     states(
-      person("aaaaaaaaaaaa", "Anna", 1, { approved: 4, sending: 1 }),
-      mailbox("2", { ...CYCLE, approved: 9 }),
+      person("aaaaaaaaaaaa", "Anna", 1, { letters: 4, queue: 1, sending: "paused" }),
+      mailbox("2", { ...CYCLE, budget: 9, approved: 3 }),
     ),
     {},
     "de",
@@ -118,8 +151,45 @@ test("the work mailbox before the first cycle shows a dash and noch kein Zyklus"
     value: "–",
     label: "Broker mit Nachweis",
     badge: { text: "noch kein Zyklus", tone: "neutral" },
+    sending: { text: "Versand bereit", tone: "ok" },
+    sent24h: { value: "0", label: "gesendet (24 h)" },
     lastCycle: null,
   });
+});
+
+const SENDING = [
+  ["paused", "Versand pausiert", "warn"],
+  ["blocked", "Versand gestoppt", "warn"],
+  ["ready", "Versand bereit", "ok"],
+  ["off", "Versand aus", "neutral"],
+];
+
+for (const [word, text, tone] of SENDING) {
+  test(`sending ${word} gives the second badge ${text}`, () => {
+    const view = cardView(states(mailbox("3", { ...CYCLE, sending: word })), {}, "de");
+    assert.deepEqual(view.mailbox.sending, { text, tone });
+    assert.deepEqual(view.mailbox.badge, { text: "abgeschlossen", tone: "ok" });
+  });
+}
+
+test("the mails of the last 24 hours show as a number", () => {
+  const view = cardView(states(mailbox("3", { ...CYCLE, sent_24h: 4 })), {}, "de");
+  assert.deepEqual(view.mailbox.sent24h, { value: "4", label: "gesendet (24 h)" });
+});
+
+test("a work mailbox of app 0.5.0 shows only the cycle badge and a dash for the mails", () => {
+  const [id, state] = mailbox("3", CYCLE);
+  delete state.attributes.sending;
+  delete state.attributes.sent_24h;
+  const view = cardView({ [id]: state }, {}, "de");
+  assert.equal(view.mailbox.sending, null);
+  assert.deepEqual(view.mailbox.badge, { text: "abgeschlossen", tone: "ok" });
+  assert.equal(view.mailbox.sent24h.value, "–");
+});
+
+test("an unknown sending word shows no second badge", () => {
+  const view = cardView(states(mailbox("3", { ...CYCLE, sending: "sending" })), {}, "de");
+  assert.equal(view.mailbox.sending, null);
 });
 
 const BADGES = [

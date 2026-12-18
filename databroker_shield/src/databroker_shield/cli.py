@@ -264,10 +264,12 @@ def _serve(args: argparse.Namespace, env: _Env) -> int:
             recovered = sender.recover(conn)
         if recovered:
             print(sender.recovered_line(recovered), file=env.err)
-        publisher = None if token is None else _publisher(token, options, args.db, env)
+        login_refused = threading.Event()
+        publisher = (
+            None if token is None else _publisher(token, options, args.db, login_refused, env)
+        )
         installer = None if token is None else _installer(token, options, env)
         code_key = secrets.token_bytes(32)
-        login_refused = threading.Event()
         sending = (
             None
             if options.smtp is None
@@ -322,8 +324,9 @@ def _serve(args: argparse.Namespace, env: _Env) -> int:
 
 
 def _publisher(
-    token: Secret, options: AppOptions, db: str, env: _Env
+    token: Secret, options: AppOptions, db: str, login_refused: threading.Event, env: _Env
 ) -> ha_publisher.PublisherThread:
+    """The sensors' publisher; it reads the login block the sender and the panel share."""
     mailbox = options.mailbox
     return ha_publisher.PublisherThread(
         ha_publisher.Publisher(
@@ -331,6 +334,8 @@ def _publisher(
             open_database=functools.partial(store.connect, db),
             mailbox_address=None if mailbox is None else mailbox.address,
             notify_entity=options.notify_entity,
+            sending_configured=options.smtp is not None,
+            login_refused=login_refused,
             clock=env.clock,
             err=env.err,
         )

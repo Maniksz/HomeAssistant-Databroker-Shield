@@ -22,7 +22,14 @@ from pathlib import Path
 
 from databroker_shield import __version__, card_resource, ha_publisher, ha_state
 from databroker_shield.card_resource import AppSlug, build_module
-from databroker_shield.ha_state import CycleOutcome, PersonFacts, ScanWord, Snapshot, SyncWord
+from databroker_shield.ha_state import (
+    CycleOutcome,
+    PersonFacts,
+    ScanWord,
+    SendingWord,
+    Snapshot,
+    SyncWord,
+)
 
 SOURCE = Path(card_resource.__file__).with_name("databroker-shield-card.js")
 SLUG = AppSlug("a1b2c3d4_databroker_shield")
@@ -60,9 +67,26 @@ DARK = LIGHT | {
 }
 
 
-def person(key: int, name: str, applicable: int, regions: int = 2, drafts: int = 0) -> PersonFacts:
+def person(
+    key: int,
+    name: str,
+    applicable: int,
+    regions: int = 2,
+    drafts: int = 0,
+    *,
+    approved: int = 0,
+    sent: int = 0,
+    needs_attention: int = 0,
+) -> PersonFacts:
     return PersonFacts(
-        ha_key=f"{key:012x}", name=name, regions=regions, applicable=applicable, drafts=drafts
+        ha_key=f"{key:012x}",
+        name=name,
+        regions=regions,
+        applicable=applicable,
+        drafts=drafts,
+        approved=approved,
+        sent=sent,
+        needs_attention=needs_attention,
     )
 
 
@@ -78,9 +102,17 @@ def states(
     last_cycle: CycleOutcome | None = DONE,
     brokers: int | None = 4,
     blanked: tuple[int, ...] = (),
+    sending: SendingWord = SendingWord.READY,
+    sent_24h: int = 0,
 ) -> dict[str, object]:
     """The hass.states map: the app's sensors as ``ha_state`` builds them, and a foreign one."""
-    snapshot = Snapshot(persons=persons, work_mailbox_brokers=brokers, last_cycle=last_cycle)
+    snapshot = Snapshot(
+        persons=persons,
+        work_mailbox_brokers=brokers,
+        last_cycle=last_cycle,
+        sending=sending,
+        sent_24h=sent_24h,
+    )
     entities: dict[str, object] = {
         entity_id: {"entity_id": entity_id, **state.body()}
         for entity_id, state in ha_state.desired_states(snapshot).items()
@@ -96,8 +128,17 @@ def states(
 
 
 ANNA = person(1, "Anna", 7, regions=3, drafts=2)
+BERTA = person(8, "Berta", 9, regions=1, drafts=1, approved=3, sent=2, needs_attention=1)
 SCENARIOS: tuple[tuple[str, dict[str, object], dict[str, object], bool], ...] = (
     ("Eine Person", states((ANNA,)), {}, False),
+    (
+        "Fortschritt, Zustellung unklar, Versand pausiert",
+        states((BERTA, ANNA), sending=SendingWord.PAUSED, sent_24h=4),
+        {},
+        False,
+    ),
+    ("Versand gestoppt", states((ANNA,), sending=SendingWord.BLOCKED, sent_24h=1), {}, False),
+    ("Versand aus", states((ANNA,), sending=SendingWord.OFF), {}, False),
     (
         "Drei Personen",
         states((person(2, "Ben", 12, drafts=1), ANNA, person(3, "Clara", 0, regions=1))),

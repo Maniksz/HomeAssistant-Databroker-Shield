@@ -367,7 +367,15 @@ class CodeTest(SenderTestCase):
             for table in ("letter", "email_code", "send_log")
         ]
         self.assertNotIn(CODE, repr(rows))
-        snapshot = ha_store.read_snapshot(self.conn, mailbox_address=WORK, last_cycle=None, now=NOW)
+        snapshot = ha_store.read_snapshot(
+            self.conn,
+            mailbox_address=WORK,
+            last_cycle=None,
+            now=NOW,
+            sending_configured=True,
+            login_refused=False,
+        )
+        self.assertEqual(snapshot.sent_24h, 1)
         self.assertNotIn(CODE, repr(ha_state.desired_states(snapshot)))
         self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         for path in self.path.parent.glob("test.sqlite3*"):

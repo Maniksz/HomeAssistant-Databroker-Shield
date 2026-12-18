@@ -487,7 +487,12 @@ class ReplyScanTest(ScanTestCase):
         self.scan(server)
 
         snapshot = ha_store.read_snapshot(
-            self.conn, mailbox_address=MAILBOX, last_cycle=None, now=NOW
+            self.conn,
+            mailbox_address=MAILBOX,
+            last_cycle=None,
+            now=NOW,
+            sending_configured=False,
+            login_refused=False,
         )
         self.assertEqual(snapshot.work_mailbox_brokers, 1)
         self.assertEqual(

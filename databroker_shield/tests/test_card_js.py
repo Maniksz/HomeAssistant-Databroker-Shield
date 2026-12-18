@@ -41,6 +41,13 @@ SHARED_LABELS = (
     ui_text.STAT_REGIONS,
     ui_text.STAT_BROKERS,
     ui_text.STAT_DRAFTS,
+    ui_text.STAT_APPROVED,
+    ui_text.STAT_SENT,
+    ui_text.STAT_ATTENTION,
+    ui_text.SENDING_OFF,
+    ui_text.SENDING_READY,
+    ui_text.SENDING_PAUSED,
+    ui_text.SENDING_BLOCKED,
     ui_text.NO_PERSONS,
     ui_text.MAILBOX_HEADING,
     ui_text.APP_NAME,
@@ -81,11 +88,23 @@ class SharedTextTest(unittest.TestCase):
 
     def test_sensor_names_match_what_the_app_publishes(self) -> None:
         facts = ha_state.PersonFacts(
-            ha_key="0" * 12, name="Anna", regions=1, applicable=2, drafts=0
+            ha_key="0" * 12,
+            name="Anna",
+            regions=1,
+            applicable=2,
+            drafts=0,
+            approved=0,
+            sent=0,
+            needs_attention=0,
         )
-        state = ha_state.desired_states(
-            ha_state.Snapshot(persons=(facts,), work_mailbox_brokers=None, last_cycle=None)
-        )[ha_state.person_entity_id(facts.ha_key)]
+        snapshot = ha_state.Snapshot(
+            persons=(facts,),
+            work_mailbox_brokers=None,
+            last_cycle=None,
+            sending=ha_state.SendingWord.OFF,
+            sent_24h=0,
+        )
+        state = ha_state.desired_states(snapshot)[ha_state.person_entity_id(facts.ha_key)]
         friendly = state.attributes["friendly_name"]
         assert isinstance(friendly, str)
         self.assertEqual(constant("PERSON_SUFFIX"), friendly.removeprefix("Anna"))
@@ -94,7 +113,7 @@ class SharedTextTest(unittest.TestCase):
         self.assertEqual(constant("BLANK_NAME"), ha_publisher._BLANK_NAME)
 
     def test_badge_rows_use_the_published_words(self) -> None:
-        for word in (*ha_state.SyncWord, *ha_state.ScanWord):
+        for word in (*ha_state.SyncWord, *ha_state.ScanWord, *ha_state.SendingWord):
             with self.subTest(word=word):
                 self.assertIn(json.dumps(word.value), SOURCE)
 

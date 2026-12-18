@@ -148,6 +148,7 @@ class PublisherTestCase(unittest.TestCase):
         self.busy_timeout_ms = 5000
         self.err = io.StringIO()
         self.cycle = None
+        self.login_refused = threading.Event()
         self.publisher = self.new_publisher()
 
     @contextlib.contextmanager
@@ -161,12 +162,16 @@ class PublisherTestCase(unittest.TestCase):
         conn.execute(f"PRAGMA busy_timeout = {self.busy_timeout_ms}")
         return conn
 
-    def new_publisher(self, notify: NotifyEntity | None = NOTIFY) -> Publisher:
+    def new_publisher(
+        self, notify: NotifyEntity | None = NOTIFY, *, sending: bool = True
+    ) -> Publisher:
         return Publisher(
             self.core,
             open_database=lambda: self.open_database(),
             mailbox_address=WORK_ADDRESS,
             notify_entity=notify,
+            sending_configured=sending,
+            login_refused=self.login_refused,
             clock=lambda: NOW,
             err=self.err,
         )
@@ -214,7 +219,12 @@ class PublisherTestCase(unittest.TestCase):
     def expected(self) -> dict[str, dict[str, object]]:
         with self.database() as conn:
             snapshot = read_snapshot(
-                conn, mailbox_address=WORK_ADDRESS, last_cycle=self.cycle, now=NOW
+                conn,
+                mailbox_address=WORK_ADDRESS,
+                last_cycle=self.cycle,
+                now=NOW,
+                sending_configured=True,
+                login_refused=self.login_refused.is_set(),
             )
         return {key: state.body() for key, state in desired_states(snapshot).items()}
 
@@ -484,6 +494,55 @@ class DirtyPassTest(PublisherTestCase):
         calls = self.core.take_calls()
         self.assertEqual(calls[0], ("get", WORK_MAILBOX_ENTITY))
         self.assertEqual(len(calls), 1 + len(self.expected()))
+
+
+class SendingTest(PublisherTestCase):
+    """Covers R20: the work mailbox sensor shows whether mail goes out and how much did."""
+
+    def sending(self) -> tuple[object, object]:
+        attributes = self.core.bodies[WORK_MAILBOX_ENTITY]["attributes"]
+        assert isinstance(attributes, dict)
+        return attributes["sending"], attributes["sent_24h"]
+
+    def test_without_smtp_settings_the_work_mailbox_shows_sending_off(self) -> None:
+        self.publisher = self.new_publisher(sending=False)
+
+        self.publisher.run_pass()
+
+        self.assertEqual(self.sending(), ("off", 0))
+
+    def test_a_recorded_send_shows_after_the_senders_mark(self) -> None:
+        self.publisher.run_pass()
+        with self.database() as conn:
+            conn.execute(
+                "INSERT INTO send_log (kind, sent_at) VALUES ('letter', ?)", (store.utc_iso(NOW),)
+            )
+
+        self.publisher.changed()
+        self.publisher.run_pass()
+
+        self.assertEqual(self.sending(), ("ready", 1))
+        self.assertEqual(self.core.shield_bodies(), self.expected())
+
+    def test_a_login_refused_without_a_mark_shows_blocked_at_the_next_tick(self) -> None:
+        """The connection test sets the block and wakes nobody; the sender sets it after a mark."""
+        self.publisher.run_pass()
+        self.assertEqual(self.sending(), ("ready", 0))
+        self.core.take_calls()
+        opened = self.opened
+
+        self.login_refused.set()
+        self.publisher.run_pass()
+
+        self.assertEqual(self.core.take_calls(), [("post", WORK_MAILBOX_ENTITY)])
+        self.assertEqual(self.sending(), ("blocked", 0))
+        self.assertEqual(self.opened, opened + 1)
+        self.assertEqual(self.core.shield_bodies(), self.expected())
+
+        self.publisher.run_pass()
+
+        self.assertEqual(self.core.take_calls(), [("get", WORK_MAILBOX_ENTITY)])
+        self.assertEqual(self.opened, opened + 1)
 
 
 class TickTest(PublisherTestCase):

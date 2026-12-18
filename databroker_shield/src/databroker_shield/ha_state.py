@@ -6,10 +6,22 @@ address, region, broker or HA user: a person appears by display name and a
 random key, the work mailbox by fixed words.
 
 A person's sensor counts the brokers that apply to the person's first-build-out
-regions; its attributes count the person's legal regions and drafts, which
-follow the regions, the broker list and the date on their own. The
-work mailbox sensor counts the brokers with evidence for the configured mailbox
-address and gives the last cycle's outcome as fixed words.
+regions. Its attributes are counts only:
+
+- ``regions``: the person's legal regions;
+- ``drafts``: open drafts, which follow the regions, the broker list and the
+  date on their own;
+- ``approved``: approved requests not yet sent, also those of a letter whose
+  delivery is unknown or refused;
+- ``sent``: requests whose letter the mail server took;
+- ``needs_attention``: letters whose delivery is unknown or refused and that
+  still hold requests.
+
+The work mailbox sensor counts the brokers with evidence for the configured
+mailbox address. Its attributes are ``sending``, a ``SendingWord``, and
+``sent_24h``, the codes and letters sent in the last 24 hours, from the start;
+and after the first cycle ``last_cycle``, ``sync`` and ``scan``, the cycle's
+outcome as fixed words.
 """
 
 import dataclasses
@@ -42,6 +54,16 @@ class ScanWord(StrEnum):
     FAILED = "failed"
 
 
+class SendingWord(StrEnum):
+    OFF = "off"
+    """No SMTP settings."""
+    READY = "ready"
+    PAUSED = "paused"
+    """A pause of all sending lasts."""
+    BLOCKED = "blocked"
+    """A mail server refused the login; nothing goes out until the app restarts."""
+
+
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class CycleOutcome:
     """The last cycle as fixed words. Create with ``next_cycle``."""
@@ -63,6 +85,10 @@ class PersonFacts:
     applicable: int
     """The brokers on the broker list that apply to the person's first-build-out regions."""
     drafts: int
+    approved: int
+    sent: int
+    needs_attention: int
+    """Letters whose delivery is unknown or refused and that still hold requests."""
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -72,6 +98,9 @@ class Snapshot:
     """Distinct brokers with evidence for the mailbox address; None without a mailbox."""
     last_cycle: CycleOutcome | None
     """None before the first cycle since the app started."""
+    sending: SendingWord
+    sent_24h: int
+    """Codes and letters sent in the last 24 hours."""
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -154,6 +183,17 @@ def _scan_word(outcome: ScanResult | ScanNotRun | StepFailed) -> ScanWord:
     return _NOT_RUN[outcome]
 
 
+def sending_word(*, configured: bool, blocked: bool, paused: bool) -> SendingWord:
+    """Whether mail can go out, in the panel's order: a refused login outlasts any pause."""
+    if not configured:
+        return SendingWord.OFF
+    if blocked:
+        return SendingWord.BLOCKED
+    if paused:
+        return SendingWord.PAUSED
+    return SendingWord.READY
+
+
 def clean_name(name: str) -> str:
     """A name without control characters, line breaks or runs of spaces, cut to 120 characters."""
     printable = "".join(char for char in name if char.isspace() or char.isprintable())
@@ -181,6 +221,9 @@ def _person_state(person: PersonFacts) -> EntityState:
             "icon": "mdi:account-search",
             "regions": person.regions,
             "drafts": person.drafts,
+            "approved": person.approved,
+            "sent": person.sent,
+            "needs_attention": person.needs_attention,
         },
     )
 
@@ -192,6 +235,8 @@ def _work_mailbox_state(snapshot: Snapshot) -> EntityState:
         "unit_of_measurement": "Broker",
         "icon": "mdi:email-search",
         "state_class": "measurement",
+        "sending": snapshot.sending.value,
+        "sent_24h": snapshot.sent_24h,
     }
     if cycle is None:
         return EntityState(entity_id=WORK_MAILBOX_ENTITY, state=_UNKNOWN, attributes=attributes)

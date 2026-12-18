@@ -4,6 +4,7 @@ Pure module: a snapshot in, entity states and a digest out. Every expected
 value here is written out by hand.
 """
 
+import dataclasses
 import json
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -19,6 +20,7 @@ from databroker_shield.ha_state import (
     PersonFacts,
     PersonScope,
     ScanWord,
+    SendingWord,
     Snapshot,
     SyncWord,
     clean_name,
@@ -26,6 +28,7 @@ from databroker_shield.ha_state import (
     diff,
     digest,
     next_cycle,
+    sending_word,
 )
 from databroker_shield.matching import FolderRole
 from databroker_shield.requests import Derived
@@ -34,8 +37,26 @@ from databroker_shield.sync import Totals
 
 STARTED = datetime(2026, 12, 17, 10, 30, 5, 123456, tzinfo=timezone(timedelta(hours=1)))
 WORK = "sensor.databroker_shield_work_mailbox"
-ERIKA = PersonFacts(ha_key="0a1b2c3d4e5f", name="Erika Muster", regions=2, applicable=42, drafts=0)
-MAX = PersonFacts(ha_key="f5e4d3c2b1a0", name="Max Muster", regions=0, applicable=0, drafts=3)
+ERIKA = PersonFacts(
+    ha_key="0a1b2c3d4e5f",
+    name="Erika Muster",
+    regions=2,
+    applicable=42,
+    drafts=0,
+    approved=3,
+    sent=2,
+    needs_attention=1,
+)
+MAX = PersonFacts(
+    ha_key="f5e4d3c2b1a0",
+    name="Max Muster",
+    regions=0,
+    applicable=0,
+    drafts=3,
+    approved=0,
+    sent=0,
+    needs_attention=0,
+)
 DONE = CycleOutcome(started=STARTED, sync=SyncWord.OK, scan=ScanWord.DONE, scan_finished=True)
 
 SYNC_DONE = SyncDone(
@@ -56,8 +77,20 @@ SCAN_DONE = scan.ScanResult(
 SECRET_LINE = StepFailed("imap: login failed for sentinel-user@example.org (pw sentinel-pw)")
 
 
-def _snapshot(*persons: PersonFacts, work: int | None = 2, cycle=DONE) -> Snapshot:
-    return Snapshot(persons=persons, work_mailbox_brokers=work, last_cycle=cycle)
+def _snapshot(
+    *persons: PersonFacts,
+    work: int | None = 2,
+    cycle=DONE,
+    sending: SendingWord = SendingWord.READY,
+    sent_24h: int = 4,
+) -> Snapshot:
+    return Snapshot(
+        persons=persons,
+        work_mailbox_brokers=work,
+        last_cycle=cycle,
+        sending=sending,
+        sent_24h=sent_24h,
+    )
 
 
 def _report(sync, scanned) -> CycleReport:
@@ -65,8 +98,11 @@ def _report(sync, scanned) -> CycleReport:
 
 
 class PersonSensorTest(unittest.TestCase):
-    def test_person_sensor_shows_applicable_brokers_with_the_region_and_draft_counts(self) -> None:
-        """Covers R1, R13 and KTD3: random-key entity ID, German name, no state_class."""
+    def test_person_sensor_shows_applicable_brokers_with_its_request_counts(self) -> None:
+        """Covers R1, R13, R20 and KTD3: random-key entity ID, German name, no state_class.
+
+        The state, ``friendly_name``, ``regions`` and ``drafts`` keep their 0.5.0 meaning (Q9).
+        """
         states = desired_states(_snapshot(ERIKA))
 
         self.assertEqual(
@@ -80,6 +116,9 @@ class PersonSensorTest(unittest.TestCase):
                     "icon": "mdi:account-search",
                     "regions": 2,
                     "drafts": 0,
+                    "approved": 3,
+                    "sent": 2,
+                    "needs_attention": 1,
                 },
             ),
         )
@@ -119,6 +158,9 @@ class PersonSensorTest(unittest.TestCase):
                     "icon": "mdi:account-search",
                     "regions": 0,
                     "drafts": 3,
+                    "approved": 0,
+                    "sent": 0,
+                    "needs_attention": 0,
                 },
             },
         )
@@ -142,9 +184,7 @@ class CleanNameTest(unittest.TestCase):
         self.assertEqual(clean_name("x" * 119 + " yz"), "x" * 119)
 
     def test_a_long_name_is_cut_in_the_display_name(self) -> None:
-        person = PersonFacts(
-            ha_key="0a1b2c3d4e5f", name="E" * 200, regions=1, applicable=1, drafts=0
-        )
+        person = dataclasses.replace(ERIKA, name="E" * 200)
 
         state = desired_states(_snapshot(person))["sensor.databroker_shield_person_0a1b2c3d4e5f"]
 
@@ -153,7 +193,7 @@ class CleanNameTest(unittest.TestCase):
 
 class WorkMailboxSensorTest(unittest.TestCase):
     def test_work_mailbox_counts_brokers_with_the_last_cycle_as_fixed_words(self) -> None:
-        """Covers R3 and KTD13: only this sensor has state_class measurement."""
+        """Covers R3, R20 and KTD13: only this sensor has state_class measurement."""
         self.assertEqual(
             desired_states(_snapshot(work=2))[WORK],
             EntityState(
@@ -164,6 +204,8 @@ class WorkMailboxSensorTest(unittest.TestCase):
                     "unit_of_measurement": "Broker",
                     "icon": "mdi:email-search",
                     "state_class": "measurement",
+                    "sending": "ready",
+                    "sent_24h": 4,
                     "last_cycle": "2026-12-17T09:30:05+00:00",
                     "sync": "ok",
                     "scan": "done",
@@ -181,7 +223,8 @@ class WorkMailboxSensorTest(unittest.TestCase):
         self.assertEqual((state.state, state.attributes["scan"]), ("unknown", "skipped"))
 
     def test_before_the_first_cycle_the_state_is_unknown_without_cycle_attributes(self) -> None:
-        state = desired_states(_snapshot(work=2, cycle=None))[WORK]
+        """Sending does not wait for a cycle: its word and count show from the start."""
+        state = desired_states(_snapshot(work=2, cycle=None, sending=SendingWord.OFF))[WORK]
 
         self.assertEqual(state.state, "unknown")
         self.assertEqual(
@@ -191,8 +234,16 @@ class WorkMailboxSensorTest(unittest.TestCase):
                 "unit_of_measurement": "Broker",
                 "icon": "mdi:email-search",
                 "state_class": "measurement",
+                "sending": "off",
+                "sent_24h": 4,
             },
         )
+
+    def test_each_sending_word_and_count_reaches_the_work_mailbox_sensor(self) -> None:
+        for word in SendingWord:
+            with self.subTest(word=word):
+                attributes = desired_states(_snapshot(sending=word, sent_24h=0))[WORK].attributes
+                self.assertEqual((attributes["sending"], attributes["sent_24h"]), (word.value, 0))
 
     def test_until_a_scan_has_finished_the_state_is_unknown(self) -> None:
         waiting = CycleOutcome(
@@ -271,6 +322,36 @@ class NextCycleTest(unittest.TestCase):
             self.assertNotIn(sentinel, shown)
 
 
+class SendingWordTest(unittest.TestCase):
+    """Covers R20 in the panel's order: off, then a refused login, then a pause, else ready."""
+
+    def test_without_smtp_settings_sending_is_off_whatever_else_holds(self) -> None:
+        for blocked in (False, True):
+            for paused in (False, True):
+                with self.subTest(blocked=blocked, paused=paused):
+                    self.assertIs(
+                        sending_word(configured=False, blocked=blocked, paused=paused),
+                        SendingWord.OFF,
+                    )
+
+    def test_a_refused_login_outlasts_a_pause(self) -> None:
+        for paused in (False, True):
+            with self.subTest(paused=paused):
+                self.assertIs(
+                    sending_word(configured=True, blocked=True, paused=paused),
+                    SendingWord.BLOCKED,
+                )
+
+    def test_a_pause_shows_paused_and_otherwise_sending_is_ready(self) -> None:
+        self.assertIs(sending_word(configured=True, blocked=False, paused=True), SendingWord.PAUSED)
+        self.assertIs(sending_word(configured=True, blocked=False, paused=False), SendingWord.READY)
+
+    def test_the_words_are_the_four_the_card_knows(self) -> None:
+        self.assertEqual(
+            [word.value for word in SendingWord], ["off", "ready", "paused", "blocked"]
+        )
+
+
 class DiffTest(unittest.TestCase):
     def setUp(self) -> None:
         self.sent = desired_states(_snapshot(ERIKA, MAX))
@@ -279,9 +360,7 @@ class DiffTest(unittest.TestCase):
         self.assertEqual(diff(desired_states(_snapshot(ERIKA, MAX)), self.sent), Changes((), ()))
 
     def test_a_changed_draft_count_posts_only_that_sensor(self) -> None:
-        drafted = PersonFacts(
-            ha_key=ERIKA.ha_key, name=ERIKA.name, regions=2, applicable=42, drafts=42
-        )
+        drafted = dataclasses.replace(ERIKA, drafts=42)
         desired = desired_states(_snapshot(drafted, MAX))
 
         self.assertEqual(
@@ -291,13 +370,34 @@ class DiffTest(unittest.TestCase):
 
     def test_a_changed_region_count_posts_only_that_sensor(self) -> None:
         """Covers R13."""
-        added = PersonFacts(ha_key=MAX.ha_key, name=MAX.name, regions=1, applicable=0, drafts=3)
+        added = dataclasses.replace(MAX, regions=1)
         desired = desired_states(_snapshot(ERIKA, added))
 
         self.assertEqual(
             diff(desired, self.sent),
             Changes(posts=(desired["sensor.databroker_shield_person_f5e4d3c2b1a0"],), deletes=()),
         )
+
+    def test_a_changed_request_count_posts_only_that_sensor(self) -> None:
+        """Covers R20: approving, sending and a letter's trouble each reach the sensor."""
+        for change in ({"approved": 4}, {"sent": 3}, {"needs_attention": 0}):
+            with self.subTest(change=change):
+                desired = desired_states(_snapshot(dataclasses.replace(ERIKA, **change), MAX))
+
+                self.assertEqual(
+                    diff(desired, self.sent).posts,
+                    (desired["sensor.databroker_shield_person_0a1b2c3d4e5f"],),
+                )
+
+    def test_a_changed_sending_word_or_count_posts_only_the_work_mailbox(self) -> None:
+        for snapshot in (
+            _snapshot(ERIKA, MAX, sending=SendingWord.PAUSED),
+            _snapshot(ERIKA, MAX, sent_24h=5),
+        ):
+            with self.subTest(snapshot=snapshot):
+                desired = desired_states(snapshot)
+
+                self.assertEqual(diff(desired, self.sent).posts, (desired[WORK],))
 
     def test_a_removed_person_deletes_only_that_sensor(self) -> None:
         self.assertEqual(

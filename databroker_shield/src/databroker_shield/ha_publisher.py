@@ -2,8 +2,10 @@
 
 One ``Publisher.run_pass`` per wake (KTD5). A pass marked dirty opens the
 database, reads the snapshot and the pending notices, and closes it again; the
-mark is cleared only by a read that succeeded. Then it sends the difference
-between the desired states and the states it sent (KTD4). A plain tick reads
+mark is cleared only by a read that succeeded. A login block the snapshot has
+not read yet counts as a mark, so a block set by the connection test, which
+wakes nobody, or by the sender after its mark shows by the next tick. Then it
+sends the difference between the desired states and the states it sent (KTD4). A plain tick reads
 the work mailbox sensor and sends again only what Core did not take; a 404
 there, or a 201 for a sensor it had sent, means Core lost its states, and every
 desired state is sent again. After a cycle, and when Core answers again after
@@ -125,6 +127,8 @@ class Publisher:
         open_database: Callable[[], sqlite3.Connection],
         mailbox_address: str | None,
         notify_entity: NotifyEntity | None,
+        sending_configured: bool,
+        login_refused: threading.Event,
         clock: Callable[[], datetime],
         err: TextIO,
     ) -> None:
@@ -132,6 +136,9 @@ class Publisher:
         self._open_database = open_database
         self._mailbox_address = mailbox_address
         self._notify_entity = notify_entity
+        self._sending_configured = sending_configured
+        self._login_refused = login_refused
+        """Shared with the sender and the connection test, which set it."""
         self._clock = clock
         self._err = err
         # Written by the panel and the serve loop, under the lock.
@@ -142,6 +149,7 @@ class Publisher:
         self._cycle: CycleOutcome | None = None
         # Owned by the pass alone.
         self._marks_read = 0
+        self._blocked_read = False
         self._cycles_notified = 0
         self._desired: dict[str, EntityState] = {}
         self._sent: dict[str, EntityState | None] = {}
@@ -185,10 +193,11 @@ class Publisher:
             self._record(self._unrecorded)
         with self._lock:
             marks, cycles, cycle = self._marks, self._cycles, self._cycle
-        dirty = marks != self._marks_read
-        if dirty and not self._read(cycle):
+        blocked = self._login_refused.is_set()
+        dirty = marks != self._marks_read or blocked != self._blocked_read
+        if dirty and not self._read(cycle, blocked):
             return
-        self._marks_read = marks
+        self._marks_read, self._blocked_read = marks, blocked
         before = self._seen
         failure = self._send_states(dirty)
         if failure is not None:
@@ -199,7 +208,7 @@ class Publisher:
             self._notify()
             self._cycles_notified = cycles
 
-    def _read(self, cycle: CycleOutcome | None) -> bool:
+    def _read(self, cycle: CycleOutcome | None, blocked: bool) -> bool:
         """Read the snapshot and pending notices; False when the database is busy."""
         try:
             with closing(self._open_database()) as conn:
@@ -208,6 +217,8 @@ class Publisher:
                     mailbox_address=self._mailbox_address,
                     last_cycle=cycle,
                     now=self._clock(),
+                    sending_configured=self._sending_configured,
+                    login_refused=blocked,
                 )
                 if self._notify_entity is not None:
                     self._pending = pending_notices(conn, mailbox_address=self._mailbox_address)

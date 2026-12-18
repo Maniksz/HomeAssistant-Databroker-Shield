@@ -23,9 +23,13 @@ const TEXT = {
   regions: "Regionen",
   brokers: "zutreffende Broker",
   drafts: "Entwürfe",
+  approved: "freigegeben",
+  sent: "gesendet",
+  attention: "Zustellung unklar oder abgelehnt",
   noPersons: "Noch keine Person angelegt.",
   mailbox: "Arbeits-Postfach",
   evidence: "Broker mit Nachweis",
+  sent24h: "gesendet (24 h)",
   lastCycle: "Letzter Zyklus",
   open: "Panel öffnen",
   noData: "Noch keine Daten von Databroker Shield",
@@ -43,11 +47,16 @@ const SCAN_FAILED = { text: "Scan fehlgeschlagen", tone: "warn" };
 const NO_MAILBOX = { text: "kein Postfach", tone: "neutral" };
 const WAITING = { text: "wartet auf Broker-Liste", tone: "neutral" };
 const FINISHED = { text: "abgeschlossen", tone: "ok" };
+const SENDING_OFF = { text: "Versand aus", tone: "neutral" };
+const SENDING_READY = { text: "Versand bereit", tone: "ok" };
+const SENDING_PAUSED = { text: "Versand pausiert", tone: "warn" };
+const SENDING_BLOCKED = { text: "Versand gestoppt", tone: "warn" };
 
 /**
  * The card's content as plain data, from the hass.states map.
  * Reads only the app's sensors: their states and the attributes friendly_name,
- * regions, drafts, last_cycle, sync and scan.
+ * regions, drafts, approved, sent, needs_attention, last_cycle, sync, scan,
+ * sending and sent_24h.
  */
 export function cardView(states, config, locale) {
   const numbers = new Intl.NumberFormat(locale);
@@ -86,8 +95,18 @@ function personBlock(id, state, numbers) {
       { value: count(attributes.regions, numbers), label: TEXT.regions },
       { value: count(state.state, numbers), label: TEXT.brokers },
       { value: count(attributes.drafts, numbers), label: TEXT.drafts },
+      { value: count(attributes.approved, numbers), label: TEXT.approved },
+      { value: count(attributes.sent, numbers), label: TEXT.sent },
     ],
+    attention: attention(attributes.needs_attention, numbers),
   };
+}
+
+/** A warn badge with the number of letters that need attention; null for none or no number. */
+function attention(value, numbers) {
+  const shown = count(value, numbers);
+  if (shown === DASH || Number(value) === 0) return null;
+  return { text: `${TEXT.attention}: ${shown}`, tone: "warn" };
 }
 
 function mailboxBlock(state, numbers, locale) {
@@ -96,6 +115,8 @@ function mailboxBlock(state, numbers, locale) {
     value: count(state.state, numbers),
     label: TEXT.evidence,
     badge: badge(attributes.sync, attributes.scan),
+    sending: sendingBadge(attributes.sending),
+    sent24h: { value: count(attributes.sent_24h, numbers), label: TEXT.sent24h },
     lastCycle: when(attributes.last_cycle, locale),
   };
 }
@@ -117,6 +138,15 @@ function badge(sync, scan) {
   if (scan === "skipped") return NO_MAILBOX;
   if (scan === "waiting") return WAITING;
   if (sync === "ok" && scan === "done") return FINISHED;
+  return null;
+}
+
+/** The badge for the sending word; null for a missing or unknown word, as before 0.6.0. */
+function sendingBadge(sending) {
+  if (sending === "off") return SENDING_OFF;
+  if (sending === "ready") return SENDING_READY;
+  if (sending === "paused") return SENDING_PAUSED;
+  if (sending === "blocked") return SENDING_BLOCKED;
   return null;
 }
 
@@ -175,18 +205,29 @@ function stats(tiles) {
   return node;
 }
 
+/** A block's heading with its badges; a badge that is null is left out. */
+function blockHead(title, badges) {
+  const head = el("div", "block-head");
+  head.append(el("h3", "name", title));
+  const shown = badges.filter((entry) => entry !== null);
+  if (shown.length > 0) {
+    const row = el("div", "badges");
+    row.append(...shown.map((entry) => el("span", `badge ${entry.tone}`, entry.text)));
+    head.append(row);
+  }
+  return head;
+}
+
 function personSection(block) {
   const node = el("section", "person");
-  node.append(el("h3", "name", block.name), stats(block.tiles));
+  node.append(blockHead(block.name, [block.attention]), stats(block.tiles));
   return node;
 }
 
 function mailboxSection(block) {
   const node = el("section", "mailbox");
-  const head = el("div", "mailbox-head");
-  head.append(el("h3", "name", TEXT.mailbox));
-  if (block.badge !== null) head.append(el("span", `badge ${block.badge.tone}`, block.badge.text));
-  node.append(head, stats([{ value: block.value, label: block.label }]));
+  const tiles = [{ value: block.value, label: block.label }, block.sent24h];
+  node.append(blockHead(TEXT.mailbox, [block.badge, block.sending]), stats(tiles));
   if (block.lastCycle !== null) {
     node.append(el("p", "hint", `${TEXT.lastCycle}: ${block.lastCycle}`));
   }
@@ -266,8 +307,9 @@ ha-card { height: 100%; box-sizing: border-box; font-size: 14px; line-height: 20
 .stat-num { display: block; font-size: 28px; line-height: 36px; }
 .stat-label { font-size: 12px; line-height: 16px; color: var(--secondary-text-color); overflow-wrap: break-word; hyphens: auto; }
 .mailbox { margin: 16px -16px 0; padding: 16px 16px 0; border-top: 1px solid var(--divider-color); }
-.mailbox-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 16px; margin: 0 0 8px; }
-.mailbox-head .name { margin: 0; }
+.block-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 16px; margin: 0 0 8px; }
+.block-head .name { margin: 0; }
+.badges { display: flex; flex-wrap: wrap; gap: 4px; }
 .badge { padding: 2px 8px; border-radius: 8px; font-size: 12px; line-height: 16px; font-weight: 500; color: var(--primary-text-color); background-color: var(--secondary-background-color); }
 .badge.warn { color: color-mix(in srgb, var(--warning-color) 45%, var(--primary-text-color)); background-color: color-mix(in srgb, var(--warning-color) 20%, transparent); }
 .badge.ok { color: color-mix(in srgb, var(--success-color) 45%, var(--primary-text-color)); background-color: color-mix(in srgb, var(--success-color) 20%, transparent); }
@@ -318,7 +360,7 @@ function defineCard() {
     getCardSize() {
       const view = this._view;
       if (view === undefined) return 3;
-      return 1 + 3 * view.persons.length + (view.mailbox === null ? 0 : 2);
+      return 1 + 4 * view.persons.length + (view.mailbox === null ? 0 : 2);
     }
 
     getGridOptions() {

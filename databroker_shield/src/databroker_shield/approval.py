@@ -56,6 +56,11 @@ _TO_DRAFT = (
     " approved_text_sha = NULL, approved_broker_sha = NULL, letter_id = NULL"
 )
 """Returns requests to draft; the caller adds the WHERE clause."""
+_NEEDS_ATTENTION = (
+    f"l.state IN ('{LetterState.UNKNOWN.value}', '{LetterState.REFUSED.value}')"
+    " AND EXISTS (SELECT 1 FROM request r WHERE r.letter_id = l.id)"
+)
+"""A letter ``l`` whose delivery is unknown or refused and that still holds requests."""
 
 
 class Approval(StrEnum):
@@ -500,10 +505,8 @@ def _attention(
 ) -> tuple[AttentionLetter, ...]:
     rows = conn.execute(
         "SELECT l.id, l.broker_key, l.state, l.created_at FROM letter l"
-        " WHERE l.person_id = ? AND l.state IN (?, ?)"
-        " AND EXISTS (SELECT 1 FROM request r WHERE r.letter_id = l.id)"
-        " ORDER BY l.created_at, l.id",
-        (person_id, LetterState.UNKNOWN.value, LetterState.REFUSED.value),
+        f" WHERE l.person_id = ? AND {_NEEDS_ATTENTION} ORDER BY l.created_at, l.id",
+        (person_id,),
     )
     return tuple(
         AttentionLetter(
@@ -514,6 +517,14 @@ def _attention(
         )
         for letter_id, broker_key, state, created_at in rows
     )
+
+
+def attention_counts(conn: sqlite3.Connection) -> dict[int, int]:
+    """Per person ID, how many letters ``Review.attention`` lists; none leaves the person out."""
+    rows = conn.execute(
+        f"SELECT l.person_id, count(*) FROM letter l WHERE {_NEEDS_ATTENTION} GROUP BY 1"
+    )
+    return dict(rows.fetchall())
 
 
 def _sent_letters(conn: sqlite3.Connection, person_id: int) -> int:
