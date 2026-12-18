@@ -58,6 +58,7 @@ from databroker_shield.ha_state import (
     next_cycle,
 )
 from databroker_shield.ha_store import pending_notices, read_snapshot, record_sent
+from databroker_shield.pass_thread import PassThread
 from databroker_shield.service import CycleReport
 from databroker_shield.settings import NotifyEntity
 
@@ -386,31 +387,25 @@ class PublisherThread:  # pragma: no mutate block
 
     def __init__(self, publisher: Publisher) -> None:
         self._publisher = publisher
-        self._wake = threading.Event()
-        self._stopping = threading.Event()
-        self._thread = threading.Thread(target=self._run, name="ha-publisher", daemon=True)
+        self._loop = PassThread("ha-publisher", self._pass, join_seconds=TICK_SECONDS)
 
     def start(self) -> None:
-        self._thread.start()
+        self._loop.start()
 
     def changed(self) -> None:
         """The panel's ``on_change``: mark and wake."""
         self._publisher.changed()
-        self._wake.set()
+        self._loop.wake()
 
     def cycle_done(self, report: CycleReport) -> None:
         """The serve loop's cycle callback: mark with the report and wake."""
         self._publisher.cycle_done(report)
-        self._wake.set()
+        self._loop.wake()
 
     def stop(self) -> None:
         """End the thread after its current pass; a pass stuck longer than a tick is left behind."""
-        self._stopping.set()
-        self._wake.set()
-        self._thread.join(TICK_SECONDS)
+        self._loop.stop()
 
-    def _run(self) -> None:
-        while not self._stopping.is_set():
-            self._publisher.run_pass()
-            self._wake.wait(TICK_SECONDS)
-            self._wake.clear()
+    def _pass(self) -> float:
+        self._publisher.run_pass()
+        return TICK_SECONDS

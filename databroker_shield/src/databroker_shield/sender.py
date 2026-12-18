@@ -40,6 +40,7 @@ from databroker_shield import approval, confirmation, contacts, letters
 from databroker_shield.approval import Claimable
 from databroker_shield.confirmation import Code, CodeMail, random_code
 from databroker_shield.letters import Letter, PreviousRound, RandomBytes
+from databroker_shield.pass_thread import PassThread
 from databroker_shield.requests import LetterState, StoredRequest
 from databroker_shield.sending import (
     SPACING,
@@ -477,26 +478,15 @@ class SenderThread:  # pragma: no mutate block
     """Runs a sender's passes in a daemon thread: one now, then at each wake or when due."""
 
     def __init__(self, sender: Passes) -> None:
-        self._sender = sender
-        self._wake = threading.Event()
-        self._stopping = threading.Event()
-        self._thread = threading.Thread(target=self._run, name="sender", daemon=True)
+        self._loop = PassThread("sender", sender.run_pass, join_seconds=TICK_SECONDS)
 
     def start(self) -> None:
-        self._thread.start()
+        self._loop.start()
 
     def wake(self) -> None:
         """The panel's ``on_change``: something may wait to be sent."""
-        self._wake.set()
+        self._loop.wake()
 
     def stop(self) -> None:
         """End the thread after its current pass; a pass stuck longer than a tick is left behind."""
-        self._stopping.set()
-        self._wake.set()
-        self._thread.join(TICK_SECONDS)
-
-    def _run(self) -> None:
-        while not self._stopping.is_set():
-            wait = self._sender.run_pass()
-            self._wake.wait(wait)
-            self._wake.clear()
+        self._loop.stop()
