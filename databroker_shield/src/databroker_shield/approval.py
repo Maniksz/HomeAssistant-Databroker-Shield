@@ -350,25 +350,23 @@ def recheck(
         if line.stored is not None:
             by_broker.setdefault(line.request.broker_key, []).append(line)
     keep: dict[str, tuple[StoredRequest, ...]] = {}
+    recipients: dict[str, str] = {}
     drop: list[int] = []
     for key, lines in by_broker.items():
         gone = [line for line in lines if _no_longer_applies(line)]
-        if all(line.current() for line in lines if line not in gone):
+        kept = [line for line in lines if line not in gone]
+        if all(line.current() for line in kept):
             drop += [line.request.id for line in gone]
-            kept = tuple(line.request for line in lines if line not in gone)
             if kept:
-                keep[key] = kept
+                keep[key] = tuple(line.request for line in kept)
+                # Only a kept line's stamp is current; a dropped one may name an old address.
+                recipients[key] = kept[0].stored.recipient
         else:
             drop += [line.request.id for line in lines]
     conn.executemany(
         f"{_TO_DRAFT} WHERE id = ? AND status = 'approved' AND letter_id IS NULL",
         [(request_id,) for request_id in drop],
     )
-    recipients = {
-        line.request.broker_key: line.stored.recipient
-        for line in snapshot.lines
-        if line.stored is not None and line.request.broker_key in keep
-    }
     return Claimable(person=person, records=snapshot.records, brokers=keep, recipients=recipients)
 
 

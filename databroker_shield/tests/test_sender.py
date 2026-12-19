@@ -920,6 +920,30 @@ class ClaimCheckTest(SenderTestCase):
         )
         self.assertEqual(self.statuses("ca-1003")["gdpr"], ("approved", None))
 
+    def test_a_kept_gdpr_request_goes_to_the_reapproved_address_not_the_dropped_ccpas(
+        self,
+    ) -> None:
+        self.assert_kept_law_goes_to_the_new_address(lost="california", kept="gdpr")
+
+    def test_a_kept_ccpa_request_goes_to_the_reapproved_address_not_the_dropped_gdprs(
+        self,
+    ) -> None:
+        self.assert_kept_law_goes_to_the_new_address(lost="eu", kept="ccpa")
+
+    def assert_kept_law_goes_to_the_new_address(self, *, lost: str, kept: str) -> None:
+        """A request dropped at the claim never lends its stamped address to the letter."""
+        new = "privacy@new-broker.example.org"
+        self.approve()
+        people.remove_owned_region(self.conn, A, self.erika, people.parse_region_code(lost))
+        requests.derive_drafts(self.conn, now=NOW, person_id=self.erika)
+        self.set_broker_field("ca-1000", "email", new)
+        self.approve()
+
+        self.run_pass(self.sender())
+
+        self.assertEqual(self.mailed_to(), [new])
+        self.assertEqual(self.statuses("ca-1000")[kept][0], "sent")
+
     def test_a_changed_broker_name_returns_that_brokers_requests_to_draft(self) -> None:
         self.approve()
         self.set_broker_field("ca-1000", "name", "Renamed Advertising Ltd")
