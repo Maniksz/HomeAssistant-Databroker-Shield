@@ -299,7 +299,7 @@ The panel shows the state of sending on the card **Stand** and on the mailbox pa
 | Answer of the mail server | What happens |
 |---|---|
 | Daily quota used up (`5.4.5`) | All sending pauses for 24 hours: `Der Mailserver meldet sein Tageslimit erreicht` (the mail server reports its daily limit reached). |
-| Suspected spam (`5.7.1`) | All sending pauses for 24 hours: `Der Mailserver hält die Mails für Spam` (the mail server takes the mails for spam). |
+| Suspected spam (`5.7.1`) | All sending pauses for 24 hours: `Der Mailserver hält die Mails für Spam` (the mail server takes the mails for spam). If the answer came for the recipient or after the content, it is about that one mail: the letter also counts as refused and waits for the owner, so it is not tried again first after the pause; a code is dropped like a refused one. |
 | Slow down (`421` with `4.7.x`, or `454`) | All sending pauses for 2 hours: `Der Mailserver bremst den Versand` (the mail server slows sending down). |
 | Login refused (`535` or `534`, or no login offered) | Sending stops until the app restarts, and so does the connection test. |
 | No connection, TLS failed, or another temporary error before the mail was handed over | Nothing was handed over. The mail stays queued and is tried again after the pause between two mails. |

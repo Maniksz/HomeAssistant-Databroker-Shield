@@ -339,6 +339,16 @@ class CodeTest(SenderTestCase):
         self.assertEqual(self.count("email_code"), 0)
         self.assertEqual(self.conn.execute("SELECT kind FROM send_log").fetchall(), [("code",)])
 
+    def test_a_code_the_server_calls_spam_is_dropped_like_a_refused_one(self) -> None:
+        self.queue_code()
+        self.server.script = Script(replies={Step.CONTENT: "550 5.7.1"})
+
+        self.run_pass(self.sender())
+
+        self.assertEqual(self.count("email_code"), 0)
+        self.assertEqual(self.conn.execute("SELECT kind FROM send_log").fetchall(), [("code",)])
+        self.assertEqual(self.count("send_pause"), 1)
+
     def test_a_refused_code_asked_for_again_meanwhile_keeps_the_new_request(self) -> None:
         self.queue_code()
 
@@ -563,6 +573,34 @@ class LetterTest(SenderTestCase):
         self.assertEqual(self.mailed_to(), [self.addresses["ca-1002"]])
         self.assertEqual(self.count("send_log"), 2)
         self.assertNotIn("could not reach", self.err.getvalue())
+
+    def test_a_letter_the_server_calls_spam_at_rcpt_is_refused_and_sending_pauses(self) -> None:
+        self.assert_spam_refuses_the_letter(Step.RCPT)
+
+    def test_a_letter_the_server_calls_spam_after_the_content_is_refused_too(self) -> None:
+        self.assert_spam_refuses_the_letter(Step.CONTENT)
+
+    def assert_spam_refuses_the_letter(self, step: Step) -> None:
+        """A 5.7.1 about this mail stops this letter, not every letter after each pause."""
+        self.approve()
+        self.server.script = Script(replies={step: "550 5.7.1"})
+        sending = self.sender()
+
+        self.run_pass(sending)
+        paused = self.conn.execute("SELECT reason FROM send_pause").fetchall()
+        self.server.script = Script()
+        self.run_pass(sending, after=timedelta(hours=25))
+
+        self.assertEqual(paused, [("spam",)])
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT broker_key, smtp_code FROM letter WHERE state = 'refused'"
+            ).fetchall(),
+            [("ca-1000", "550")],
+        )
+        self.assertEqual({status for status, _ in self.statuses("ca-1000").values()}, {"approved"})
+        self.assertEqual(self.mailed_to(), [self.addresses["ca-1002"]])
+        self.assertEqual(self.contacted().keys(), {"ca-1002"})
 
     def test_an_unexpected_smtp_error_leaves_the_letter_unknown(self) -> None:
         self.approve()

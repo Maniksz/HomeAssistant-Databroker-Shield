@@ -355,7 +355,7 @@ class Sender:
         match outcome:
             case Sent() | Unknown():
                 confirmation.record_code_sent(conn, mail, key=self._code_key, now=now)
-            case Refused():
+            case Refused() | Spam(code=int()):
                 confirmation.drop_refused_code(conn, mail)
             case _:  # before DATA: the code stays queued for a later pass
                 conn.execute("DELETE FROM send_log WHERE id = ?", (mail.log_id,))
@@ -424,7 +424,9 @@ def _write_letter(
                 "UPDATE letter SET state = ? WHERE id = ?", (LetterState.UNKNOWN, claim.id)
             )
             _contacted(conn, claim.broker_key, claim.created_at)
-        case Refused(code=code):
+        case Refused(code=code) | Spam(code=int(code)):
+            # A spam verdict about this mail refuses it, so it waits for the owner instead
+            # of being claimed again first after every pause.
             conn.execute(
                 "UPDATE letter SET state = ?, smtp_code = ? WHERE id = ?",
                 (LetterState.REFUSED, str(code), claim.id),

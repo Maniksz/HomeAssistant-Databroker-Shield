@@ -144,7 +144,7 @@ class SentinelTest(SmtpTestCase):
             ("transient", {"replies": {Step.MAIL: "451 4.3.0"}}, Transient(code=451)),
             ("quota", {"replies": {Step.CONTENT: "550 5.4.5"}}, Quota()),
             ("rate limited", {"replies": {Step.MAIL: "421 4.7.0"}}, RateLimited()),
-            ("spam", {"replies": {Step.CONTENT: "550 5.7.1"}}, Spam()),
+            ("spam", {"replies": {Step.CONTENT: "550 5.7.1"}}, Spam(code=550)),
             ("login refused", {"replies": {Step.AUTH: "535 5.7.8"}}, LoginRefused()),
             ("connect failed", {"drop": Step.RCPT}, ConnectFailed()),
         ]
@@ -322,7 +322,9 @@ class OutcomeTest(SmtpTestCase):
             ("quota", {Step.CONTENT: "550 5.4.5"}, Quota()),
             ("rate 421 4.7.0", {Step.MAIL: "421 4.7.0"}, RateLimited()),
             ("rate 454", {Step.RCPT: "454 4.7.0"}, RateLimited()),
-            ("spam", {Step.CONTENT: "550 5.7.1"}, Spam()),
+            ("spam at the sender", {Step.MAIL: "550 5.7.1"}, Spam()),
+            ("spam at the recipient", {Step.RCPT: "550 5.7.1"}, Spam(code=550)),
+            ("spam after the content", {Step.CONTENT: "554 5.7.1"}, Spam(code=554)),
         ]
         for label, replies, expected in cases:
             with self.subTest(label):

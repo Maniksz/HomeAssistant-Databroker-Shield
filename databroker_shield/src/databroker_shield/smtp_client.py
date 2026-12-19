@@ -73,7 +73,10 @@ class RateLimited:
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class Spam:
-    """The server suspects spam (5.7.1)."""
+    """The server suspects spam (5.7.1); all sending pauses."""
+
+    code: int | None = None
+    """The 5xx code when the answer came at RCPT or after the content: this mail is refused too."""
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -260,7 +263,8 @@ def _answer(code: int, text: bytes | str, step: _Step) -> Failure:
     if enhanced == "5.4.5":
         return Quota()
     if enhanced == "5.7.1":
-        return Spam()
+        about_the_mail = code >= 500 and step in (_Step.RECIPIENT, _Step.CONTENT)
+        return Spam(code=code) if about_the_mail else Spam()
     if code == 454 or (code == 421 and enhanced.startswith("4.7.")):
         return RateLimited()
     if code >= 500 and step in (_Step.RECIPIENT, _Step.CONTENT):
