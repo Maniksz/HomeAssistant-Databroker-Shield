@@ -54,7 +54,9 @@ class Script:
     drop: Step | None = None
     """Close the connection at this step instead of answering."""
     auth: bool = True
-    """Offer AUTH PLAIN inside TLS."""
+    """Offer AUTH inside TLS."""
+    mechanisms: str = "PLAIN"
+    """The AUTH mechanisms offered; only PLAIN can succeed, any other is refused."""
     on_data: Callable[[], None] | None = None
     """Called in the server thread when DATA arrives, before the answer, while the client waits."""
 
@@ -197,8 +199,8 @@ class FakeSmtpServer:
         if verb == "EHLO":
             self._answer(conn, Step.EHLO, self._extensions(conn.secure))
         elif verb == "AUTH" and conn.secure:
-            given = line.split(b" ")[2:]
-            accepted = given == [self._credentials]
+            mechanism, *given = line.split(b" ")[1:]
+            accepted = mechanism.upper() == b"PLAIN" and given == [self._credentials]
             self._answer(conn, Step.AUTH, b"235 2.7.0 accepted" if accepted else b"535 5.7.8")
         elif verb == "MAIL":
             self._answer(conn, Step.MAIL, b"250 2.1.0 ok")
@@ -222,7 +224,7 @@ class FakeSmtpServer:
         if self._offers_starttls(secure):
             lines.append(b"STARTTLS")
         if secure and self.script.auth:
-            lines.append(b"AUTH PLAIN")
+            lines.append(b"AUTH " + self.script.mechanisms.encode())
         lines.append(b"8BITMIME")
         return b"\r\n".join(b"250-" + item for item in lines[:-1]) + b"\r\n250 " + lines[-1]
 

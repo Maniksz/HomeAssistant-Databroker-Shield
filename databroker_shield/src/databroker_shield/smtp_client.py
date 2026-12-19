@@ -23,6 +23,8 @@ from databroker_shield.settings import SmtpSecurity, SmtpSettings
 
 TIMEOUT_SECONDS = 30
 EHLO_NAME = "localhost"
+_MECHANISMS = ("CRAM-MD5", "PLAIN", "LOGIN")
+"""The AUTH mechanisms smtplib knows, in its order of preference."""
 """Sent in EHLO instead of the container's host name, which no broker needs to see."""
 
 type TlsContext = Callable[[], ssl.SSLContext]
@@ -160,7 +162,7 @@ def _session[T](
         conn = _client(settings.security, context)
         _open(conn, settings, context, progress)
         progress.step = _Step.LOGIN
-        conn.login(settings.user, settings.password.reveal())
+        _authenticate(conn, settings)
         outcome = finish(conn, progress)
         with contextlib.suppress(OSError):
             conn.quit()
@@ -197,6 +199,23 @@ def _open(
         conn.starttls(context=context)
         progress.step = _Step.HELLO
         _expect(conn.ehlo(), 250)
+
+
+def _authenticate(conn: smtplib.SMTP, settings: SmtpSettings) -> None:
+    """Log in with one AUTH attempt, in smtplib's order of preference.
+
+    ``SMTP.login`` tries every mechanism the server offers, so one wrong app
+    password would cost two refused logins at Gmail, which offers LOGIN and PLAIN.
+    """
+    if not conn.has_extn("auth"):
+        raise smtplib.SMTPNotSupportedError("no AUTH on offer")
+    offered = conn.esmtp_features["auth"].upper().split()
+    mechanism = next((name for name in _MECHANISMS if name in offered), None)
+    if mechanism is None:
+        raise smtplib.SMTPException("no AUTH mechanism in common")
+    conn.user, conn.password = settings.user, settings.password.reveal()
+    method = getattr(conn, "auth_" + mechanism.lower().replace("-", "_"))
+    conn.auth(mechanism, method, initial_response_ok=True)
 
 
 def _expect(reply: tuple[int, bytes], *success: int) -> None:

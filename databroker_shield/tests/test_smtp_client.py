@@ -7,6 +7,7 @@ STARTTLS.
 
 import base64
 import contextlib
+import dataclasses
 import email
 import email.policy
 import gc
@@ -332,6 +333,21 @@ class OutcomeTest(SmtpTestCase):
             with self.subTest(reply):
                 server = self.assert_outcome(LoginRefused(), replies={Step.AUTH: reply})
                 self.assertNotIn("MAIL", server.commands())
+
+    def test_a_wrong_password_costs_one_login_attempt_whatever_the_server_offers(self) -> None:
+        """Gmail offers LOGIN and PLAIN; smtplib's login() would try both."""
+        for offered in ("PLAIN", "LOGIN PLAIN", "PLAIN LOGIN"):
+            with self.subTest(offered):
+                server = self.serve(mechanisms=offered)
+
+                settings = dataclasses.replace(
+                    self.settings(server.port), password=Secret("Wrong-Pw-0815")
+                )
+
+                outcome = self.send(settings)
+
+                self.assertEqual(outcome, LoginRefused())
+                self.assertEqual(server.commands().count("AUTH"), 1)
 
     def test_a_server_without_auth_refuses_the_login(self) -> None:
         self.assert_outcome(LoginRefused(), auth=False)
