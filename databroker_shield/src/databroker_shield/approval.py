@@ -310,6 +310,18 @@ def withdraw_owned(conn: sqlite3.Connection, owner: HaUser, person_id: int) -> W
     return Withdrawn(returned=returned, in_transit=bool(in_transit))
 
 
+def free_requests(conn: sqlite3.Connection, letter_id: int) -> None:
+    """Unlink a letter's requests after its handover failed before DATA.
+
+    They are approved and claimable again, except those withdrawn while in transit,
+    which become drafts. Runs inside the caller's transaction.
+    """
+    conn.execute(
+        f"{_TO_DRAFT} WHERE letter_id = ? AND approved_text_sha = '{_VOIDED}'", (letter_id,)
+    )
+    conn.execute("UPDATE request SET letter_id = NULL WHERE letter_id = ?", (letter_id,))
+
+
 def requeue_owned(conn: sqlite3.Connection, owner: HaUser, person_id: int, letter_id: int) -> None:
     """Supersede one unknown or refused letter of the person; its requests are claimed anew.
 

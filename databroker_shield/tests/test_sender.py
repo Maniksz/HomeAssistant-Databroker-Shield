@@ -758,6 +758,23 @@ class LetterTest(SenderTestCase):
             self.statuses("ca-1000"), {"gdpr": ("draft", None), "ccpa": ("draft", None)}
         )
 
+    def test_a_letter_withdrawn_in_transit_and_paused_before_data_is_a_draft_at_once(
+        self,
+    ) -> None:
+        """The page and the sensor show the withdraw at once, not after the pause."""
+        self.approve()
+
+        def withdraw_then_quota(settings, message, *, recipient):
+            approval.withdraw_owned(self.conn, A, self.erika)
+            return Quota()
+
+        self.run_pass(self.sender(send=withdraw_then_quota))
+
+        self.assertEqual(
+            self.statuses("ca-1000"), {"gdpr": ("draft", None), "ccpa": ("draft", None)}
+        )
+        self.assertEqual(self.count("letter"), 0)
+
     def test_a_busy_record_after_sent_is_retried_on_the_next_pass_before_any_new_claim(
         self,
     ) -> None:

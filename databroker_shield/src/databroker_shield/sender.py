@@ -432,7 +432,7 @@ def _write_letter(
                 (LetterState.REFUSED, str(code), claim.id),
             )
         case _:  # before DATA: nothing was handed over
-            conn.execute("UPDATE request SET letter_id = NULL WHERE letter_id = ?", (claim.id,))
+            approval.free_requests(conn, claim.id)
             conn.execute("DELETE FROM letter WHERE id = ?", (claim.id,))
             conn.execute("DELETE FROM send_log WHERE id = ?", (claim.log_id,))
 
