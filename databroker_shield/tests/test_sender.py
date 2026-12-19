@@ -703,6 +703,23 @@ class LetterTest(SenderTestCase):
                 self.assertEqual(found, expected)
                 self.assertEqual(self.refused.is_set(), isinstance(outcome, LoginRefused))
 
+    def test_a_letter_withdrawn_in_transit_that_fails_before_data_is_never_sent(self) -> None:
+        """R8, R11: a withdraw during the handover holds also when the handover fails."""
+        self.approve()
+
+        def withdraw_then_fail(settings, message, *, recipient):
+            approval.withdraw_owned(self.conn, A, self.erika)
+            return Transient(code=451)
+
+        self.run_pass(self.sender(send=withdraw_then_fail))
+        for _ in range(3):
+            self.run_pass(self.sender())
+
+        self.assertEqual(self.server.messages, [])
+        self.assertEqual(
+            self.statuses("ca-1000"), {"gdpr": ("draft", None), "ccpa": ("draft", None)}
+        )
+
     def test_a_busy_record_after_sent_is_retried_on_the_next_pass_before_any_new_claim(
         self,
     ) -> None:

@@ -56,6 +56,8 @@ _TO_DRAFT = (
     " approved_text_sha = NULL, approved_broker_sha = NULL, letter_id = NULL"
 )
 """Returns requests to draft; the caller adds the WHERE clause."""
+_VOIDED = "withdrawn"
+"""The text hash of a withdrawn stamp; no preview hashes to it, so it is never current."""
 _NEEDS_ATTENTION = (
     f"l.state IN ('{LetterState.UNKNOWN.value}', '{LetterState.REFUSED.value}')"
     " AND EXISTS (SELECT 1 FROM request r WHERE r.letter_id = l.id)"
@@ -286,20 +288,25 @@ def approve_owned(
 def withdraw_owned(conn: sqlite3.Connection, owner: HaUser, person_id: int) -> Withdrawn:
     """Return every approved request to draft, except those of a letter being handed over.
 
-    A letter keeps its state, so an unknown one still holds its broker (KTD2).
+    A letter keeps its state, so an unknown one still holds its broker (KTD2). The
+    requests of a letter being handed over keep their link, but their stamp is voided:
+    should the handover fail before DATA, the claim check returns them to draft
+    instead of sending them later (R11).
     """
+    params = {"person": person_id, "sending": LetterState.SENDING.value}
     with transaction(conn):
         people.owned_person(conn, owner, person_id)
         returned = conn.execute(
             f"{_TO_DRAFT} WHERE person_id = :person AND status = 'approved' AND NOT EXISTS"
             " (SELECT 1 FROM letter l WHERE l.id = request.letter_id AND l.state = :sending)",
-            {"person": person_id, "sending": LetterState.SENDING.value},
+            params,
         ).rowcount
-        (in_transit,) = conn.execute(
-            "SELECT EXISTS (SELECT 1 FROM request r JOIN letter l ON l.id = r.letter_id"
-            " WHERE r.person_id = :person AND r.status = 'approved' AND l.state = :sending)",
-            {"person": person_id, "sending": LetterState.SENDING.value},
-        ).fetchone()
+        in_transit = conn.execute(
+            f"UPDATE request SET approved_text_sha = '{_VOIDED}'"
+            " WHERE person_id = :person AND status = 'approved' AND EXISTS"
+            " (SELECT 1 FROM letter l WHERE l.id = request.letter_id AND l.state = :sending)",
+            params,
+        ).rowcount
     return Withdrawn(returned=returned, in_transit=bool(in_transit))
 
 

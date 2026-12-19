@@ -120,7 +120,7 @@ NOTICES: Mapping[Notice, str] = {
     Notice.WITHDRAWN: "Freigabe zurückgenommen; die Anträge sind wieder Entwürfe.",
     Notice.WITHDRAWN_IN_TRANSIT: (
         "Freigabe zurückgenommen. Ein Brief wird gerade an den Mailserver übergeben;"
-        " seine Anträge bleiben freigegeben."
+        " kommt die Übergabe nicht zustande, werden seine Anträge wieder Entwürfe."
     ),
     Notice.REQUEUED: "Der Brief wird erneut gesendet.",
 }
