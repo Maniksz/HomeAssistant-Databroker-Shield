@@ -391,7 +391,7 @@ class OverviewPageTest(unittest.TestCase):
             empty.text,
             "Noch keine Person angelegt."
             "Lege dich selbst oder ein Familienmitglied an."
-            " Danach wählst du Regionen und legst Antrags-Entwürfe an.",
+            " Danach wählst du Regionen; die Antrags-Entwürfe entstehen von selbst.",
         )
         (adder,) = parsed.by_tag("details")
         self.assertIn("open", adder.attrs)
@@ -1291,10 +1291,10 @@ class DraftsSectionTest(unittest.TestCase):
         (columns,) = parsed.by_class("columns")
         self.assertEqual(columns.tag, "div")
 
-    def test_delete_says_it_deletes_the_drafts_too(self) -> None:
+    def test_delete_says_it_deletes_the_requests_and_letters_too(self) -> None:
         self.assertIn(
             "Löscht die Person mit allen Mail-Adressen, Telefonnummern, Postanschriften,"
-            " Regionen und Antrags-Entwürfen.",
+            " Regionen, Anträgen und Briefen.",
             Parsed(person_page()).text,
         )
 
@@ -1791,7 +1791,7 @@ class MailboxPageTest(unittest.TestCase):
         self.assertEqual(
             lead.text,
             "Ein gemeinsames Postfach für alle Personen. Die App liest dort Post von Brokern;"
-            " später gehen auch die Anträge von hier aus.",
+            " von hier gehen auch die freigegebenen Anträge an die Broker.",
         )
 
     def test_before_the_first_test_it_says_no_test_yet(self) -> None:

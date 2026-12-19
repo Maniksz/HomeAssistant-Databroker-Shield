@@ -153,7 +153,7 @@ PERSONS_HEADING = "Personen"
 NO_PERSONS = "Noch keine Person angelegt."
 FIRST_PERSON_HINT = (
     "Lege dich selbst oder ein Familienmitglied an."
-    " Danach wählst du Regionen und legst Antrags-Entwürfe an."
+    " Danach wählst du Regionen; die Antrags-Entwürfe entstehen von selbst."
 )
 REGION_MISSING = "Region fehlt"
 MAILBOX_MISSING = (
@@ -346,7 +346,7 @@ SAVE_BUTTON = "Speichern"
 DELETE_PERSON_HEADING = "Person löschen"
 DELETE_PERSON_TEXT = (
     "Löscht die Person mit allen Mail-Adressen, Telefonnummern, Postanschriften,"
-    " Regionen und Antrags-Entwürfen. Frühere Backups enthalten die Daten weiterhin."
+    " Regionen, Anträgen und Briefen. Frühere Backups enthalten die Daten weiterhin."
 )
 DELETE_PERSON_CONFIRM = "Ja, diese Person endgültig löschen"
 DELETE_PERSON_BUTTON = "Person löschen"
@@ -387,7 +387,7 @@ def postal_line(address: PostalAddress) -> str:
 MAILBOX_HEADING = "Arbeits-Postfach"
 MAILBOX_EXPLAINED = (
     "Ein gemeinsames Postfach für alle Personen. Die App liest dort Post von Brokern;"
-    " später gehen auch die Anträge von hier aus."
+    " von hier gehen auch die freigegebenen Anträge an die Broker."
 )
 SETUP_HEADING = "Einrichtung"
 CONFIGURED = "eingerichtet"
