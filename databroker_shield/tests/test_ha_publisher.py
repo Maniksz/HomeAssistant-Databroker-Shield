@@ -15,7 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from databroker_shield import evidence, people, store
@@ -149,6 +149,7 @@ class PublisherTestCase(unittest.TestCase):
         self.err = io.StringIO()
         self.cycle = None
         self.login_refused = threading.Event()
+        self.now = NOW
         self.publisher = self.new_publisher()
 
     @contextlib.contextmanager
@@ -172,7 +173,7 @@ class PublisherTestCase(unittest.TestCase):
             notify_entity=notify,
             sending_configured=sending,
             login_refused=self.login_refused,
-            clock=lambda: NOW,
+            clock=lambda: self.now,
             err=self.err,
         )
 
@@ -543,6 +544,45 @@ class SendingTest(PublisherTestCase):
 
         self.assertEqual(self.core.take_calls(), [("get", WORK_MAILBOX_ENTITY)])
         self.assertEqual(self.opened, opened + 1)
+
+    def test_a_pause_that_ends_shows_ready_at_the_next_tick_without_a_mark(self) -> None:
+        with self.database() as conn:
+            conn.execute(
+                "INSERT INTO send_pause (id, until, reason) VALUES (1, ?, 'rate_limited')",
+                (store.utc_iso(NOW + timedelta(hours=2)),),
+            )
+        self.publisher.run_pass()
+        self.assertEqual(self.sending(), ("paused", 0))
+
+        self.now = NOW + timedelta(hours=1)
+        self.publisher.run_pass()
+        self.assertEqual(self.sending(), ("paused", 0))
+        self.now = NOW + timedelta(hours=2)
+        self.publisher.run_pass()
+
+        self.assertEqual(self.sending(), ("ready", 0))
+
+    def test_mails_older_than_a_day_leave_sent_24h_at_the_next_tick_without_a_mark(self) -> None:
+        with self.database() as conn:
+            for age in (timedelta(hours=3), timedelta(hours=1)):
+                conn.execute(
+                    "INSERT INTO send_log (kind, sent_at) VALUES ('letter', ?)",
+                    (store.utc_iso(NOW - age),),
+                )
+        self.publisher.run_pass()
+        self.assertEqual(self.sending(), ("ready", 2))
+        opened = self.opened
+
+        self.now = NOW + timedelta(hours=20)
+        self.publisher.run_pass()
+        self.assertEqual((self.sending(), self.opened), (("ready", 2), opened))
+        self.now = NOW + timedelta(hours=21)
+        self.publisher.run_pass()
+        self.assertEqual(self.sending(), ("ready", 1))
+        self.now = NOW + timedelta(hours=23)
+        self.publisher.run_pass()
+
+        self.assertEqual(self.sending(), ("ready", 0))
 
 
 class TickTest(PublisherTestCase):

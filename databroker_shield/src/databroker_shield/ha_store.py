@@ -85,6 +85,22 @@ def read_snapshot(
     )
 
 
+def next_clock_change(conn: sqlite3.Connection, now: datetime) -> datetime | None:
+    """When the sending state or ``sent_24h`` next changes with the clock alone.
+
+    That is when the pause ends or the oldest mail of the last 24 hours leaves the
+    window; None when neither will happen.
+    """
+    pause = approval.active_pause(conn, now)
+    (oldest,) = conn.execute(
+        "SELECT min(sent_at) FROM send_log WHERE sent_at > ?", (utc_iso(now - DAY),)
+    ).fetchone()
+    times = [] if pause is None else [pause.until]
+    if oldest is not None:
+        times.append(datetime.fromisoformat(oldest) + DAY)
+    return min(times, default=None)
+
+
 def _count(brokers: tuple[Entry, ...] | NothingToDraft) -> int:
     return 0 if isinstance(brokers, NothingToDraft) else len(brokers)
 

@@ -57,7 +57,12 @@ from databroker_shield.ha_state import (
     digest,
     next_cycle,
 )
-from databroker_shield.ha_store import pending_notices, read_snapshot, record_sent
+from databroker_shield.ha_store import (
+    next_clock_change,
+    pending_notices,
+    read_snapshot,
+    record_sent,
+)
 from databroker_shield.pass_thread import PassThread
 from databroker_shield.service import CycleReport
 from databroker_shield.settings import NotifyEntity
@@ -151,6 +156,8 @@ class Publisher:
         # Owned by the pass alone.
         self._marks_read = 0
         self._blocked_read = False
+        self._clock_change: datetime | None = None
+        """When the last read's sending state or sent_24h goes stale by the clock alone."""
         self._cycles_notified = 0
         self._desired: dict[str, EntityState] = {}
         self._sent: dict[str, EntityState | None] = {}
@@ -195,7 +202,8 @@ class Publisher:
         with self._lock:
             marks, cycles, cycle = self._marks, self._cycles, self._cycle
         blocked = self._login_refused.is_set()
-        dirty = marks != self._marks_read or blocked != self._blocked_read
+        stale = self._clock_change is not None and self._clock() >= self._clock_change
+        dirty = marks != self._marks_read or blocked != self._blocked_read or stale
         if dirty and not self._read(cycle, blocked):
             return
         self._marks_read, self._blocked_read = marks, blocked
@@ -213,14 +221,16 @@ class Publisher:
         """Read the snapshot and pending notices; False when the database is busy."""
         try:
             with closing(self._open_database()) as conn:
+                now = self._clock()
                 snapshot = read_snapshot(
                     conn,
                     mailbox_address=self._mailbox_address,
                     last_cycle=cycle,
-                    now=self._clock(),
+                    now=now,
                     sending_configured=self._sending_configured,
                     login_refused=blocked,
                 )
+                clock_change = next_clock_change(conn, now)
                 if self._notify_entity is not None:
                     self._pending = pending_notices(conn, mailbox_address=self._mailbox_address)
         except sqlite3.OperationalError as error:
@@ -228,6 +238,7 @@ class Publisher:
                 return False
             raise
         self._desired = desired_states(snapshot)
+        self._clock_change = clock_change
         return True
 
     def _send_states(self, dirty: bool) -> Unreachable | None:
