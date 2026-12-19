@@ -150,6 +150,8 @@ class Claimable:
     """By broker key: the requests one letter covers."""
     recipients: Mapping[str, str]
     """By broker key: the address the owner approved, which still resolves."""
+    dropped: int
+    """How many approved requests the check returned to draft."""
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -382,11 +384,17 @@ def recheck(
                 recipients[key] = kept[0].stored.recipient
         else:
             drop += [line.request.id for line in lines]
-    conn.executemany(
+    dropped = conn.executemany(
         f"{_TO_DRAFT} WHERE id = ? AND status = 'approved' AND letter_id IS NULL",
         [(request_id,) for request_id in drop],
+    ).rowcount
+    return Claimable(
+        person=person,
+        records=snapshot.records,
+        brokers=keep,
+        recipients=recipients,
+        dropped=max(dropped, 0),
     )
-    return Claimable(person=person, records=snapshot.records, brokers=keep, recipients=recipients)
 
 
 def _no_longer_applies(line: _Line) -> bool:

@@ -977,6 +977,7 @@ class ClaimCheckTest(SenderTestCase):
             ).fetchall(),
             [("draft",)],
         )
+        self.assertEqual(len(self.woken), 1, "the sensors follow the requests back to draft")
 
     def test_a_changed_recipient_returns_the_brokers_requests_and_the_next_broker_goes(
         self,

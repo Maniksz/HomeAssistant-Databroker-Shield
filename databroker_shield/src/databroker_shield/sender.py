@@ -153,12 +153,14 @@ class Sender:
         self._login_refused = login_refused
         """Set once a mail server refused the login; shared with the panel's connection test."""
         self._on_change = on_change
-        """Called after each recorded outcome, so the sensors follow."""
+        """Called after each recorded outcome and each claim check that drafted requests."""
         self._err = err
         self._randbytes = randbytes
         self._new_code = new_code
         self._quiet_until: datetime | None = None
         """No mail goes before this time: the random wait after the last one."""
+        self._returned_to_draft = False
+        """Set by a claim whose check returned requests to draft; the sensors follow."""
         self._unrecorded: tuple[_Claim, SendOutcome] | None = None
         """A handed-over claim whose outcome is not recorded yet; recorded before any claim."""
         self._said: dict[Topic, str | None] = {}
@@ -183,7 +185,10 @@ class Sender:
         now = self._clock()
         if self._quiet_until is not None and now < self._quiet_until:
             return
+        self._returned_to_draft = False
         claim = self._with_database(lambda conn: self._claim(conn, now))
+        if self._returned_to_draft:
+            self._on_change()
         if claim is None:
             return
         self._quiet_until = now + SPACING + _SPREAD * (self._randbytes(1)[0] / 255)
@@ -241,6 +246,7 @@ class Sender:
             checked[person_id] = approval.recheck(
                 conn, person_id, now=now, work_mailbox=self._smtp.address
             )
+            self._returned_to_draft |= checked[person_id].dropped > 0
         return None
 
     def _insert_letter(
