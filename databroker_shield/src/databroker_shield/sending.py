@@ -75,6 +75,13 @@ class Context:
     """The person's letters."""
     now: datetime
 
+    @property
+    def own_addresses(self) -> frozenset[str]:
+        """Addresses no letter may go to: every person's and the work mailbox."""
+        if self.work_mailbox is None:
+            return self.person_addresses
+        return self.person_addresses | {self.work_mailbox}
+
 
 def sendable(
     requests: Iterable[StoredRequest], context: Context
@@ -87,9 +94,7 @@ def sendable(
         if isinstance(brokers, NothingToDraft)
         else {(entry.key, basis.law) for entry in brokers for basis in entry.bases}
     )
-    own = context.person_addresses
-    if context.work_mailbox is not None:
-        own |= {context.work_mailbox}
+    own = context.own_addresses
     held = interval_ends(context.letters, context.now)
 
     def check(request: StoredRequest) -> Sendable | Held:

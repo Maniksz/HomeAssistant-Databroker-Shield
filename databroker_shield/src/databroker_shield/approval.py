@@ -409,8 +409,7 @@ def _snapshot(
     subject = letters.data_subject(person)
     parts = {law: letters.law_part(records, law) for law in {r.law for r in open_requests}}
     text_shas = {law: letters.text_sha(subject, part) for law, part in parts.items()}
-    own = context.person_addresses | ({work_mailbox} if work_mailbox else set())
-    recipients = _recipients(records, {r.broker_key for r in open_requests}, own)
+    recipients = _recipients(records, {r.broker_key for r in open_requests}, context.own_addresses)
     lines = tuple(
         _Line(
             request=request,
