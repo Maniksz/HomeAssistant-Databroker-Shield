@@ -315,6 +315,73 @@ class MailSendingTest(unittest.TestCase):
                 self.assertEqual(mail_sending_findings(source), [])
 
 
+class NoRealMailHostTest(unittest.TestCase):
+    """Every mail host a test or the smoke run names is a local fake or a reserved name.
+
+    A host counts as a mail host when it is the value of ``mailbox_host`` or
+    ``smtp_host``, a ``host=`` keyword, or a dotted name of three or more labels
+    starting with smtp, imap or pop (``smtp.port`` is an attribute, not a host).
+    """
+
+    def test_tests_and_scripts_name_no_real_mail_host(self) -> None:
+        found = {
+            f"{path.relative_to(APP)}: {host}"
+            for folder in ("tests", "scripts")
+            for path in sorted((APP / folder).rglob("*"))
+            # This file plants real names on purpose, to prove the check finds them.
+            if path.suffix in {".py", ".sh", ".mjs"} and path != Path(__file__).resolve()
+            for host in _real_mail_hosts(path.read_text(encoding="utf-8"))
+        }
+        self.assertEqual(found, set())
+
+    def test_the_check_finds_a_real_host_in_every_form(self) -> None:
+        text = (
+            '"mailbox_host": "imap.gmail.com",\n'
+            "smtp_host='smtp.mail.yahoo.com'\n"
+            'Mailbox(host="mx.provider.net", port=993)\n'
+            "connect to pop3.provider.de now\n"
+        )
+        self.assertEqual(
+            _real_mail_hosts(text),
+            {"imap.gmail.com", "smtp.mail.yahoo.com", "mx.provider.net", "pop3.provider.de"},
+        )
+
+    def test_the_check_lets_local_fakes_and_reserved_names_pass(self) -> None:
+        text = (
+            '"smtp_host": "smtp.test", "mailbox_host": "imap.test"\n'
+            'host="127.0.0.1" host="localhost" host="imap.mail.example.org"\n'
+            'host="<b>imap</b>.example.org" smtp_host="smtp test" host=""\n'
+        )
+        self.assertEqual(_real_mail_hosts(text), set())
+
+
+_HOST_VALUE = re.compile(
+    r"""(?:\bmailbox_host\b|\bsmtp_host\b|\bhost\b)["']?\s*[=:]\s*["']([^"'\n]*)["']"""
+)
+_MAIL_NAME = re.compile(
+    r"(?<![\w.])(?:smtp|imap|pop3?)(?:\.[a-z0-9-]+)+\.[a-z]{2,}\b(?!\()", re.IGNORECASE
+)
+_HOST_NAME = re.compile(r"[A-Za-z0-9.-]+")
+_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "supervisor"})
+_RESERVED_SUFFIXES = (".test", ".example", ".invalid", ".localhost")
+_RESERVED_DOMAINS = ("example.org", "example.com", "example.net")
+
+
+def _real_mail_hosts(text: str) -> set[str]:
+    """Host names in ``text`` that could reach a real mail server."""
+    names = {match.group(1) for match in _HOST_VALUE.finditer(text)}
+    names |= {match.group(0) for match in _MAIL_NAME.finditer(text)}
+    return {name for name in names if _HOST_NAME.fullmatch(name) and not _is_fake(name.lower())}
+
+
+def _is_fake(name: str) -> bool:
+    return (
+        name in _LOCAL_HOSTS
+        or name.endswith(_RESERVED_SUFFIXES)
+        or any(name == domain or name.endswith("." + domain) for domain in _RESERVED_DOMAINS)
+    )
+
+
 class DockerfileTest(unittest.TestCase):
     def setUp(self) -> None:
         self.dockerfile = _read("Dockerfile")
