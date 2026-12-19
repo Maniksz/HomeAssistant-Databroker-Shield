@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 
 from databroker_shield import region_names, ui_text
 from databroker_shield.approval import AttentionLetter, LawLetter, Review
+from databroker_shield.ha_state import SendingWord, sending_word
 from databroker_shield.mailbox_check import COOLDOWN, LastCheck, Ok
 from databroker_shield.people import (
     Email,
@@ -480,33 +481,30 @@ def _reasons(review: Review) -> Markup | None:
 def _sending_line(sending: bool, pause: Pause | None, blocked: bool) -> Markup:
     """Whether mail can go out now: off without SMTP settings, stopped, paused, or ready.
 
-    Covers R16 and R21; a refused login outlasts any pause, so it shows first.
+    Covers R16 and R21; the order is ``sending_word``'s, which the sensor shows too.
     """
-    if not sending:
-        return _el(
-            "p",
-            _el("span", ui_text.SENDING_OFF, class_="badge"),
-            " ",
-            ui_text.SENDING_OFF_TEXT,
-            class_="sending",
-        )
-    if blocked:
-        return _el(
-            "p",
-            _el("span", ui_text.SENDING_BLOCKED, class_="badge warn"),
-            " ",
-            ui_text.SENDING_BLOCKED_TEXT,
-            class_="sending",
-        )
-    if pause is None:
-        return _el("p", _el("span", ui_text.SENDING_READY, class_="badge ok"), class_="sending")
-    return _el(
-        "p",
-        _el("span", ui_text.SENDING_PAUSED, class_="badge warn"),
-        " ",
-        ui_text.paused_until(pause.until, pause.reason),
-        class_="sending",
-    )
+    word = sending_word(configured=sending, blocked=blocked, paused=pause is not None)
+    match word:
+        case SendingWord.OFF:
+            return _sending_badge(ui_text.SENDING_OFF, "badge", ui_text.SENDING_OFF_TEXT)
+        case SendingWord.BLOCKED:
+            return _sending_badge(
+                ui_text.SENDING_BLOCKED, "badge warn", ui_text.SENDING_BLOCKED_TEXT
+            )
+        case SendingWord.PAUSED if pause is not None:
+            return _sending_badge(
+                ui_text.SENDING_PAUSED,
+                "badge warn",
+                ui_text.paused_until(pause.until, pause.reason),
+            )
+        case _:
+            return _sending_badge(ui_text.SENDING_READY, "badge ok")
+
+
+def _sending_badge(label: str, badge: str, text: str | None = None) -> Markup:
+    if text is None:
+        return _el("p", _el("span", label, class_=badge), class_="sending")
+    return _el("p", _el("span", label, class_=badge), " ", text, class_="sending")
 
 
 def _attention_list(view: PersonView) -> Markup | None:
@@ -657,7 +655,8 @@ def _identity_item(view: PersonView, identity: StoredIdentity) -> Markup:
     other = _OTHER_STATUS[identity.status]
     is_email = identity.value.kind is IdentityKind.EMAIL
     unconfirmed = is_email and identity.verified_at is None
-    code = view.codes.get(identity.id) if view.sending and _confirmable(identity) else None
+    offer_code = view.sending and _confirmable(identity)
+    code = view.codes.get(identity.id) if offer_code else None
     return _el(
         "li",
         _el(
@@ -680,9 +679,7 @@ def _identity_item(view: PersonView, identity: StoredIdentity) -> Markup:
         ),
         _el(
             "div",
-            _request_code_form(view, identity, code)
-            if view.sending and _confirmable(identity)
-            else None,
+            _request_code_form(view, identity, code) if offer_code else None,
             _form(
                 Form.SET_IDENTITY_STATUS,
                 view.tokens,
