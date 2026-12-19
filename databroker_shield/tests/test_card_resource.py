@@ -35,7 +35,7 @@ SOURCE = (
 SLUG = AppSlug("local_databroker_shield")
 
 
-def module(version: str = "0.5.0") -> CardModule:
+def module(version: str = "0.6.0") -> CardModule:
     return build_module(SOURCE, SLUG, version)
 
 
@@ -74,10 +74,10 @@ class SlugTest(unittest.TestCase):
 class ModuleTest(unittest.TestCase):
     def test_the_placeholder_line_gets_the_json_slug_and_version(self) -> None:
         self.assertEqual(
-            build_module(SOURCE, SLUG, "0.5.0").text,
+            build_module(SOURCE, SLUG, "0.6.0").text,
             "/* databroker-shield-card */\n"
             "// Grüße an die Karte\n"
-            'const APP = { slug: "local_databroker_shield", version: "0.5.0" };\n'
+            'const APP = { slug: "local_databroker_shield", version: "0.6.0" };\n'
             "export const x = 1;\t# 100%\n",
         )
 
@@ -223,8 +223,8 @@ class ReconcileTest(unittest.TestCase):
         self.assertEqual(reconcile(listed(("a1", "module", desired.url)), desired), ())
 
     def test_an_older_url_is_updated_in_place(self) -> None:
-        desired = module("0.5.0")
-        older = module("0.4.0")
+        desired = module("0.6.0")
+        older = module("0.5.0")
         self.assertEqual(
             reconcile(listed(("a1", "module", older.url)), desired),
             (Update(resource_id="a1", url=desired.url),),

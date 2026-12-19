@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.6.0
+
+Added:
+
+- **Sending requests with approval.** On a person's page the new card **Briefe** (letters) shows the letter of each law, filled in with the person's name and confirmed mail addresses, and every broker it goes to with its address. **Freigeben…** (approve) opens a dialog with the number of drafts per law, the drafts that cannot go out and why, an estimate in days and a required checkbox. Nothing reaches a broker before this approval, and an approval covers only what the page showed: drafts that appear later, and letters whose text changed through a rename or a newly confirmed address, wait for the next approval.
+- One English letter per person and broker, covering every law of the person's approved requests, with a unique reference such as `[DBS-…]` in subject and body. It names the person and their confirmed mail addresses, current and former, and nothing else: no phone number, no postal address, no birth date, no identity document.
+- **Confirming mail addresses by code.** **Code senden** (send code) mails a six-digit code from the work mailbox; entering it marks the address `bestätigt – geschützt` (confirmed, protected). A code is valid for 24 hours and once, dies after five wrong entries or a restart, and is limited to 3 a day per address and per HA user. The work mailbox's own address, in any Gmail spelling, cannot be confirmed. Only confirmed addresses appear in letters.
+- A background sender mails codes and letters from the work mailbox over SMTP with TLS, one at a time with 60 to 120 seconds in between, under a daily limit that keeps a few mails for codes. A quota, rate or spam answer from the mail server pauses all sending, also across a restart; a refused login stops it until the app restarts. A letter whose handover is unknown is never sent again on its own.
+- **Freigabe zurücknehmen** (withdraw approval) returns approved letters not yet handed over to draft; **Erneut senden** (send again) queues a letter whose delivery is unknown or refused once more.
+- A broker gets at most one letter per person in 6 months. After that, the next round's drafts appear on their own and name the earlier letter.
+- New options `smtp_host`, `smtp_port` (465 with TLS from the start, any other port with STARTTLS) and `daily_send_limit` (1 to 450, default 100). Sending reuses the mailbox user, app password and address. With `smtp_host` empty, the app sends nothing, as before.
+- With sending set up, the connection test also logs in to the SMTP server.
+- The person's sensor gains the attributes `approved`, `sent` and `needs_attention`; the work mailbox sensor gains `sending` (`off`, `ready`, `paused`, `blocked`) and `sent_24h`. Existing attributes keep their meaning.
+- The dashboard card shows each person's numbers **freigegeben** and **gesendet** (approved, sent), a warn badge when letters need attention, and for the work mailbox a badge for sending and the mails of the last 24 hours. Reload the browser page after the update to see them.
+- **Umbenennen** (rename) on a person's page. A person's name may contain only letters, spaces, hyphens, apostrophes and periods, when added on the panel or the command line and when renamed. A person stored earlier under another name keeps it until renamed, but gets no letter until then.
+- New log lines starting with `send:` and, in the status block, `Drafts: … added, … changed, … removed`. DOCS.md lists them.
+
+Changed:
+
+- **Drafts follow the person's regions, the broker list and the date on their own**: after every change to a person, after every sync and in every cycle. The update keeps existing drafts, and the first cycle after it creates the drafts of every person with a region in the EU or the USA. Updating sends nothing by itself: `smtp_host` is empty until set, and every letter waits for approval.
+- A broker's mail that arrives after the first letter to it counts as a reply, not as new evidence: it raises no sensor and sends no notification. This version does not read replies yet; check the work mailbox's inbox and spam folder by hand at least every two weeks.
+
+Removed:
+
+- The buttons **Entwürfe anlegen** (create drafts) and **Alle Entwürfe verwerfen** (discard all drafts).
+
 ## 0.5.0
 
 - New dashboard card **Databroker Shield**: after a browser reload it is listed under **Add card** with a preview and needs no YAML. It shows every person with the numbers Regionen, zutreffende Broker and Entwürfe (regions, applicable brokers, drafts), the work mailbox with the last cycle, and one button, **Panel öffnen** (open panel). It follows the dashboard's theme and only reads the app's sensors.
