@@ -25,7 +25,6 @@ import re
 from collections.abc import Collection, Mapping
 from enum import StrEnum
 
-from databroker_shield.applicability import active_fields
 from databroker_shield.domains import InvalidDomain, encode_domain
 from databroker_shield.letters import Recipient
 from databroker_shield.sync import StoredRecord
@@ -75,10 +74,9 @@ def recipient(
     An alias reads its main entry and keeps its own key. A found contact's request
     subject corrects the entry's; its name does not replace the entry's.
     """
-    brokers = active_fields(records, RecordKind.BROKER)
-    key = brokers.get(broker_key, {}).get("same_as") or broker_key
-    entry = brokers.get(key, {})
-    found = active_fields(records, RecordKind.FOUND_CONTACT).get(key, {})
+    key = _main_key(records, broker_key)
+    entry = _active(records, RecordKind.BROKER, key) or {}
+    found = _active(records, RecordKind.FOUND_CONTACT, key) or {}
     return Recipient(
         key=broker_key,
         name=entry.get("name"),
@@ -88,17 +86,34 @@ def recipient(
 
 
 def _candidate(records: Mapping[RecordKey, StoredRecord], broker_key: str) -> str | None:
-    brokers = active_fields(records, RecordKind.BROKER)
-    key = brokers.get(broker_key, {}).get("same_as") or broker_key
-    if key not in brokers:
+    key = _main_key(records, broker_key)
+    entry = _active(records, RecordKind.BROKER, key)
+    if entry is None:
         return None
-    found = active_fields(records, RecordKind.FOUND_CONTACT).get(key)
+    found = _active(records, RecordKind.FOUND_CONTACT, key)
     if found is not None and found["preferred"]:
         return found["email"]
-    email = brokers[key]["email"]
-    if email is not None and email.lower() not in active_fields(records, RecordKind.DEAD_ADDRESS):
+    email = entry["email"]
+    if email is not None and _active(records, RecordKind.DEAD_ADDRESS, email.lower()) is None:
         return email
     return None if found is None else found["email"]
+
+
+def _main_key(records: Mapping[RecordKey, StoredRecord], broker_key: str) -> str:
+    """The key of the entry an alias points to, else ``broker_key`` itself."""
+    entry = _active(records, RecordKind.BROKER, broker_key) or {}
+    return entry.get("same_as") or broker_key
+
+
+def _active(
+    records: Mapping[RecordKey, StoredRecord], kind: RecordKind, key: str
+) -> Mapping[str, object] | None:
+    """The fields of one record upstream still lists, else None.
+
+    A direct lookup: called per broker, so it must not scan every record.
+    """
+    record = records.get((kind, key))
+    return None if record is None or record.removed else record.fields
 
 
 def _plain_address(candidate: str) -> bool:
