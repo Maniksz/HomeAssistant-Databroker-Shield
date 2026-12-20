@@ -2,10 +2,13 @@
 
 import base64
 import contextlib
+import dataclasses
 import gc
+import hashlib
 import imaplib
 import shutil
 import socket
+import sqlite3
 import ssl
 import subprocess
 import tempfile
@@ -13,11 +16,20 @@ import unittest
 import weakref
 from collections.abc import Iterator
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
-from databroker_shield import ha_store, imap_client, imap_wire, people, scan, store
+from databroker_shield import (
+    approval,
+    ha_store,
+    imap_client,
+    imap_wire,
+    people,
+    requests,
+    scan,
+    store,
+)
 from databroker_shield.evidence import Outcome
 from databroker_shield.ha_state import WORK_MAILBOX, Notices
 from databroker_shield.imap_client import MailboxError
@@ -294,18 +306,6 @@ class FixtureScanTest(ScanTestCase):
         self.assertEqual(result.counts[MAIN], scan.RoleCounts(read=0, matched=0, skipped=0))
         self.assertNotIn(b"UID FETCH", server.commands())
 
-    def test_mail_content_never_reaches_the_database_or_the_result(self) -> None:
-        server = self.serve(_gmail([mail(1), mail(2, sender="a@unrelated.example")], [mail(3)]))
-
-        result = self.scan(server)
-        self.conn.close()
-
-        for sentinel in (SUBJECT_SENTINEL, BODY_SENTINEL, SENTINEL):
-            self.assertNotIn(sentinel, repr(result))
-            for path in self.tmp.glob("test.sqlite3*"):
-                with self.subTest(sentinel=sentinel, path=path.name):
-                    self.assertNotIn(sentinel.encode(), path.read_bytes())
-
     def test_refused_login_is_a_mailbox_error_without_chain(self) -> None:
         server = self.serve(_gmail([mail(1)], []), refuse_login=True)
 
@@ -373,7 +373,10 @@ def _at(uid: int, internaldate: str, sender: str = BROKER_MAIL) -> FakeMail:
 
 
 class ReplyScanTest(ScanTestCase):
-    """Covers R19: a broker's mail at or after the first letter to it is a reply."""
+    """Covers R19: a broker's mail at or after the first letter to it is a reply, not evidence.
+
+    Such a mail is no longer counted as skipped: it is a reply candidate (``ReplyLedgerTest``).
+    """
 
     def setUp(self) -> None:
         super().setUp()
@@ -405,7 +408,7 @@ class ReplyScanTest(ScanTestCase):
         row = result.rows[0].graded.evidence
         self.assertEqual(row.last_received, datetime(2026, 12, 1, 9, 0, tzinfo=UTC))
         self.assertEqual(self.stored()[0][-1], "2026-12-01T09:00:00+00:00")
-        self.assertEqual(result.counts[MAIN], scan.RoleCounts(read=2, matched=1, skipped=1))
+        self.assertEqual(result.counts[MAIN], scan.RoleCounts(read=2, matched=1, skipped=0))
 
     def test_arrival_is_compared_as_a_point_in_time_and_the_letter_time_is_a_reply(self) -> None:
         self.contact("ca-1461", datetime(2026, 12, 1, 10, 0, tzinfo=UTC))
@@ -431,8 +434,8 @@ class ReplyScanTest(ScanTestCase):
         self.assertEqual(
             result.counts,
             {
-                MAIN: scan.RoleCounts(read=2, matched=1, skipped=1),
-                JUNK: scan.RoleCounts(read=1, matched=0, skipped=1),
+                MAIN: scan.RoleCounts(read=2, matched=1, skipped=0),
+                JUNK: scan.RoleCounts(read=1, matched=0, skipped=0),
             },
         )
 
@@ -446,7 +449,7 @@ class ReplyScanTest(ScanTestCase):
 
         self.assertEqual(self.summary(result), [("ca-1490", MAIN, Strength.STRONG, Outcome.NEW)])
         self.assertEqual([row[1] for row in self.stored()], ["ca-1490"])
-        self.assertEqual(result.counts[MAIN], scan.RoleCounts(read=2, matched=1, skipped=1))
+        self.assertEqual(result.counts[MAIN], scan.RoleCounts(read=2, matched=1, skipped=0))
 
     def test_reply_does_not_widen_evidence_from_an_earlier_scan(self) -> None:
         all_mail = [mail(1)]
@@ -460,7 +463,7 @@ class ReplyScanTest(ScanTestCase):
 
         self.assertEqual(result.rows, ())
         self.assertEqual(self.stored(), before)
-        self.assertEqual(result.counts[MAIN], scan.RoleCounts(read=2, matched=1, skipped=1))
+        self.assertEqual(result.counts[MAIN], scan.RoleCounts(read=2, matched=1, skipped=0))
 
     def test_deleting_the_person_keeps_the_broker_a_replier(self) -> None:
         """Covers AE7: the ledger outlives the person and the letter."""
@@ -482,7 +485,7 @@ class ReplyScanTest(ScanTestCase):
 
         self.assertEqual(result.rows, ())
         self.assertEqual(self.stored(), [])
-        self.assertEqual(result.counts[MAIN], scan.RoleCounts(read=1, matched=0, skipped=1))
+        self.assertEqual(result.counts[MAIN], scan.RoleCounts(read=1, matched=0, skipped=0))
 
     def test_reply_raises_no_work_mailbox_count_and_no_notice(self) -> None:
         self.contact("ca-1461", datetime(2026, 12, 1, 10, 0, tzinfo=UTC))
@@ -827,6 +830,664 @@ class CandidateClientTest(ScanTestCase):
             self.assertEqual(mailbox.sections([], ["1"]), ())
 
         self.assertNotIn(b"UID FETCH", server.commands())
+
+
+OTHER_REFERENCE = "QRSTUVWXYZ"
+OTHER_ID = "<m4n6other@mail.example.org>"
+RESEND_ID = "<r8s2resend@mail.example.org>"
+DELETED_EN = "We have deleted your personal data."
+NEWS = "News <news@mail.33mileradius.com>"
+"""A sender of broker ca-1461, the broker the letters below go to."""
+_TEXT = ("Content-Type: text/plain; charset=utf-8",)
+
+
+def _mail(uid: int, *headers: str, text: str = "", day: int = 2, month: str = "Dec") -> FakeMail:
+    """A plain-text mail with ``headers``; its Message-ID derives from the UID."""
+    return raw_mail(
+        uid,
+        _raw(f"Message-ID: <mail-{uid}@broker.example>", *headers, *_TEXT, body=text.encode()),
+        day=day,
+        month=month,
+    )
+
+
+def _id_sha(uid: int) -> str:
+    return hashlib.sha256(f"<mail-{uid}@broker.example>".encode()).hexdigest()
+
+
+def _bounce(uid: int, returned_id: str, status: str, day: int) -> FakeMail:
+    """A mail system's hard bounce of the app's mail ``returned_id``."""
+    return raw_mail(
+        uid,
+        _raw(
+            "From: Mail Delivery Subsystem <mailer-daemon@relay.example.org>",
+            f"Message-ID: <bounce-{uid}@relay.example.org>",
+            "Subject: Delivery Status Notification (Failure)",
+            'Content-Type: multipart/report; report-type=delivery-status; boundary="r1"',
+            body=_raw(
+                "--r1",
+                *_TEXT,
+                "",
+                f"{BODY_SENTINEL} could not be delivered.",
+                "--r1",
+                "Content-Type: message/delivery-status",
+                "",
+                "Reporting-MTA: dns; relay.example.org",
+                "",
+                "Final-Recipient: rfc822; privacy@broker.example",
+                "Action: failed",
+                f"Status: {status}",
+                "--r1",
+                "Content-Type: text/rfc822-headers",
+                "",
+                f"From: {MAILBOX}",
+                f"Message-ID: {returned_id}",
+                f"References: {OWN_ID}",
+                "",
+                "--r1--",
+            ),
+        ),
+        day=day,
+    )
+
+
+def _nested(uid: int, depth: int, *headers: str, text: str = DELETED_EN) -> FakeMail:
+    """A mail whose structure nests deeper than the reader follows."""
+    body = _raw(*_TEXT, body=text.encode())
+    for level in reversed(range(depth)):
+        boundary = f"n{level:02d}x"
+        body = _raw(
+            f'Content-Type: multipart/mixed; boundary="{boundary}"',
+            body=b"--%s\r\n%s\r\n--%s--" % (boundary.encode(), body, boundary.encode()),
+        )
+    own = (f"Message-ID: <mail-{uid}@broker.example>", *headers)
+    return raw_mail(uid, "".join(f"{header}\r\n" for header in own).encode() + body, day=2)
+
+
+class ReplyLedgerTest(ScanTestCase):
+    """Covers R1, R2, R4, R5, R6 and R9: replies become ledger rows, outcomes and counters."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.sync(FIXTURES / "new")
+        self.person = people.add_person(self.conn, "Erika Example", now=NOW)
+
+    def letter(
+        self,
+        *,
+        person_id: int | None = None,
+        broker_key: str = "ca-1461",
+        state: str = "sent",
+        reference: str = REFERENCE,
+        message_id: str = OWN_ID,
+        created: datetime = LETTER_SENT,
+    ) -> int:
+        """A letter as the sender records it; the scan gives it its outcome row."""
+        created_at = store.utc_iso(created)
+        with store.transaction(self.conn):
+            letter_id = self.conn.execute(
+                "INSERT INTO letter (person_id, broker_key, recipient, sender, laws, reference,"
+                " message_id, state, created_at, sent_at)"
+                " VALUES (?, ?, 'privacy@broker.example', ?, '[\"gdpr\"]', ?, ?, ?, ?, ?)",
+                (
+                    person_id or self.person,
+                    broker_key,
+                    MAILBOX,
+                    reference,
+                    message_id,
+                    state,
+                    created_at,
+                    created_at if state == "sent" else None,
+                ),
+            ).lastrowid
+            self.conn.execute(
+                "INSERT INTO contacted_broker VALUES (?, ?) ON CONFLICT DO NOTHING",
+                (broker_key, created_at),
+            )
+        return letter_id
+
+    def set_outcome(self, letter_id: int, state: str) -> None:
+        """What U7 writes for a timer or the next round; the deadline is the scan's."""
+        with store.transaction(self.conn):
+            self.conn.execute(
+                "INSERT INTO outcome (letter_id, state, deadline_at) VALUES (?, ?, ?)"
+                " ON CONFLICT (letter_id) DO UPDATE SET state = excluded.state",
+                (letter_id, state, store.utc_iso(LETTER_SENT)),
+            )
+
+    def outcome(self, letter_id: int) -> str | None:
+        row = self.conn.execute(
+            "SELECT state FROM outcome WHERE letter_id = ?", (letter_id,)
+        ).fetchone()
+        return row and row[0]
+
+    def replies(self) -> list[tuple]:
+        return self.conn.execute(
+            "SELECT id_sha, letter_id, followup_id, class, folder_role, received_at FROM reply"
+            " ORDER BY received_at, id_sha"
+        ).fetchall()
+
+    def totals(self) -> dict[str, int]:
+        return dict(self.conn.execute("SELECT name, value FROM metric_total"))
+
+    def body_fetches(self, server: FakeImapServer) -> list[bytes]:
+        return [line for line in server.log if b" UID FETCH " in line and b"<0." in line]
+
+    def test_a_deletion_by_reference_is_stored_once_however_often_it_is_read(self) -> None:
+        """Covers AE1 and R6: two cycles end in identical databases."""
+        letter_id = self.letter()
+        reply = _mail(
+            21,
+            "From: Privacy Team <privacy@helpdesk.example>",
+            f"Subject: Re: Ticket 77 [DBS-{REFERENCE}]",
+            text=DELETED_EN,
+        )
+        server = self.serve(_gmail([reply], []))
+
+        first = self.scan(server)
+        dump = list(self.conn.iterdump())
+        second = self.scan(server)
+
+        self.assertEqual(self.outcome(letter_id), "deleted")
+        self.assertEqual(
+            self.replies(),
+            [(_id_sha(21), letter_id, None, "deleted", "main", "2026-12-02T08:00:00+00:00")],
+        )
+        self.assertEqual(self.totals(), {"answered": 1, "deleted": 1})
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT counted_answered, counted_deleted, counted_no_data FROM outcome"
+            ).fetchall(),
+            [(1, 1, 0)],
+        )
+        self.assertEqual(list(self.conn.iterdump()), dump)
+        self.assertEqual(first.counts, second.counts)
+        self.assertEqual(len(self.body_fetches(server)), 1)
+        self.assertLessEqual(set(server.commands()), ALLOWED)
+
+    def test_the_apps_own_sent_copy_is_no_candidate(self) -> None:
+        """Covers AE2 and R2."""
+        letter_id = self.letter()
+        copies = [
+            _mail(
+                22,
+                f"From: {MAILBOX}",
+                f"Subject: Erasure request [DBS-{REFERENCE}]",
+                text=DELETED_EN,
+            ),
+            raw_mail(
+                23,
+                _raw(
+                    "From: Forwarder <forwarder@unrelated.example>",
+                    f"Message-ID: {OWN_ID}",
+                    f"Subject: Erasure request [DBS-{REFERENCE}]",
+                    *_TEXT,
+                    body=DELETED_EN.encode(),
+                ),
+            ),
+        ]
+        server = self.serve(_gmail(copies, []))
+
+        self.scan(server)
+
+        self.assertEqual(self.outcome(letter_id), "waiting")
+        self.assertEqual(self.replies(), [])
+        self.assertEqual(self.body_fetches(server), [])
+        # The sent copy is known from its sender already; the other needs its Message-ID.
+        heads = [line for line in server.log if line.endswith(b" BODYSTRUCTURE)")]
+        self.assertEqual([line.split(b" ")[3] for line in heads], [b"23"])
+
+    def test_a_sender_only_mail_with_two_open_letters_to_the_broker_is_ignored(self) -> None:
+        """Covers AE8 and R5."""
+        other = people.add_person(self.conn, "Max Example", now=NOW)
+        letters = [
+            self.letter(),
+            self.letter(person_id=other, reference=OTHER_REFERENCE, message_id=OTHER_ID),
+        ]
+        server = self.serve(_gmail([_mail(31, f"From: {NEWS}", text=DELETED_EN, day=3)], []))
+
+        self.scan(server)
+
+        self.assertEqual([self.outcome(letter_id) for letter_id in letters], ["waiting"] * 2)
+        self.assertEqual(self.replies(), [])
+        self.assertEqual(self.totals(), {})
+
+    def test_a_sender_only_mail_with_one_open_letter_counts(self) -> None:
+        letter_id = self.letter()
+        server = self.serve(_gmail([_mail(32, f"From: {NEWS}", text=DELETED_EN, day=3)], []))
+
+        result = self.scan(server)
+
+        self.assertEqual(self.outcome(letter_id), "deleted")
+        self.assertEqual([row[1:4] for row in self.replies()], [(letter_id, None, "deleted")])
+        # Still no evidence: the broker was written to before the mail arrived (R19).
+        self.assertEqual(result.rows, ())
+
+    def test_a_broker_mail_about_another_letter_is_not_taken_by_sender_alone(self) -> None:
+        """Covers R5: threading and reference come first, also for a letter no longer open."""
+        done = self.letter()
+        self.set_outcome(done, "deleted")
+        other = people.add_person(self.conn, "Max Example", now=NOW)
+        waiting = self.letter(person_id=other, reference=OTHER_REFERENCE, message_id=OTHER_ID)
+        mails = [
+            _mail(35, f"From: {NEWS}", f"Subject: Re: [DBS-{REFERENCE}]", text=DELETED_EN, day=3),
+            _mail(36, f"From: {NEWS}", f"References: {OWN_ID}", text=DELETED_EN, day=3),
+        ]
+        server = self.serve(_gmail(mails, []))
+
+        self.scan(server)
+
+        self.assertEqual(self.outcome(waiting), "waiting")
+        self.assertEqual(self.replies(), [])
+        self.assertEqual(self.body_fetches(server), [])
+
+    def test_a_report_shaped_broker_mail_found_by_sender_is_not_read_as_a_report(self) -> None:
+        letter_id = self.letter()
+        report = raw_mail(
+            37,
+            _raw(
+                f"From: {NEWS}",
+                "Message-ID: <mail-37@broker.example>",
+                "List-Unsubscribe: <mailto:leave@mail.33mileradius.com>",
+                'Content-Type: multipart/report; report-type=delivery-status; boundary="r1"',
+                body=_raw(
+                    "--r1",
+                    *_TEXT,
+                    "",
+                    "Weekly news.",
+                    "--r1",
+                    "Content-Type: message/delivery-status",
+                    "",
+                    "Reporting-MTA: dns; mail.33mileradius.com",
+                    "",
+                    "Final-Recipient: rfc822; someone@unrelated.example",
+                    "Action: failed",
+                    "Status: 5.1.1",
+                    "--r1--",
+                ),
+            ),
+            day=3,
+        )
+        server = self.serve(_gmail([report], []))
+
+        self.scan(server)
+
+        self.assertEqual(self.outcome(letter_id), "waiting")
+        self.assertEqual(self.body_fetches(server), [])
+
+    def test_a_sender_only_mail_in_the_junk_folder_is_ignored(self) -> None:
+        letter_id = self.letter()
+        server = self.serve(_gmail([], [_mail(34, f"From: {NEWS}", text=DELETED_EN, day=3)]))
+
+        self.scan(server)
+
+        self.assertEqual(self.outcome(letter_id), "waiting")
+        self.assertEqual(self.replies(), [])
+        self.assertFalse([line for line in server.log if line.endswith(b" BODYSTRUCTURE)")])
+
+    def test_bulk_mail_from_the_broker_is_ignored_and_its_text_never_fetched(self) -> None:
+        bulk_headers = (
+            "List-Unsubscribe: <mailto:leave@mail.33mileradius.com>",
+            "Precedence: bulk",
+        )
+        for number, bulk in enumerate(bulk_headers, start=2):
+            with self.subTest(bulk):
+                letter_id = self.letter(
+                    person_id=people.add_person(self.conn, "Bulk Example", now=NOW),
+                    reference=f"BULKBULK{number}{number}",
+                    message_id=f"<bulk{number}@mail.example.org>",
+                )
+                newsletter = _mail(33, f"From: {NEWS}", bulk, text=DELETED_EN, day=3)
+                server = self.serve(_gmail([newsletter], []))
+
+                self.scan(server)
+
+                self.assertEqual(self.outcome(letter_id), "waiting")
+                self.assertEqual(self.replies(), [])
+                # Its headers are read, as a candidate's are, but never its text.
+                heads = [line for line in server.log if line.endswith(b" BODYSTRUCTURE)")]
+                self.assertEqual([line.split(b" ")[3] for line in heads], [b"33"])
+                self.assertEqual(self.body_fetches(server), [])
+                with store.transaction(self.conn):
+                    self.conn.execute("DELETE FROM letter WHERE id = ?", (letter_id,))
+
+    def test_a_reply_moved_from_junk_to_main_is_read_once(self) -> None:
+        letter_id = self.letter()
+        reply = _mail(41, "From: privacy@broker.example", f"In-Reply-To: {OWN_ID}", text="Thanks.")
+        all_mail: list[FakeMail] = []
+        spam = [reply]
+        server = self.serve(_gmail(all_mail, spam))
+        self.scan(server)
+        dump = list(self.conn.iterdump())
+
+        spam.clear()
+        all_mail.append(dataclasses.replace(reply, uid=42))
+        self.scan(server)
+
+        self.assertEqual(
+            self.replies(),
+            [(_id_sha(41), letter_id, None, "answered", "junk", "2026-12-02T08:00:00+00:00")],
+        )
+        self.assertEqual(list(self.conn.iterdump()), dump)
+        self.assertEqual(self.totals(), {"answered": 1})
+
+    def test_two_copies_of_one_reply_in_a_folder_are_one_reply(self) -> None:
+        letter_id = self.letter()
+        reply = _mail(43, "From: privacy@broker.example", f"In-Reply-To: {OWN_ID}", text="Thanks.")
+        server = self.serve(_gmail([reply, dataclasses.replace(reply, uid=44)], []))
+
+        self.scan(server)
+
+        self.assertEqual(
+            [row[:4] for row in self.replies()], [(_id_sha(43), letter_id, None, "answered")]
+        )
+        self.assertEqual(self.totals(), {"answered": 1})
+
+    def test_a_reply_settles_an_unknown_letter_so_the_next_round_follows(self) -> None:
+        """Covers KTD12."""
+        self.conn.execute(
+            "INSERT INTO person_region (person_id, code, added_at) VALUES (?, 'eu', ?)",
+            (self.person, store.utc_iso(NOW)),
+        )
+        requests.derive_drafts(self.conn, now=LETTER_SENT, person_id=self.person)
+        (broker_key,) = self.conn.execute(
+            "SELECT broker_key FROM request ORDER BY id LIMIT 1"
+        ).fetchone()
+        letter_id = self.letter(broker_key=broker_key, state="unknown")
+        with store.transaction(self.conn):
+            self.conn.execute(
+                "UPDATE request SET status = 'approved', approved_at = ?,"
+                " approved_recipient = 'privacy@broker.example', approved_text_sha = 'aa',"
+                " approved_broker_sha = 'bb', letter_id = ? WHERE broker_key = ?",
+                (store.utc_iso(LETTER_SENT), letter_id, broker_key),
+            )
+        self.assertEqual(approval.attention_counts(self.conn), {self.person: 1})
+        reply = _mail(51, "From: privacy@broker.example", f"References: {OWN_ID}", text="Thanks.")
+        server = self.serve(_gmail([reply], []))
+
+        self.scan(server)
+
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT state, sent_at FROM letter WHERE id = ?", (letter_id,)
+            ).fetchall(),
+            [("sent", store.utc_iso(LETTER_SENT))],
+        )
+        self.assertEqual(
+            {
+                status
+                for (status,) in self.conn.execute(
+                    "SELECT status FROM request WHERE letter_id = ?", (letter_id,)
+                )
+            },
+            {"sent"},
+        )
+        self.assertEqual(approval.attention_counts(self.conn), {})
+        self.assertEqual(self.outcome(letter_id), "answered")
+        later = LETTER_SENT + timedelta(days=184)
+        requests.derive_drafts(self.conn, now=later, person_id=self.person)
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT count(*) FROM request WHERE broker_key = ? AND round = 2"
+                " AND status = 'draft'",
+                (broker_key,),
+            ).fetchone(),
+            (1,),
+        )
+
+    def test_a_letter_from_before_the_upgrade_gets_a_waiting_outcome_with_its_deadline(
+        self,
+    ) -> None:
+        """Covers the ``UpgradeFromSeven`` case: 6a letters have no outcome row yet."""
+        path = self.tmp / "slice6a.sqlite3"
+        with closing(sqlite3.connect(path, autocommit=True)) as v7:
+            v7.executescript("".join(store._MIGRATIONS[:7]))
+            v7.execute("PRAGMA user_version = 7")
+            v7.executescript(
+                """
+                INSERT INTO person VALUES (1, 'Erika Muster', '2026-12-01T09:00:00+00:00', NULL,
+                    '0123456789ab');
+                INSERT INTO letter VALUES (1, 1, 'ca-1461', 'p@a.example', 'w@example.org',
+                    '["gdpr"]', 'AAAAAAAAAA', '<1@example.org>', 'sent', NULL,
+                    '2026-12-10T09:00:00+00:00', '2026-12-10T09:01:00+00:00');
+                INSERT INTO letter VALUES (2, 1, 'ca-1461', 'p@a.example', 'w@example.org',
+                    '["ccpa"]', 'BBBBBBBBBB', '<2@example.org>', 'unknown', NULL,
+                    '2026-12-10T09:00:00+00:00', NULL);
+                INSERT INTO letter VALUES (3, 1, 'ca-1461', 'p@a.example', 'w@example.org',
+                    '["gdpr"]', 'CCCCCCCCCC', '<3@example.org>', 'refused', '550',
+                    '2026-12-10T09:00:00+00:00', NULL);
+                INSERT INTO letter VALUES (4, 1, 'ca-1461', 'p@a.example', 'w@example.org',
+                    '["gdpr"]', 'DDDDDDDDDD', '<4@example.org>', 'superseded', NULL,
+                    '2026-12-10T09:00:00+00:00', NULL);
+                """
+            )
+        with closing(store.connect(path)) as upgraded:
+            self.sync(FIXTURES / "new", conn=upgraded)
+            self.scan(self.serve(_gmail([], [])), conn=upgraded)
+
+            rows = upgraded.execute(
+                "SELECT letter_id, state, deadline_at, extended, rebutted_at, reminded_at"
+                " FROM outcome ORDER BY letter_id"
+            ).fetchall()
+
+        # 10 January 2027 is a Sunday; the unknown letter counts from its creation.
+        self.assertEqual(
+            rows,
+            [
+                (1, "waiting", "2027-01-11T09:01:00+00:00", 0, None, None),
+                (2, "waiting", "2027-01-25T09:00:00+00:00", 0, None, None),
+            ],
+        )
+
+    def test_in_round_two_a_sender_only_mail_belongs_to_the_round_two_letter(self) -> None:
+        first = self.letter(
+            reference=OTHER_REFERENCE,
+            message_id=OTHER_ID,
+            created=LETTER_SENT - timedelta(days=200),
+        )
+        self.set_outcome(first, "closed")
+        second = self.letter()
+        server = self.serve(_gmail([_mail(61, f"From: {NEWS}", text="Thanks.", day=3)], []))
+
+        self.scan(server)
+
+        self.assertEqual([row[1:4] for row in self.replies()], [(second, None, "answered")])
+        self.assertEqual((self.outcome(first), self.outcome(second)), ("closed", "answered"))
+
+    def test_a_structure_too_deep_to_read_is_answered_and_the_folder_goes_on(self) -> None:
+        letter_id = self.letter()
+        other = self.letter(
+            person_id=people.add_person(self.conn, "Max Example", now=NOW),
+            broker_key="ca-1490",
+            reference=OTHER_REFERENCE,
+            message_id=OTHER_ID,
+        )
+        deep = _nested(71, 22, "From: privacy@broker.example", f"In-Reply-To: {OWN_ID}")
+        normal = _mail(
+            72, "From: privacy@broker.example", f"In-Reply-To: {OTHER_ID}", text=DELETED_EN
+        )
+        # Found by the report search, but neither readable nor attributable by its headers.
+        nowhere = _nested(73, 22, "From: mailer-daemon@relay.example.org", text=OWN_ID)
+        server = self.serve(_gmail([deep, normal, nowhere], []))
+
+        result = self.scan(server)
+
+        self.assertEqual(
+            [row[:4] for row in self.replies()],
+            [(_id_sha(71), letter_id, None, "answered"), (_id_sha(72), other, None, "deleted")],
+        )
+        self.assertEqual(result.counts[MAIN].skipped, 1)
+        self.assertEqual([line.split(b" ")[3] for line in self.body_fetches(server)], [b"72"])
+
+    def test_a_late_bounce_of_the_original_after_the_resend_changes_nothing(self) -> None:
+        """Covers R13: only a bounce of the resend ends the letter undeliverable."""
+        letter_id = self.letter()
+        with store.transaction(self.conn):
+            resend_id = self.conn.execute(
+                "INSERT INTO followup (letter_id, kind, state, message_id, created_at, sent_at)"
+                " VALUES (?, 'resend', 'sent', ?, ?, ?)",
+                (letter_id, RESEND_ID, store.utc_iso(NOW), "2026-12-02T10:00:00+00:00"),
+            ).lastrowid
+        all_mail = [_bounce(81, OWN_ID, "5.2.2", day=3)]
+        server = self.serve(_gmail(all_mail, []))
+
+        self.scan(server)
+        late = self.outcome(letter_id)
+        all_mail.append(_bounce(82, RESEND_ID, "5.2.2", day=4))
+        self.scan(server)
+
+        self.assertEqual(late, "waiting")
+        self.assertEqual(self.outcome(letter_id), "undeliverable")
+        self.assertEqual(
+            [row[1:4] for row in self.replies()],
+            [(letter_id, None, "bounce_other"), (letter_id, resend_id, "bounce_other")],
+        )
+        self.assertEqual(self.totals(), {"undeliverable": 1})
+        # The report's own text part is never read, only its status and returned headers.
+        self.assertTrue(self.body_fetches(server))
+        for line in self.body_fetches(server):
+            self.assertTrue(line.endswith(b" (UID BODY.PEEK[2]<0.16384> BODY.PEEK[3]<0.16384>)"))
+
+    def test_a_reply_quoting_a_superseded_reference_lands_on_its_successor(self) -> None:
+        old = self.letter(
+            state="superseded",
+            reference=OTHER_REFERENCE,
+            message_id=OTHER_ID,
+            created=LETTER_SENT - timedelta(days=1),
+        )
+        successor = self.letter()
+        reply = _mail(
+            91,
+            "From: privacy@helpdesk.example",
+            f"Subject: Your request [DBS-{OTHER_REFERENCE}]",
+            text="We received your request.",
+        )
+        server = self.serve(_gmail([reply], []))
+
+        self.scan(server)
+
+        self.assertEqual([row[1:4] for row in self.replies()], [(successor, None, "receipt")])
+        self.assertEqual((self.outcome(old), self.outcome(successor)), (None, "receipt"))
+
+    def test_replies_of_one_scan_fold_in_arrival_order(self) -> None:
+        """A receipt and a later bounce report: the letter was delivered, so no bounce."""
+        letter_id = self.letter()
+        mails = [
+            _bounce(141, OWN_ID, "5.2.2", day=3),
+            _mail(
+                142,
+                "From: privacy@broker.example",
+                f"In-Reply-To: {OWN_ID}",
+                text="We received your request.",
+                day=2,
+            ),
+        ]
+        server = self.serve(_gmail(mails, []))
+
+        self.scan(server)
+
+        self.assertEqual(self.outcome(letter_id), "receipt")
+        self.assertEqual([row[3] for row in self.replies()], ["receipt", "bounce_other"])
+
+    def test_a_demand_in_automated_or_bulk_mail_is_only_an_answer(self) -> None:
+        """Covers R14: nothing answers automated or bulk mail, so its demand gets no rebuttal."""
+        for number, automated in enumerate(
+            (
+                "Auto-Submitted: auto-generated",
+                "List-Unsubscribe: <mailto:leave@helpdesk.example>",
+                "Precedence: list",
+            ),
+            start=1,
+        ):
+            with self.subTest(automated):
+                message_id = f"<demand{number}@mail.example.org>"
+                letter_id = self.letter(
+                    person_id=people.add_person(self.conn, "Demand Example", now=NOW),
+                    reference=f"DEMANDDEM{number}",
+                    message_id=message_id,
+                )
+                ack = _mail(
+                    150 + number,
+                    "From: tickets@helpdesk.example",
+                    f"In-Reply-To: {message_id}",
+                    automated,
+                    text="Please fill in our web form.",
+                )
+                self.scan(self.serve(_gmail([ack], [])))
+
+                self.assertEqual(self.outcome(letter_id), "answered")
+        human = _mail(
+            159,
+            "From: privacy@broker.example",
+            f"In-Reply-To: {OWN_ID}",
+            text="Please fill in our web form.",
+        )
+        letter_id = self.letter()
+        self.scan(self.serve(_gmail([human], [])))
+        self.assertEqual(self.outcome(letter_id), "demand")
+
+    def test_a_deletion_then_an_automatic_receipt_stays_deleted(self) -> None:
+        letter_id = self.letter()
+        answers = [
+            _mail(101, "From: privacy@broker.example", f"In-Reply-To: {OWN_ID}", text=DELETED_EN),
+            _mail(
+                102,
+                "From: privacy@broker.example",
+                f"In-Reply-To: {OWN_ID}",
+                "Auto-Submitted: auto-replied",
+                text="Out of office.",
+                day=3,
+            ),
+        ]
+        server = self.serve(_gmail(answers, []))
+
+        self.scan(server)
+
+        self.assertEqual(self.outcome(letter_id), "deleted")
+        self.assertEqual([row[3] for row in self.replies()], ["deleted", "receipt"])
+
+    def test_a_late_deletion_upgrades_no_result_and_queues_nothing(self) -> None:
+        letter_id = self.letter()
+        self.set_outcome(letter_id, "no_result")
+        reply = _mail(
+            111, "From: privacy@broker.example", f"In-Reply-To: {OWN_ID}", text=DELETED_EN
+        )
+        server = self.serve(_gmail([reply], []))
+
+        self.scan(server)
+
+        self.assertEqual(self.outcome(letter_id), "deleted")
+        self.assertEqual(self.totals(), {"answered": 1, "deleted": 1})
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM followup").fetchone(), (0,))
+
+    def test_mail_content_is_read_but_never_stored(self) -> None:
+        """Covers AE1 and R4: subject and text pass through memory, never into a file."""
+        letter_id = self.letter()
+        reply = _mail(
+            121,
+            "From: privacy@broker.example",
+            f"In-Reply-To: {OWN_ID}",
+            f"Subject: Re: {SUBJECT_SENTINEL}",
+            text=f"{BODY_SENTINEL}. {DELETED_EN}",
+        )
+        server = self.serve(_gmail([reply, mail(2, sender="a@unrelated.example")], [mail(3)]))
+
+        result = self.scan(server)
+
+        self.assertEqual(self.outcome(letter_id), "deleted")
+        self.assertEqual(len(self.body_fetches(server)), 1)
+        files = sorted(self.tmp.glob("test.sqlite3*"))
+        self.assertEqual(
+            [path.name for path in files], ["test.sqlite3", "test.sqlite3-shm", "test.sqlite3-wal"]
+        )
+        contents = [path.read_bytes() for path in files]
+        self.conn.close()
+        contents += [path.read_bytes() for path in self.tmp.glob("test.sqlite3*")]
+        for sentinel in (SUBJECT_SENTINEL, BODY_SENTINEL, SENTINEL):
+            self.assertNotIn(sentinel, repr(result))
+            for content in contents:
+                with self.subTest(sentinel=sentinel):
+                    self.assertNotIn(sentinel.encode(), content)
 
 
 class ConnectionLifetimeTest(ScanTestCase):
