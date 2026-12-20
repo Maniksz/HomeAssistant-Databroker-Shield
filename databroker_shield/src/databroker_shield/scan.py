@@ -69,7 +69,6 @@ from databroker_shield.requests import (
     HANDED_OVER,
     FollowupKind,
     LetterState,
-    OutcomeState,
     ReplyClass,
     sql_list,
 )
@@ -359,22 +358,12 @@ def _backfill(conn: sqlite3.Connection, records: Mapping[RecordKey, StoredRecord
     """Give every handed-over letter without an outcome a waiting one with its deadline."""
     with transaction(conn):
         rows = conn.execute(
-            "SELECT id, laws, created_at, sent_at FROM letter l"
+            "SELECT id, laws, coalesce(sent_at, created_at) FROM letter l"
             f" WHERE state IN {_HANDED_OVER}"
             " AND NOT EXISTS (SELECT 1 FROM outcome o WHERE o.letter_id = l.id)"
         ).fetchall()
-        conn.executemany(
-            "INSERT INTO outcome (letter_id, state, deadline_at) VALUES (?, ?, ?)",
-            [
-                (
-                    letter_id,
-                    OutcomeState.WAITING.value,
-                    utc_iso(followups.letter_terms(records, laws, sent_at or created_at).deadline),
-                )
-                for letter_id, laws, created_at, sent_at in rows
-                if followups.laws_stored(records, laws)
-            ],
-        )
+        for letter_id, laws, start in rows:
+            followups.ensure_outcome(conn, letter_id, laws, start, records)
 
 
 def _book(conn: sqlite3.Connection, mailbox_address: str) -> _Book:

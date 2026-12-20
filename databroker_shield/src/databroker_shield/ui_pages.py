@@ -78,6 +78,10 @@ class LetterOutcome:
     reminded_at: datetime | None
     bounced_at: datetime | None
     """When the first bounce of the original that may pass arrived."""
+    rebuttal_refused: bool
+    """Whether the rebuttal was refused, so it never goes and the reminder comes next."""
+    reminder_refused_at: datetime | None
+    """When the refused reminder was queued; its no-result timer runs from then."""
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -727,7 +731,8 @@ def _overdue(letter: LetterOutcome, now: datetime) -> bool:
 def _outcome_item(letter: LetterOutcome, now: datetime) -> Markup:
     words = ui_text.OUTCOMES[letter.state]
     delivery = ui_text.ATTENTION_STATES.get(letter.delivery)
-    step = ui_text.next_step(words.step, _step_at(letter, words.step))
+    next_ = _next_step(letter, words.step)
+    step = ui_text.next_step(next_, _step_at(letter, next_))
     return _el(
         "li",
         _el(
@@ -758,13 +763,27 @@ _BADGE_CLASSES: Mapping[Badge, str] = {
 }
 
 
+def _next_step(letter: LetterOutcome, step: NextStep) -> NextStep:
+    """The outcome's step, past a rebuttal or reminder that was refused, as ``followups.due``.
+
+    A refused follow-up never goes again: after a refused rebuttal the reminder
+    comes next, and a refused reminder runs out on the no-result timer.
+    """
+    if step is NextStep.REBUTTAL and letter.rebuttal_refused:
+        step = NextStep.REMINDER
+    if step is NextStep.REMINDER and letter.reminder_refused_at is not None:
+        step = NextStep.NO_RESULT
+    return step
+
+
 def _step_at(letter: LetterOutcome, step: NextStep) -> datetime | None:
     """When a dated step is due."""
+    tried = letter.reminded_at or letter.reminder_refused_at
     match step:
         case NextStep.REMINDER:
             return reminder_due(letter.deadline_at, letter.rebutted_at)
-        case NextStep.NO_RESULT if letter.reminded_at is not None:
-            return no_result_due(letter.reminded_at)
+        case NextStep.NO_RESULT if tried is not None:
+            return no_result_due(tried)
         case NextStep.RESEND if letter.bounced_at is not None:
             return resend_due(letter.bounced_at)
         case _:

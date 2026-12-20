@@ -17,8 +17,9 @@ The rules, per letter whose outcome is neither a success nor final:
 - A human demand at least 24 hours after the rebuttal makes the outcome
   refused once the deadline passed, instead of the reminder.
 - 14 days after the reminder without success, the outcome is "ohne Ergebnis".
-  A reminder the mail server refused runs out 14 days after it was queued, so
-  the letter still ends on the timer.
+  A reminder that was refused, by the mail server or because it could no
+  longer be written, runs out 14 days after it was queued, so the letter
+  still ends on the timer.
 
 Each kind goes out at most once per letter: a follow-up row of any state
 blocks its kind for good. The shell part also keeps a letter's outcome row:
@@ -152,7 +153,7 @@ def _refused(letter: OpenLetter, at: datetime) -> bool:
 
 
 def _reminded(letter: OpenLetter) -> datetime | None:
-    """When the reminder went out, or was queued when the mail server refused it."""
+    """When the reminder went out, or was queued when it was refused."""
     if letter.standing.reminded_at is not None:
         return letter.standing.reminded_at
     row = letter.followups.get(_K.REMINDER)
@@ -275,6 +276,27 @@ def apply(
     save_standing(conn, letter_id, before, after)
 
 
+def ensure_outcome(
+    conn: sqlite3.Connection,
+    letter_id: int,
+    laws: str,
+    start: str,
+    records: Mapping[RecordKey, StoredRecord],
+) -> None:
+    """Give a handed-over letter its waiting outcome with its deadline, unless it has one.
+
+    ``start`` is when the letter went out, else when it was created. Without its
+    laws stored the row waits for a later call (see ``laws_stored``).
+    """
+    if not laws_stored(records, laws):
+        return
+    conn.execute(
+        "INSERT INTO outcome (letter_id, state, deadline_at) VALUES (?, ?, ?)"
+        " ON CONFLICT (letter_id) DO NOTHING",
+        (letter_id, _S.WAITING.value, utc_iso(letter_terms(records, laws, start).deadline)),
+    )
+
+
 def handed_over(
     conn: sqlite3.Connection, letter_id: int, records: Mapping[RecordKey, StoredRecord]
 ) -> None:
@@ -292,13 +314,7 @@ def handed_over(
     if row is None:
         return  # its person was deleted meanwhile
     person_id, broker_key, laws, start = row
-    if laws_stored(records, laws):
-        terms = letter_terms(records, laws, start)
-        conn.execute(
-            "INSERT INTO outcome (letter_id, state, deadline_at) VALUES (?, ?, ?)"
-            " ON CONFLICT (letter_id) DO NOTHING",
-            (letter_id, _S.WAITING.value, utc_iso(terms.deadline)),
-        )
+    ensure_outcome(conn, letter_id, laws, start, records)
     earlier = "SELECT id FROM letter WHERE person_id = ? AND broker_key = ? AND id <> ?"
     conn.execute(
         f"UPDATE outcome SET state = ? WHERE letter_id IN ({earlier}) AND state NOT IN {_FINAL}",

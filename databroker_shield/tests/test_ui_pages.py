@@ -1705,6 +1705,8 @@ def sent(**changes: object) -> ui_pages.LetterOutcome:
         "rebutted_at": None,
         "reminded_at": None,
         "bounced_at": None,
+        "rebuttal_refused": False,
+        "reminder_refused_at": None,
     }
     fields.update(changes)
     return ui_pages.LetterOutcome(**fields)  # type: ignore[arg-type]
@@ -1810,6 +1812,32 @@ class OutcomesTest(unittest.TestCase):
         (row,) = outcome_rows(parsed)
         self.assertEqual(badge_of(parsed, row), ("erinnert", "badge warn"))
         self.assertTrue(row.text.endswith("ohne Ergebnis am 30.01.2027"), row.text)
+
+    def test_a_demand_whose_rebuttal_was_refused_shows_the_reminder_after_the_deadline(
+        self,
+    ) -> None:
+        """The rebuttal never goes again: the reminder follows a grace day past the deadline."""
+        letter = sent(
+            state=OutcomeState.DEMAND,
+            deadline_at=datetime(2027, 1, 15, 9, tzinfo=UTC),
+            rebuttal_refused=True,
+        )
+        (row,) = outcome_rows(Parsed(person_page(outcomes=(letter,))))
+
+        self.assertTrue(row.text.endswith("Erinnerung am 16.01.2027"), row.text)
+
+    def test_a_refused_reminder_shows_no_result_14_days_after_it_was_queued(self) -> None:
+        for state in (OutcomeState.WAITING, OutcomeState.DEMAND):
+            with self.subTest(state=state):
+                letter = sent(
+                    state=state,
+                    deadline_at=datetime(2027, 1, 15, 9, tzinfo=UTC),
+                    rebuttal_refused=state is OutcomeState.DEMAND,
+                    reminder_refused_at=datetime(2027, 1, 16, 9, tzinfo=UTC),
+                )
+                (row,) = outcome_rows(Parsed(person_page(outcomes=(letter,))))
+
+                self.assertTrue(row.text.endswith("ohne Ergebnis am 30.01.2027"), row.text)
 
     def test_a_bounced_letter_shows_the_resend_a_day_after_the_bounce(self) -> None:
         letter = sent(state=OutcomeState.BOUNCED, bounced_at=datetime(2026, 12, 18, 9, tzinfo=UTC))

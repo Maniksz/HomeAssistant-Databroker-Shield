@@ -56,6 +56,8 @@ from databroker_shield.mailbox_check import (
 from databroker_shield.people import HaUser
 from databroker_shield.requests import (
     HANDED_OVER,
+    FollowupKind,
+    FollowupState,
     LetterState,
     NothingToDraft,
     OutcomeState,
@@ -625,15 +627,22 @@ def _letter_outcomes(
 ) -> tuple[LetterOutcome, ...]:
     """The person's letters still handed over, sent or unknown, that have an outcome.
 
-    The bounce time is the first bounce of the original that may pass.
+    The bounce time is the first bounce of the original that may pass; a refused
+    rebuttal or reminder comes along, as the next step depends on it.
     """
     names = {
         key: fields["name"] for key, fields in active_fields(records, RecordKind.BROKER).items()
     }
+    refused = (
+        "SELECT f.created_at FROM followup f WHERE f.letter_id = l.id"
+        f" AND f.state = '{FollowupState.REFUSED.value}' AND f.kind = "
+    )
     rows = conn.execute(
         "SELECT l.broker_key, l.state, o.state, o.deadline_at, o.rebutted_at, o.reminded_at,"
         " (SELECT min(r.received_at) FROM reply r WHERE r.letter_id = l.id"
-        f"  AND {followups.ORIGINAL_BOUNCE})"
+        f"  AND {followups.ORIGINAL_BOUNCE}),"
+        f" EXISTS ({refused}'{FollowupKind.REBUTTAL.value}'),"
+        f" ({refused}'{FollowupKind.REMINDER.value}')"
         " FROM letter l JOIN outcome o ON o.letter_id = l.id"
         f" WHERE l.person_id = ? AND l.state IN {sql_list(HANDED_OVER)} ORDER BY l.id",
         (person_id,),
@@ -647,8 +656,20 @@ def _letter_outcomes(
             rebutted_at=parse_utc(rebutted_at),
             reminded_at=parse_utc(reminded_at),
             bounced_at=parse_utc(bounced_at),
+            rebuttal_refused=bool(rebuttal_refused),
+            reminder_refused_at=parse_utc(reminder_refused_at),
         )
-        for broker_key, delivery, state, deadline_at, rebutted_at, reminded_at, bounced_at in rows
+        for (
+            broker_key,
+            delivery,
+            state,
+            deadline_at,
+            rebutted_at,
+            reminded_at,
+            bounced_at,
+            rebuttal_refused,
+            reminder_refused_at,
+        ) in rows
     )
 
 

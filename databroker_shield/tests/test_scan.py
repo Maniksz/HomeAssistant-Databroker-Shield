@@ -1337,6 +1337,33 @@ class ReplyLedgerTest(ScanTestCase):
         self.assertEqual(result.counts[MAIN].skipped, 1)
         self.assertEqual([line.split(b" ")[3] for line in self.body_fetches(server)], [b"72"])
 
+    def test_a_subject_with_a_non_ascii_charset_name_does_not_stop_the_folder(self) -> None:
+        letter_id = self.letter()
+        other = self.letter(
+            person_id=people.add_person(self.conn, "Max Example", now=NOW),
+            broker_key="ca-1490",
+            reference=OTHER_REFERENCE,
+            message_id=OTHER_ID,
+        )
+        odd = _mail(
+            74,
+            "From: privacy@broker.example",
+            f"In-Reply-To: {OWN_ID}",
+            "Subject: =?\u00fctf-8?q?Hallo?=",
+            text=DELETED_EN,
+        )
+        normal = _mail(
+            75, "From: privacy@broker.example", f"In-Reply-To: {OTHER_ID}", text=DELETED_EN
+        )
+        server = self.serve(_gmail([odd, normal], []))
+
+        self.scan(server)
+
+        self.assertCountEqual(
+            [row[:4] for row in self.replies()],
+            [(_id_sha(74), letter_id, None, "deleted"), (_id_sha(75), other, None, "deleted")],
+        )
+
     def test_a_late_bounce_of_the_original_after_the_resend_changes_nothing(self) -> None:
         """Covers R13: only a bounce of the resend ends the letter undeliverable."""
         letter_id = self.letter()

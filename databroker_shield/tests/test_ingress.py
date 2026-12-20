@@ -1695,6 +1695,29 @@ class ApprovalTest(PanelTestCase):
         for absent in ("REF0000001", "1@mail.example.org", reply_key):
             self.assertNotIn(absent, reply.body.decode())
 
+    def refused(self, letter: int, kind: str, queued_at: datetime) -> None:
+        self.query_write(
+            "INSERT INTO followup (letter_id, kind, state, message_id, created_at)"
+            " VALUES (?, ?, 'refused', ?, ?)",
+            (letter, kind, f"<{kind}@mail.example.org>", store.utc_iso(queued_at)),
+        )
+
+    def test_a_refused_rebuttal_shows_the_reminder_as_next_step(self) -> None:
+        letter = self.sent_letter("demand", NOW + timedelta(days=10))
+        self.refused(letter, "rebuttal", NOW - timedelta(days=1))
+
+        (row,) = self.page().by_class("outcome")
+
+        self.assertTrue(row.text.endswith("Erinnerung am 28.12.2026"), row.text)
+
+    def test_a_refused_reminder_shows_no_result_14_days_after_it_was_queued(self) -> None:
+        letter = self.sent_letter("waiting", NOW - timedelta(days=3))
+        self.refused(letter, "reminder", NOW - timedelta(days=2))
+
+        (row,) = self.page().by_class("outcome")
+
+        self.assertTrue(row.text.endswith("ohne Ergebnis am 29.12.2026"), row.text)
+
     def test_a_waiting_next_round_counts_in_the_attention_tile(self) -> None:
         """Covers R15: the tile counts the round as the sensor does, and names no broker."""
         letter = self.sent_letter("deleted", NOW + timedelta(days=10))

@@ -547,6 +547,13 @@ class HeadTest(unittest.TestCase):
             (head.auto_submitted, head.precedence, head.list_unsubscribe), (None, None, False)
         )
 
+    def test_a_subject_with_a_non_ascii_charset_name_stays_as_sent(self) -> None:
+        subject = "=?\u00fctf-8?q?a?="
+
+        head = _head(ALTERNATIVE, f"Subject: {subject}\r\n\r\n".encode())
+
+        self.assertEqual(head.subject, subject)
+
     def test_multipart_alternative_gives_plain_then_html(self) -> None:
         """Covers the U4 structure scenario."""
         structure = _head(ALTERNATIVE).structure

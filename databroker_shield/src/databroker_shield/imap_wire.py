@@ -677,8 +677,12 @@ def _stripped(value: object) -> str | None:
 
 
 def _decoded(value: str) -> str:
-    """Decode encoded words; a header that cannot be decoded stays as sent."""
+    """Decode encoded words; a header that cannot be decoded stays as sent.
+
+    ``MessageError`` covers both a malformed header and a charset name that is
+    not ASCII, which ``make_header`` refuses with ``CharsetError``.
+    """
     try:
         return str(email.header.make_header(email.header.decode_header(value)))
-    except email.errors.HeaderParseError, LookupError, ValueError:
+    except email.errors.MessageError, LookupError, ValueError:
         return value

@@ -160,6 +160,15 @@ class _FollowupClaim:
 type _Claim = _CodeClaim | _LetterClaim | _FollowupClaim
 
 
+class _NoMail(enum.Enum):
+    """Why a queued follow-up gets no mail at its claim."""
+
+    DROP = enum.auto()
+    """It may not go out now; a later cycle queues it again if its letter still needs it."""
+    UNWRITABLE = enum.auto()
+    """Its mail can no longer be written, such as with no confirmed address left; never again."""
+
+
 class Topic(enum.Enum):
     """A kind of log line that is written once per change of its text."""
 
@@ -278,9 +287,10 @@ class Sender:
         """Claim the oldest queued follow-up its letter still needs; drop the others on the way.
 
         A follow-up is dropped when its letter's outcome no longer asks for it, when
-        its person's approval was withdrawn (R16), when
-        its letter can no longer be written, or, for a resend, when the letter's
-        approval stamp changed; the last ends the letter undeliverable (R13).
+        its person's approval was withdrawn (R16), or, for a resend, when the letter's
+        approval stamp changed; the last ends the letter undeliverable (R13). One whose
+        letter can no longer be written is refused like one the mail server refused,
+        so its kind is blocked for good and the outcome still ends on its timer.
         """
         records: Mapping[RecordKey, StoredRecord] | None = None
         while (row := conn.execute(_OLDEST_FOLLOWUP).fetchone()) is not None:
@@ -288,9 +298,13 @@ class Sender:
             kind = FollowupKind(kind)
             records = load_current(conn) if records is None else records
             message = self._followup_message(conn, row, records)
-            if message is None:
-                conn.execute("DELETE FROM followup WHERE id = ?", (followup_id,))
-                continue
+            match message:
+                case _NoMail.DROP:
+                    conn.execute("DELETE FROM followup WHERE id = ?", (followup_id,))
+                    continue
+                case _NoMail.UNWRITABLE:
+                    _refuse_followup(conn, followup_id, letter_id, kind, now, records)
+                    continue
             conn.execute("UPDATE followup SET state = 'sending' WHERE id = ?", (followup_id,))
             log_id = conn.execute(
                 "INSERT INTO send_log (kind, sent_at) VALUES (?, ?)",
@@ -308,8 +322,8 @@ class Sender:
 
     def _followup_message(
         self, conn: sqlite3.Connection, row: tuple, records: Mapping[RecordKey, StoredRecord]
-    ) -> EmailMessage | None:
-        """The follow-up's mail, or None when it may not go out any more."""
+    ) -> EmailMessage | _NoMail:
+        """The follow-up's mail, or why it gets none."""
         _, kind, message_id, letter_id, person_id, broker_key, recipient, laws, *rest = row
         reference, original_id, letter_state = rest
         kind = FollowupKind(kind)
@@ -322,14 +336,14 @@ class Sender:
             or not followups.still_due(kind, standing.state)
             or followups.person_paused(conn, person_id)
         ):
-            return None
+            return _NoMail.DROP
         address = self._smtp.address
         if kind is FollowupKind.RESEND and not followups.stamp_holds(
             conn, letter_id, person, records, address
         ):
             undeliverable = followups.settle(standing, OutcomeState.UNDELIVERABLE)
             followups.save_standing(conn, letter_id, standing, undeliverable)
-            return None
+            return _NoMail.DROP
         previous = [
             previous_id
             for (previous_id,) in conn.execute(
@@ -348,7 +362,7 @@ class Sender:
                 message_id=original_id,
             )
         except ValueError:  # such as no confirmed address left: it can no longer be written
-            return None
+            return _NoMail.UNWRITABLE
         return _MESSAGES[kind](letter, message_id=message_id)
 
     def _claim_letter(self, conn: sqlite3.Connection, now: datetime) -> _LetterClaim | None:
@@ -591,13 +605,26 @@ def _write_followup(
                 _followup_handed_over(conn, claim.kind)
             event = FollowupSent(at=now, kind=claim.kind)
         case Refused() | Spam(code=int()):
-            conn.execute("UPDATE followup SET state = 'refused' WHERE id = ?", (claim.id,))
-            event = FollowupRefused(at=now, kind=claim.kind)
+            _refuse_followup(conn, claim.id, claim.letter_id, claim.kind, now, load_current(conn))
+            return
         case _:  # before DATA: nothing was handed over
             conn.execute("UPDATE followup SET state = 'queued' WHERE id = ?", (claim.id,))
             conn.execute("DELETE FROM send_log WHERE id = ?", (claim.log_id,))
             return
     followups.apply(conn, claim.letter_id, [event], load_current(conn))
+
+
+def _refuse_followup(
+    conn: sqlite3.Connection,
+    followup_id: int,
+    letter_id: int,
+    kind: FollowupKind,
+    now: datetime,
+    records: Mapping[RecordKey, StoredRecord],
+) -> None:
+    """The follow-up never goes out: its row blocks its kind and its letter's outcome learns it."""
+    conn.execute("UPDATE followup SET state = 'refused' WHERE id = ?", (followup_id,))
+    followups.apply(conn, letter_id, [FollowupRefused(at=now, kind=kind)], records)
 
 
 def _letter_handed_over(

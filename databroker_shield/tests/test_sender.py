@@ -30,6 +30,8 @@ from databroker_shield import (
     approval,
     confirmation,
     contacts,
+    deadlines,
+    followups,
     ha_state,
     ha_store,
     people,
@@ -1468,17 +1470,29 @@ class FollowupSendTest(SenderTestCase):
         self.assertEqual(self.followups(), [])
         self.assertEqual(self.mailed_to(), [self.addresses["ca-1000"]])
 
-    def test_a_follow_up_that_cannot_be_written_is_dropped_and_letters_go_on(self) -> None:
+    def test_a_follow_up_that_cannot_be_written_is_refused_and_the_letter_ends_on_its_timer(
+        self,
+    ) -> None:
+        """No confirmed address left: the reminder is refused, never queued again, and ends."""
         self.queue("reminder")
-        self.conn.execute(
-            "UPDATE identity SET verified_at = NULL WHERE person_id = ?", (self.erika,)
-        )
+        for address in (ERIKA, ERIKA_FORMER):  # the unconfirmed current ERIKA_NEW stays
+            (identity_id,) = self.conn.execute(
+                "SELECT id FROM identity WHERE normalized = ?", (address,)
+            ).fetchone()
+            people.delete_owned_identity(self.conn, A, identity_id)
         self.approve(self.max)
 
         self.run_pass(self.sender())
 
-        self.assertEqual(self.followups(), [])
         self.assertEqual(self.mailed_to(), [self.addresses["ca-1000"]])
+        self.assertEqual(self.followups(), [(self.letter_id, "reminder", "refused", 0)])
+        self.assertEqual(self.outcome(), ("waiting", None, None))
+        ends = deadlines.no_result_due(NOW)
+        self.assertEqual(followups.queue(self.conn, scan_started=ends - timedelta(seconds=1)), 0)
+        self.assertEqual(self.outcome()[0], "waiting")
+        followups.queue(self.conn, scan_started=ends)
+        self.assertEqual(self.outcome()[0], "no_result")
+        self.assertEqual(self.followups(), [(self.letter_id, "reminder", "refused", 0)])
 
     def test_a_resend_after_a_rename_is_not_sent_and_the_letter_is_undeliverable(self) -> None:
         """Covers R13: the resend needs the approval stamp unchanged."""
@@ -1500,6 +1514,16 @@ class FollowupSendTest(SenderTestCase):
                 "UPDATE upstream_record SET fields = json_set(fields, '$.email', ?)"
                 " WHERE kind = 'broker' AND key = 'ca-1000'",
                 ("privacy@new-broker.example.org",),
+            )
+        )
+
+    def test_a_resend_after_only_the_brokers_name_changed_is_not_sent(self) -> None:
+        """The address stays; the letter would name the broker differently than approved."""
+        self.assert_resend_dropped_after(
+            lambda: self.conn.execute(
+                "UPDATE upstream_record SET fields = json_set(fields, '$.name', ?)"
+                " WHERE kind = 'broker' AND key = 'ca-1000'",
+                ("Renamed Broker Example",),
             )
         )
 
