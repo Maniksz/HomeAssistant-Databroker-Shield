@@ -41,7 +41,7 @@ Since 6a the app sends letters, but after "gesendet" it knows nothing. Brokers a
 - **One approval per person covers every follow-up from fixed templates and every later round while the approval stamp stays equal.** This changes 6a, where each new round waited for approval. (session-settled: user-approved — chosen over approval per round: proposed with the 6a rule change shown, and the user accepted.) Governs R15, R16.
 - **The chain ends at "ohne Ergebnis" after one reminder; there is no complaint to a supervisory authority.** (session-settled: user-approved — chosen over the concept's chain up to a complaint, which needs the person's signature.) Governs R11.
 - **A form or ID demand gets one rebuttal from a fixed template; the app never clicks a link and never sends an ID.** (session-settled: user-approved — chosen over leaving such letters to the owner.) Governs R12.
-- **A hard bounce gets one automatic resend; a second bounce ends as "unzustellbar".** (session-settled: user-approved — chosen over marking the letter refused at the first bounce.) Governs R13.
+- **A hard bounce for a reason that may pass (status 5.2.x mailbox full, 5.7.x policy) gets one automatic resend; a bounce saying the address does not exist (5.1.x), or a second bounce, ends as "unzustellbar".** (session-settled: user-approved — first chosen over marking the letter refused at the first bounce, then narrowed in the plan review over resending after every hard bounce: a resend to an address that does not exist bounces again and hurts the work mailbox's reputation.) Governs R13.
 - **Metrics live in Home Assistant with history.** The user asked for them together with this slice. Governs R19–R22.
 
 ### Requirements
@@ -57,7 +57,7 @@ Since 6a the app sends letters, but after "gesendet" it knows nothing. Brokers a
 
 **Classifying**
 
-- R7. Fixed German and English rules sort a reply into one class: receipt, deleted, no data, demand (a form or an ID asked for), extension, refused by broker, hard bounce, or answered. A reply that hands out data counts as answered.
+- R7. Fixed German and English rules sort a reply into one class: receipt, deleted, no data, demand (a form or an ID asked for), extension, refused by broker, hard bounce of a gone address (5.1.x), other hard bounce, or answered. A reply that hands out data counts as answered.
 - R8. When the rules are not sure, the class is "answered". A negated or conditional statement ("not deleted", "once verified we will delete") never yields deleted. Mail marked `Auto-Submitted: auto-replied` is at most receipt; other automated mail (such as a portal's `auto-generated` confirmation) runs the full rules.
 
 **Outcomes and deadlines**
@@ -69,7 +69,7 @@ Since 6a the app sends letters, but after "gesendet" it knows nothing. Brokers a
 
 - R11. When the deadline has passed by a grace day, a scan that started after that moment succeeded, and the outcome is neither a success nor final, the app sends one reminder. Fourteen days after the reminder without success the outcome becomes "ohne Ergebnis".
 - R12. A form or ID demand gets one rebuttal: no form is required, no ID is sent, and the broker may confirm the identity by a mail to the listed address. A further demand by a human at least 24 hours after the rebuttal makes the outcome "abgelehnt" once the deadline passes.
-- R13. A hard bounce of the original letter triggers one resend at least 24 hours later to the approved recipient, only while the letter's approval stamp is unchanged; otherwise the outcome becomes "unzustellbar" at once. A hard bounce of the resend, or an SMTP refusal of it, makes the outcome "unzustellbar"; delay notices are ignored.
+- R13. A hard bounce of the original letter with status 5.1.x (address does not exist) makes the outcome "unzustellbar" at once. Any other hard bounce triggers one resend at least 24 hours later to the approved recipient, only while the letter's approval stamp is unchanged; otherwise the outcome becomes "unzustellbar" at once. A hard bounce of the resend, or an SMTP refusal of it, makes the outcome "unzustellbar"; delay notices are ignored.
 - R14. Each kind of follow-up goes out at most once per letter, under the existing pace and daily limit and before new letters. None answers auto-submitted or bulk mail, except that a hard-bounce report triggers the resend of R13. Follow-ups stop at success or when the next round goes out, and a late success upgrades a final outcome without sending anything.
 
 **Approval continuation**
@@ -105,7 +105,7 @@ Since 6a the app sends letters, but after "gesendet" it knows nothing. Brokers a
   - **Given:** a GDPR letter sent on 31 August with no reply.
   - **When:** a cycle with a successful scan runs on 2 October.
   - **Then:** one reminder is queued. If the IMAP server is down that cycle, nothing is queued.
-- AE5. Covers R13. A DSN `Action: failed`, `Status: 5.1.1` naming the letter's Message-ID triggers one resend a day later. A second DSN for the resend ends as undeliverable, and no third mail follows.
+- AE5. Covers R13. A DSN `Action: failed`, `Status: 5.2.2` naming the letter's Message-ID triggers one resend a day later. A second DSN for the resend ends as undeliverable, and no third mail follows. A DSN with `Status: 5.1.1` ends as undeliverable at once, with no resend.
 - AE6. Covers R15, R16.
   - **Given:** 183 days after round 1, a round-2 draft with an equal stamp.
   - **Then:** the draft is approved and sent without the owner.
@@ -154,7 +154,7 @@ Since 6a the app sends letters, but after "gesendet" it knows nothing. Brokers a
   - `request.continued` is a 0/1 column marking automatic approvals, and `request.notified_at` a nullable time marking that the owner was told a next round waits.
 
   Follow-ups reuse `send_log.kind='letter'`, so its CHECK stays. Implements R4, R6, R9, R14, R15, R20.
-- KTD4. **The outcome is a pure fold over the letter's replies and follow-ups in arrival order.** A new pure module `outcomes.py` computes the outcome. The scan and the sender store its result in the same transaction as the event that changed it. A class, once stored, is final. Class to outcome: receipt gives receipt confirmed, answered gives answered, extension gives extended, demand gives demand, refused gives refused by broker, deleted and no data give their success outcomes, and a hard bounce gives bounced, or undeliverable when the reply's follow-up id names the resend. Implements R6, R9, R12, R14.
+- KTD4. **The outcome is a pure fold over the letter's replies and follow-ups in arrival order.** A new pure module `outcomes.py` computes the outcome. The scan and the sender store its result in the same transaction as the event that changed it. A class, once stored, is final. Class to outcome: receipt gives receipt confirmed, answered gives answered, extension gives extended, demand gives demand, refused gives refused by broker, deleted and no data give their success outcomes, and a hard bounce gives bounced, or undeliverable when its status is 5.1.x or the reply's follow-up id names the resend. The DSN status is kept as two classes (gone address, other hard bounce). Implements R6, R9, R12, R14.
 - KTD5. **The classifier is a pure module of ordered rule families.**
   - Priority runs hard bounce, then `Auto-Submitted: auto-replied` (at most receipt), then refusal, demand (form or ID), extension, no data, deleted, receipt, and otherwise answered. Form and ID are one class because both lead to the same rebuttal; a reply handing out data is answered, because nothing acts on it differently.
   - Before matching it cuts quoted text (`>` lines, "On … wrote:", "Am … schrieb", "-----Original Message-----", "Von:/From:" blocks) and every sentence of the app's own templates.
@@ -418,6 +418,7 @@ All source paths below are under `databroker_shield/`.
   - `Auto-Submitted: auto-replied` with deletion words gives receipt.
   - `Auto-Submitted: auto-generated` with "your personal data has been deleted" gives deleted.
   - An HTML-only reply with "Ihre Daten wurden gelöscht" in a table cell gives deleted.
+  - A DSN with `Status: 5.1.1` gives the gone-address bounce; one with `Status: 5.2.2` gives the other hard bounce; a `delayed` DSN gives no bounce.
   - A French reply gives answered.
   - Empty text gives answered.
 - **Verification:** each class has at least one German and one English sample, and mutation testing leaves no surviving mutant in `replies.py`.
@@ -546,7 +547,7 @@ All source paths below are under `databroker_shield/`.
 - **Test scenarios:**
   - Covers AE4. A GDPR letter from 31 August with a scan on 2 October queues one reminder. With `MailboxError` that cycle, nothing is queued.
   - Covers AE3. A form demand queues one rebuttal. An ack repeating "please use our portal" five minutes after it changes nothing. A human demand two days later turns the outcome "abgelehnt" at the deadline, and no reminder follows.
-  - Covers AE5. A hard DSN queues a resend for the next day. A hard DSN for the resend gives undeliverable. A third mail never goes out.
+  - Covers AE5. A `5.1.1` DSN gives undeliverable and queues nothing. A `5.2.2` DSN queues a resend for the next day. A hard DSN for the resend gives undeliverable. A third mail never goes out.
   - A hard DSN carrying `Auto-Submitted: auto-replied` still queues the resend.
   - A person renamed after approval: the resend is not sent, and the outcome becomes undeliverable.
   - A reminder refused by the SMTP server is recorded `refused`, never retried, and "ohne Ergebnis" follows on the normal timer; a refused resend gives undeliverable.
@@ -764,7 +765,7 @@ All commands run from `databroker_shield/` with the pinned Python 3.14, except t
 | A false "gelöscht" ends follow-ups for a broker that did not delete | Past-tense rule, negation veto, quote and template cut (KTD5). Unsure means "answered", which keeps the reminder path alive. |
 | Real broker wording differs from the starting phrase lists | Phrase lists are data. The user's Gmail check reports classes of real replies, and new phrases ship as a small update. |
 | Ticket vendors answer from foreign domains without threading headers | Those replies are missed and the case runs to a reminder. The reminder threads to the original, so the vendor usually answers in-thread. |
-| Repeated bounces hurt the work mailbox's reputation | One resend only (R13), and undeliverable brokers get no automatic next round (KTD9). A permanent 5.1.x bounce will usually bounce again on the resend; the user decided one resend for every hard bounce. |
+| Repeated bounces hurt the work mailbox's reputation | One resend only (R13), and undeliverable brokers get no automatic next round (KTD9). A 5.1.x bounce (address does not exist) gets no resend at all. |
 | A Gmail `BODY` search does not find a DSN by Message-ID, so bounces are missed | The user's Gmail check in U13 tests it. A missed bounce runs to a reminder, which bounces too, and the case ends as "ohne Ergebnis" instead of "unzustellbar". |
 | Changing `_CLOSING` forces one re-approval of every person | Done now, before any letter has gone out (KTD10). Letters sent before 0.7.0 still get an outcome row (U5). |
 | One malformed mail stops every follow-up | Per-candidate guard (KTD2): a failing candidate never fails the scan. |
