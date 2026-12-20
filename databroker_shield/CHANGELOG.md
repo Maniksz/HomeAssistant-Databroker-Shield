@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.2
+
+Fixed:
+
+- A mail server that offers CRAM-MD5 but refuses it turned a correct app password into "login refused" and stopped all sending until a restart. Over the TLS session the app now logs in with PLAIN, or with LOGIN when PLAIN is not offered, still with one attempt, so a wrong password costs one refused login.
+- **Erneut senden** (send again) on a letter whose approval was withdrawn while it was handed over said the letter would be sent again, although it waits for a new approval. Its requests now become drafts at once, and the page says `Die Freigabe für diesen Brief wurde zurückgenommen; seine Anträge sind wieder Entwürfe. Er geht erst nach einer neuen Freigabe hinaus.` (The approval for this letter was withdrawn; its requests are drafts again. It goes out only after a new approval.)
+
 ## 0.6.1
 
 Fixed:
