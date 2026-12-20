@@ -333,7 +333,7 @@ A letter is a plain-text mail in English:
 - **From** the work mailbox address, **to** the broker's mail address from the broker list. The subject is the broker's request subject from the broker list, or `Data protection request`, followed by the reference in brackets, for example `[DBS-ABCDEFGHJK]`. The reference is random and unique in the app.
 - **In the person's voice:** the person's name and their confirmed mail addresses, current and former. It says that the person chose the address the mail comes from for this correspondence and asks for the reply there, where the app reads it.
 - **One section per law,** each ending with the deadline for the answer in days from the broker list:
-  - GDPR: access under Article 15, including the source of the data (Article 15(1)(g)), followed by the broker list's GDPR request, erasure under Article 17 and objection under Article 21;
+  - GDPR: access under Article 15, including the source of the data (Article 15(1)(g)), followed by the broker list's GDPR request, erasure under Article 17 and objection under Article 21, and then the app's own ground for erasure (Article 17(1)(d), unlawful processing unless the broker shows a lawful basis under Article 6(1)) and restriction of processing while the objection is verified (Article 18(1)(d) and 18(2));
   - CCPA: to know what was collected, from which sources, for which purpose and to whom it was disclosed; deletion, also by service providers and contractors; and an opt-out of the sale and sharing of the data;
   - every other law: the request text from the broker list.
 - For a broker written to before, the date and reference of the earlier letter.

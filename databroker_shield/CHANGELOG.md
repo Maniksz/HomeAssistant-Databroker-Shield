@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.1
+
+Upgrade note:
+
+- **Every person with EU (GDPR) letters needs one new approval after the update.** The GDPR letter gained two sentences (see below), so its text no longer matches the stamp of an approval given before 0.7.1. Open each such person's page and choose **Freigeben…** again. Letters already sent keep their reminders and rebuttals; a bounce of a GDPR letter sent before 0.7.1 ends as `unzustellbar` without a resend, because the resend checks the letter's approval stamp.
+
+Changed:
+
+- **The GDPR letter names the ground for erasure and asks for restriction.** After the broker list's erasure and objection text, it adds that without a lawful basis under Article 6(1) the data have been processed unlawfully and must be erased under Article 17(1)(d), and asks under Article 18(1)(d) and 18(2) that the broker only store the data, and not disclose, sell or share them, while it verifies the objection.
+
 ## 0.7.0
 
 Upgrade note:

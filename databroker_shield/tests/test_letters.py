@@ -243,7 +243,9 @@ class LetterTest(unittest.TestCase):
         self.assertIn("respond within 30 days", body[gdpr:])
         self.assertIn("respond within 45 days", body[ccpa:gdpr])
 
-    def test_the_gdpr_section_asks_for_access_and_source_then_quotes_upstream(self) -> None:
+    def test_the_gdpr_section_asks_for_access_quotes_upstream_then_grounds_and_restriction(
+        self,
+    ) -> None:
         body = _body(letter_message(_letter(GDPR)))
         access = body.index("Under Article 15 of the General Data Protection Regulation")
         source = body.index("Under Article 15(1)(g)")
@@ -262,6 +264,12 @@ class LetterTest(unittest.TestCase):
             " Article 15(1)(g), I also request all available information about the source from"
             " which you obtained my data.\n"
             f"\n{GDPR.law.text}\n"
+            "\n"
+            "Unless you can show a lawful basis under Article 6(1) for processing my personal "
+            "data, it has been processed unlawfully and must be erased under Article 17(1)(d). "
+            "Under Article 18(1)(d), I request that you restrict the processing of my personal "
+            "data while you verify my objection; under Article 18(2), you may then only store it,"
+            " so do not disclose, sell or share it.\n"
             "\n"
             "Please respond within 30 days of receiving this request.\n",
             body,
@@ -826,6 +834,8 @@ class TemplateSentencesTest(unittest.TestCase):
         """Upstream's law text is data, not a constant, so U2 cannot take it from here."""
         rest = self._rest(_body(letter_message(_minimal(GDPR))))
         self.assertNotIn("Article 15", rest)
+        self.assertNotIn("Article 17(1)(d)", rest)
+        self.assertNotIn("Article 18(1)(d)", rest)
         self.assertIn(" ".join(GDPR.law.text.split()), rest)
 
 

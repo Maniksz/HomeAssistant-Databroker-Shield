@@ -77,6 +77,14 @@ _GDPR_ACCESS_SENTENCES = (
     "Under Article 15(1)(g), I also request all available information about the source from"
     " which you obtained my data.",
 )
+_GDPR_ERASURE_SENTENCES = (
+    "Unless you can show a lawful basis under Article 6(1) for processing my personal data,"
+    " it has been processed unlawfully and must be erased under Article 17(1)(d).",
+    "Under Article 18(1)(d), I request that you restrict the processing of my personal data"
+    " while you verify my objection; under Article 18(2), you may then only store it, so do"
+    " not disclose, sell or share it.",
+)
+"""Follow upstream's erasure and objection: the ground for erasure, and restriction meanwhile."""
 _CCPA_SENTENCES = (
     "Under the California Consumer Privacy Act, Cal. Civ. Code sections 1798.110 and"
     " 1798.115, I request to know the categories and specific pieces of personal"
@@ -132,6 +140,7 @@ TEMPLATE_SENTENCES = (
     *_OPENING_SENTENCES,
     _ADDRESSES_SENTENCE,
     *_GDPR_ACCESS_SENTENCES,
+    *_GDPR_ERASURE_SENTENCES,
     *_CCPA_SENTENCES,
     *_CLOSING_SENTENCES,
     _QUOTE_REFERENCE,
@@ -149,6 +158,7 @@ are left out, and so is upstream's law text, which is data, not a constant.
 """
 
 _GDPR_ACCESS = " ".join(_GDPR_ACCESS_SENTENCES)
+_GDPR_ERASURE = " ".join(_GDPR_ERASURE_SENTENCES)
 _CCPA = " ".join(_CCPA_SENTENCES)
 _OPENING = (
     "To {broker},\n"
@@ -396,11 +406,11 @@ def _body(
 
 
 def _section(part: LawPart) -> str:
-    """One law's request: own text for GDPR access and CCPA, upstream's text for every other."""
+    """One law's request: upstream's GDPR text framed by the app's own; own CCPA text."""
     match part.key:
         case "gdpr":
             heading = "Request under the General Data Protection Regulation (GDPR)"
-            text = f"{_GDPR_ACCESS}\n\n{part.law.text}"
+            text = f"{_GDPR_ACCESS}\n\n{part.law.text}\n\n{_GDPR_ERASURE}"
         case "ccpa":
             heading = "Request under the California Consumer Privacy Act (CCPA)"
             text = _CCPA
