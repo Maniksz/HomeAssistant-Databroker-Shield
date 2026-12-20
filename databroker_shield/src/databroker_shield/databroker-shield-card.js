@@ -1,6 +1,6 @@
 /* databroker-shield-card */
-// The Databroker Shield dashboard card: every person's counts and the work
-// mailbox, read from the app's sensors, in the panel's look and the dashboard's
+// The Databroker Shield dashboard card: every person's counts, the app-wide
+// numbers and the work mailbox, read from the app's sensors, in the panel's look and the dashboard's
 // theme. It reads only hass.states, hass.panels and the locale, sends nothing
 // over the network, and puts sensor text into the page as text only.
 // The app replaces the next line with its slug and version when it registers
@@ -25,12 +25,26 @@ const TEXT = {
   drafts: "Entwürfe",
   approved: "freigegeben",
   sent: "gesendet",
+  answered: "geantwortet",
+  deleted: "gelöscht",
   attention: "Zustellung unklar oder abgelehnt",
   noPersons: "Noch keine Person angelegt.",
   mailbox: "Arbeits-Postfach",
   evidence: "Broker mit Nachweis",
   sent24h: "gesendet (24 h)",
   lastCycle: "Letzter Zyklus",
+  statistics: "Statistik",
+  more: "Weitere Zahlen",
+  overdue: "überfällig",
+  answerRate: "Antwortquote",
+  medianDays: "bis zur Antwort (Median)",
+  lettersSent: "Briefe gesendet",
+  noDataLetters: "keine Daten",
+  refused: "abgelehnt",
+  undeliverable: "unzustellbar",
+  remindersSent: "Erinnerungen gesendet",
+  day: "Tag",
+  days: "Tage",
   open: "Panel öffnen",
   noData: "Noch keine Daten von Databroker Shield",
   description: "Zeigt für jede Person und das Arbeits-Postfach den Stand von Databroker Shield.",
@@ -52,11 +66,31 @@ const SENDING_READY = { text: "Versand bereit", tone: "ok" };
 const SENDING_PAUSED = { text: "Versand pausiert", tone: "warn" };
 const SENDING_BLOCKED = { text: "Versand gestoppt", tone: "warn" };
 
+// The app-wide metric sensors by their fixed entity IDs, in the panel's order:
+// the lead row first, then the other numbers. A label is the sensor's German name.
+const STATISTICS = {
+  lead: [
+    { id: "sensor.databroker_shield_answered", label: TEXT.answered, show: count },
+    { id: "sensor.databroker_shield_deleted", label: TEXT.deleted, show: count },
+    { id: "sensor.databroker_shield_overdue", label: TEXT.overdue, show: count },
+    { id: "sensor.databroker_shield_answer_rate", label: TEXT.answerRate, show: percent },
+    { id: "sensor.databroker_shield_median_days_to_answer", label: TEXT.medianDays, show: days },
+  ],
+  more: [
+    { id: "sensor.databroker_shield_letters_sent", label: TEXT.lettersSent, show: count },
+    { id: "sensor.databroker_shield_no_data", label: TEXT.noDataLetters, show: count },
+    { id: "sensor.databroker_shield_refused", label: TEXT.refused, show: count },
+    { id: "sensor.databroker_shield_undeliverable", label: TEXT.undeliverable, show: count },
+    { id: "sensor.databroker_shield_reminders_sent", label: TEXT.remindersSent, show: count },
+  ],
+};
+const METRIC_IDS = [...STATISTICS.lead, ...STATISTICS.more].map((row) => row.id);
+
 /**
  * The card's content as plain data, from the hass.states map.
  * Reads only the app's sensors: their states and the attributes friendly_name,
- * regions, drafts, approved, sent, needs_attention, last_cycle, sync, scan,
- * sending and sent_24h.
+ * regions, drafts, approved, sent, needs_attention, answered, deleted,
+ * last_cycle, sync, scan, sending and sent_24h.
  */
 export function cardView(states, config, locale) {
   const numbers = new Intl.NumberFormat(locale);
@@ -72,6 +106,7 @@ export function cardView(states, config, locale) {
     empty: persons.length === 0 && work === undefined,
     noPersons: persons.length === 0,
     persons,
+    statistics: statisticsBlock(states, numbers),
     mailbox: shown ? mailboxBlock(work, numbers, locale) : null,
   };
 }
@@ -97,6 +132,8 @@ function personBlock(id, state, numbers) {
       { value: count(attributes.drafts, numbers), label: TEXT.drafts },
       { value: count(attributes.approved, numbers), label: TEXT.approved },
       { value: count(attributes.sent, numbers), label: TEXT.sent },
+      { value: count(attributes.answered, numbers), label: TEXT.answered },
+      { value: count(attributes.deleted, numbers), label: TEXT.deleted },
     ],
     attention: attention(attributes.needs_attention, numbers),
   };
@@ -121,6 +158,13 @@ function mailboxBlock(state, numbers, locale) {
   };
 }
 
+/** The app-wide numbers; null without any metric sensor, as before app 0.7.0. */
+function statisticsBlock(states, numbers) {
+  if (!METRIC_IDS.some((id) => states[id] !== undefined)) return null;
+  const tiles = (rows) => rows.map((row) => ({ value: row.show(states[row.id]?.state, numbers), label: row.label }));
+  return { lead: tiles(STATISTICS.lead), more: tiles(STATISTICS.more) };
+}
+
 /** A whole number formatted for the locale; a dash for anything else. */
 function count(value, numbers) {
   const whole =
@@ -128,6 +172,25 @@ function count(value, numbers) {
       ? Number.isInteger(value) && value >= 0
       : typeof value === "string" && /^\d+$/.test(value);
   return whole ? numbers.format(Number(value)) : DASH;
+}
+
+/** A rate as a whole percent, "42 %"; a dash for unknown or anything else. */
+function percent(value, numbers) {
+  const measured = measurement(value);
+  return measured === null ? DASH : `${numbers.format(Math.round(measured))} %`;
+}
+
+/** A span as whole days, "12 Tage"; a dash for unknown or anything else. */
+function days(value, numbers) {
+  const measured = measurement(value);
+  if (measured === null) return DASH;
+  const whole = Math.round(measured);
+  return `${numbers.format(whole)} ${whole === 1 ? TEXT.day : TEXT.days}`;
+}
+
+/** A gauge's state as a number, as ha_state writes it: digits with an optional decimal part; else null. */
+function measurement(value) {
+  return typeof value === "string" && /^\d+(\.\d+)?$/.test(value) ? Number(value) : null;
 }
 
 /** The first row of the badge table that matches; null when none does. */
@@ -176,7 +239,7 @@ function appSlug(app, panels) {
 
 function appStates(states) {
   return Object.keys(states)
-    .filter((id) => id.startsWith(PERSON_PREFIX) || id === WORK_MAILBOX)
+    .filter((id) => id.startsWith(PERSON_PREFIX) || id === WORK_MAILBOX || METRIC_IDS.includes(id))
     .map((id) => states[id]);
 }
 
@@ -234,6 +297,12 @@ function mailboxSection(block) {
   return node;
 }
 
+function statisticsSection(block) {
+  const node = el("section", "statistics");
+  node.append(blockHead(TEXT.statistics, []), stats(block.lead), el("p", "hint", TEXT.more), stats(block.more));
+  return node;
+}
+
 function content(view) {
   const node = el("div", "content");
   const head = el("div", "head");
@@ -245,6 +314,7 @@ function content(view) {
   }
   if (view.noPersons) node.append(el("p", "empty", TEXT.noPersons));
   node.append(...view.persons.map(personSection));
+  if (view.statistics !== null) node.append(statisticsSection(view.statistics));
   if (view.mailbox !== null) node.append(mailboxSection(view.mailbox));
   return node;
 }
@@ -306,13 +376,14 @@ ha-card { height: 100%; box-sizing: border-box; font-size: 14px; line-height: 20
 .stat { margin: 0; min-width: 0; padding: 12px 16px; border-radius: 8px; background-color: var(--secondary-background-color); }
 .stat-num { display: block; font-size: 28px; line-height: 36px; }
 .stat-label { font-size: 12px; line-height: 16px; color: var(--secondary-text-color); overflow-wrap: break-word; hyphens: auto; }
-.mailbox { margin: 16px -16px 0; padding: 16px 16px 0; border-top: 1px solid var(--divider-color); }
+.statistics, .mailbox { margin: 16px -16px 0; padding: 16px 16px 0; border-top: 1px solid var(--divider-color); }
 .block-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 16px; margin: 0 0 8px; }
 .block-head .name { margin: 0; }
 .badges { display: flex; flex-wrap: wrap; gap: 4px; }
 .badge { padding: 2px 8px; border-radius: 8px; font-size: 12px; line-height: 16px; font-weight: 500; color: var(--primary-text-color); background-color: var(--secondary-background-color); }
 .badge.warn { color: color-mix(in srgb, var(--warning-color) 45%, var(--primary-text-color)); background-color: color-mix(in srgb, var(--warning-color) 20%, transparent); }
 .badge.ok { color: color-mix(in srgb, var(--success-color) 45%, var(--primary-text-color)); background-color: color-mix(in srgb, var(--success-color) 20%, transparent); }
+.statistics .hint { margin: 12px 0 8px; }
 .hint { margin: 8px 0 0; font-size: 12px; line-height: 16px; color: var(--secondary-text-color); }
 .empty { margin: 0; padding: 8px 0 16px; text-align: center; font-size: 16px; line-height: 24px; font-weight: 500; }
 .actions { display: flex; justify-content: flex-end; padding: 8px; border-top: 1px solid var(--divider-color); }
@@ -360,7 +431,8 @@ function defineCard() {
     getCardSize() {
       const view = this._view;
       if (view === undefined) return 3;
-      return 1 + 4 * view.persons.length + (view.mailbox === null ? 0 : 2);
+      const statistics = view.statistics === null ? 0 : 7;
+      return 1 + 5 * view.persons.length + statistics + (view.mailbox === null ? 0 : 2);
     }
 
     getGridOptions() {

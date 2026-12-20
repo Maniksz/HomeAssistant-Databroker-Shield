@@ -2,8 +2,9 @@
 
 They read ``databroker-shield-card.js`` as text: no HTML sink or network API,
 no URL but the repository's and the SVG namespace, the panel's shared labels,
-the shield of ``docs/images/icon.svg``, the sensor names ``ha_state`` and
-``ha_publisher`` produce, and the marker and placeholder ``card_resource``
+the shield of ``docs/images/icon.svg``, the sensor names and person attributes
+``ha_state`` and ``ha_publisher`` produce, every metric sensor of
+``metrics.SPECS`` with its German name, and the marker and placeholder ``card_resource``
 needs to build a ``data:`` URL under the cap. The card's behaviour is tested
 by ``tests/js/card_view.test.mjs`` under ``node --test``.
 """
@@ -14,7 +15,7 @@ import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from databroker_shield import card_resource, ha_publisher, ha_state, ui_text
+from databroker_shield import card_resource, ha_publisher, ha_state, metrics, ui_text
 from databroker_shield.card_resource import AppSlug, build_module
 
 PACKAGE = Path(card_resource.__file__).parent
@@ -51,6 +52,7 @@ SHARED_LABELS = (
     ui_text.NO_PERSONS,
     ui_text.MAILBOX_HEADING,
     ui_text.APP_NAME,
+    *ui_text.METRIC_LABELS.values(),
 )
 
 
@@ -111,6 +113,27 @@ class SharedTextTest(unittest.TestCase):
         self.assertEqual(constant("PERSON_PREFIX"), ha_state.PERSON_ENTITY_PREFIX)
         self.assertEqual(constant("WORK_MAILBOX"), ha_state.WORK_MAILBOX_ENTITY)
         self.assertEqual(constant("BLANK_NAME"), ha_publisher._BLANK_NAME)
+        for key in ("answered", "deleted"):
+            with self.subTest(attribute=key):
+                self.assertIn(key, state.attributes)
+                self.assertIn(f"attributes.{key}", SOURCE)
+
+    def test_every_metric_sensor_the_app_publishes_is_read(self) -> None:
+        snapshot = ha_state.Snapshot(
+            persons=(),
+            work_mailbox_brokers=None,
+            last_cycle=None,
+            sending=ha_state.SendingWord.OFF,
+            sent_24h=0,
+        )
+        published = set(ha_state.desired_states(snapshot))
+        for metric in metrics.SPECS:
+            entity = metrics.entity_id(metric)
+            with self.subTest(metric=metric):
+                self.assertIn(entity, published)
+                self.assertIn(json.dumps(entity), SOURCE)
+                # The tile label is the panel's (SHARED_LABELS), not the sensor's name.
+                self.assertIn(metric, ui_text.METRIC_LABELS)
 
     def test_badge_rows_use_the_published_words(self) -> None:
         for word in (*ha_state.SyncWord, *ha_state.ScanWord, *ha_state.SendingWord):

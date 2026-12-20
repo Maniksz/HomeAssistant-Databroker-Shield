@@ -23,6 +23,13 @@ function person(key, name, applicable, extra = {}) {
     approved: 0,
     sent: 0,
     needs_attention: 0,
+    answered: 0,
+    deleted: 0,
+    no_data: 0,
+    refused: 0,
+    undeliverable: 0,
+    no_result: 0,
+    overdue: 0,
     ...extra,
   };
   return [entity_id, { entity_id, state: String(applicable), attributes }];
@@ -69,8 +76,8 @@ test("two persons and a blanked sensor give two blocks sorted by name", () => {
   assert.equal(view.noPersons, false);
 });
 
-test("a person block shows the five counts in the panel's order and labels", () => {
-  const extra = { regions: 3, drafts: 5, approved: 3, sent: 2, needs_attention: 0 };
+test("a person block shows the counts in the panel's order and labels", () => {
+  const extra = { regions: 3, drafts: 5, approved: 3, sent: 2, needs_attention: 0, answered: 12, deleted: 5 };
   const view = cardView(states(person("aaaaaaaaaaaa", "Anna", 1234, extra)), {}, "de");
   assert.deepEqual(view.persons[0].tiles, [
     { value: "3", label: "Regionen" },
@@ -78,6 +85,8 @@ test("a person block shows the five counts in the panel's order and labels", () 
     { value: "5", label: "Entwürfe" },
     { value: "3", label: "freigegeben" },
     { value: "2", label: "gesendet" },
+    { value: "12", label: "geantwortet" },
+    { value: "5", label: "gelöscht" },
   ]);
   assert.equal(view.persons[0].attention, null);
 });
@@ -108,15 +117,111 @@ test("a missing regions, a non-numeric drafts and approved and a missing sent sh
   delete state.attributes.regions;
   delete state.attributes.sent;
   const values = cardView({ [id]: state }, {}, "de").persons[0].tiles.map((tile) => tile.value);
-  assert.deepEqual(values, ["–", "1", "–", "–", "–"]);
+  assert.deepEqual(values, ["–", "1", "–", "–", "–", "0", "0"]);
 });
 
 test("a person sensor of app 0.5.0 shows dashes for the new counts and no badge", () => {
   const [id, state] = person("aaaaaaaaaaaa", "Anna", 1, { regions: 3, drafts: 5 });
-  for (const key of ["approved", "sent", "needs_attention"]) delete state.attributes[key];
+  for (const key of ["approved", "sent", "needs_attention", "answered", "deleted"]) delete state.attributes[key];
   const block = cardView({ [id]: state }, {}, "de").persons[0];
-  assert.deepEqual(block.tiles.map((tile) => tile.value), ["3", "1", "5", "–", "–"]);
+  assert.deepEqual(block.tiles.map((tile) => tile.value), ["3", "1", "5", "–", "–", "–", "–"]);
   assert.equal(block.attention, null);
+});
+
+// The app-wide metric sensors as ha_state._metric_state gives them, by name.
+const METRIC = "sensor.databroker_shield_";
+const METRICS = {
+  letters_sent: "80",
+  answered: "30",
+  deleted: "12",
+  no_data: "9",
+  refused: "2",
+  undeliverable: "1",
+  reminders_sent: "1200",
+  answer_rate: "41.7",
+  median_days_to_answer: "12",
+  overdue: "3",
+};
+
+function metrics(values = METRICS) {
+  return Object.entries(values).map(([name, state]) => {
+    const entity_id = `${METRIC}${name}`;
+    return [entity_id, { entity_id, state, attributes: { friendly_name: `Databroker Shield: ${name}` } }];
+  });
+}
+
+test("the app-wide numbers lead with geantwortet, gelöscht and überfällig, then rate and days", () => {
+  const view = cardView(states(person("aaaaaaaaaaaa", "Anna", 1), ...metrics()), {}, "de");
+  assert.deepEqual(view.statistics, {
+    lead: [
+      { value: "30", label: "geantwortet" },
+      { value: "12", label: "gelöscht" },
+      { value: "3", label: "überfällig" },
+      { value: "42 %", label: "Antwortquote" },
+      { value: "12 Tage", label: "bis zur Antwort (Median)" },
+    ],
+    more: [
+      { value: "80", label: "Briefe gesendet" },
+      { value: "9", label: "keine Daten" },
+      { value: "2", label: "abgelehnt" },
+      { value: "1", label: "unzustellbar" },
+      { value: "1.200", label: "Erinnerungen gesendet" },
+    ],
+  });
+});
+
+test("a rate rounds to a whole percent and days to whole days", () => {
+  const value = (rate, days) => {
+    const view = cardView(states(...metrics({ ...METRICS, answer_rate: rate, median_days_to_answer: days })), {}, "de");
+    return [view.statistics.lead[3].value, view.statistics.lead[4].value];
+  };
+  assert.deepEqual(value("41.7", "12.4"), ["42 %", "12 Tage"]);
+  assert.deepEqual(value("100", "0.5"), ["100 %", "1 Tag"]);
+  assert.deepEqual(value("0", "1"), ["0 %", "1 Tag"]);
+  assert.deepEqual(value("0.4", "1234.6"), ["0 %", "1.235 Tage"]);
+});
+
+test("an unknown, unavailable, garbled or missing metric shows a dash", () => {
+  const shown = states(
+    ...metrics({
+      ...METRICS,
+      answer_rate: "unknown",
+      median_days_to_answer: "unavailable",
+      overdue: "unknown",
+      deleted: "4.5",
+      no_data: "",
+    }),
+  );
+  delete shown[`${METRIC}refused`];
+  const view = cardView(shown, {}, "de");
+  assert.deepEqual(
+    view.statistics.lead.map((tile) => tile.value),
+    ["30", "–", "–", "–", "–"],
+  );
+  assert.deepEqual(
+    view.statistics.more.map((tile) => tile.value),
+    ["80", "–", "–", "1", "1.200"],
+  );
+});
+
+test("a garbled rate or day value shows a dash", () => {
+  for (const garbled of ["", "12abc", "-3", "1e3", " 4", "NaN", "Infinity"]) {
+    const view = cardView(
+      states(...metrics({ ...METRICS, answer_rate: garbled, median_days_to_answer: garbled })),
+      {},
+      "de",
+    );
+    assert.deepEqual(
+      view.statistics.lead.slice(3).map((tile) => tile.value),
+      ["–", "–"],
+      JSON.stringify(garbled),
+    );
+  }
+});
+
+test("without any metric sensor, as before app 0.7.0, the card leaves the numbers out", () => {
+  const view = cardView(states(person("aaaaaaaaaaaa", "Anna", 1), mailbox("3", CYCLE)), {}, "de");
+  assert.equal(view.statistics, null);
 });
 
 test("unknown attributes change nothing", () => {
@@ -293,6 +398,38 @@ test("the element checks its config and offers an empty stub", async () => {
     await import(`${CARD.href}?load=2`);
     assert.equal(registry.get("databroker-shield-card"), Card);
     assert.equal(window.customCards.length, 1);
+  } finally {
+    delete globalThis.HTMLElement;
+    delete globalThis.customElements;
+    delete globalThis.window;
+    delete globalThis.customCards;
+  }
+});
+
+test("the element renders again when a metric changes, and not when nothing of the app does", async () => {
+  const registry = new Map();
+  globalThis.HTMLElement = class {};
+  globalThis.customElements = {
+    get: (tag) => registry.get(tag),
+    define: (tag, element) => registry.set(tag, element),
+  };
+  globalThis.window = globalThis;
+  try {
+    await import(`${CARD.href}?load=3`);
+    const card = new (registry.get("databroker-shield-card"))();
+    let renders = 0;
+    card._render = () => {
+      renders += 1;
+    };
+    const hass = (shown) => ({ states: shown, panels, locale: { language: "de" } });
+    const panels = {};
+    const before = states(person("aaaaaaaaaaaa", "Anna", 1), ...metrics());
+    card.hass = hass(before);
+    card.hass = hass({ ...before, "sensor.kitchen_temperature": { state: "22" } });
+    assert.equal(renders, 1);
+    const rate = `${METRIC}answer_rate`;
+    card.hass = hass({ ...before, [rate]: { ...before[rate], state: "50" } });
+    assert.equal(renders, 2);
   } finally {
     delete globalThis.HTMLElement;
     delete globalThis.customElements;
