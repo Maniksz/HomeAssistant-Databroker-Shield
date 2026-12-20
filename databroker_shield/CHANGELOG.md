@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.1
+
+Fixed:
+
+- The first start after updating from 0.5.0 stopped with "unable to open database file". The database update needs temporary storage, and the app's security profile allows no temporary folder. The app now keeps that storage in memory.
+
 ## 0.6.0
 
 Added:
