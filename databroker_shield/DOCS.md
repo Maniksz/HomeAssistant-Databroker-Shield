@@ -1,14 +1,14 @@
 # Databroker Shield
 
-The app keeps the list of data brokers up to date, keeps a request draft for every broker that applies to each person, and sends the requests a person's owner has approved from a shared work mailbox. It also searches that mailbox, read-only, for mail from brokers. At start and then every `interval_hours` hours it runs a **cycle** and writes a short **status block** to the Log tab. It has its own **sidebar panel** where every HA user manages their people, confirms their mail addresses, reads the letters and approves them. It shows its results as **sensors** in Home Assistant and on its own **dashboard card**, and reports new findings as a **notification**, for example to a phone (see below).
+The app keeps the list of data brokers up to date, keeps a request draft for every broker that applies to each person, and sends the requests a person's owner has approved from a shared work mailbox. It also searches that mailbox, read-only, for mail from brokers, reads the brokers' replies to its own letters, tracks each letter's legal deadline and sends reminders and other follow-ups on its own (see "Replies and follow-ups"). At start and then every `interval_hours` hours it runs a **cycle** and writes a short **status block** to the Log tab. It has its own **sidebar panel** where every HA user manages their people, confirms their mail addresses, reads the letters and approves them. It shows its results as **sensors** in Home Assistant and on its own **dashboard card**, and reports new findings as a **notification**, for example to a phone (see below).
 
 A cycle has three steps:
 
 1. **Sync:** The broker list is synced from the upstream repository on GitHub (`upstream_repo`, `upstream_ref`). Files that are the same as last time change nothing.
-2. **Drafts:** Every person's drafts are brought in line with their regions, the broker list and the date, also when the sync failed (see "Request drafts").
-3. **Scan:** If a mailbox is set up, the app reads the sender and date of all mails in the main folder and the spam folder and stores evidence. The scan sends nothing and changes nothing in the mailbox.
+2. **Drafts:** Every person's drafts are brought in line with their regions, the broker list and the date, also when the sync failed (see "Request drafts"). With `smtp_host` set, a next round that the person's last approval still covers is then approved on its own (see "Approval carries into later rounds").
+3. **Scan:** If a mailbox is set up, the app reads the sender and date of all mails in the main folder and the spam folder and stores evidence. It then finds the replies and bounces to its own letters and stores what they mean (see "Replies and follow-ups"). Only when the whole scan finished without an error does it queue the reminders, rebuttals and resends that are due. The scan sends nothing and changes nothing in the mailbox.
 
-Sending runs apart from the cycle. With `smtp_host` set, a background **sender** mails confirmation codes and approved letters from the work mailbox, one at a time and under a daily limit (see "Sending"). Without `smtp_host`, the app sends no mail at all.
+Sending runs apart from the cycle. With `smtp_host` set, a background **sender** mails confirmation codes, follow-ups and approved letters from the work mailbox, one at a time and under a daily limit (see "Sending"). Without `smtp_host`, the app sends no mail at all.
 
 Everything the app keeps is in `/data/databroker-shield.sqlite3`. Between two cycles the database is closed. The panel opens it only for the duration of one request, and the sender only for short reads and writes, never while a mail is being handed over.
 
@@ -28,7 +28,7 @@ Everything the app keeps is in `/data/databroker-shield.sqlite3`. Between two cy
 | `dashboard_card` | Adds the Databroker Shield card to Home Assistant's dashboard resources at every start, so it can be picked under **Add card**. When turned off, the app removes the card at its next start. Default on. See "Dashboard card" below. |
 | `smtp_host` | SMTP server the work mailbox sends from, for example `smtp.gmail.com`. It uses `mailbox_user`, `mailbox_password` and the mailbox address; there is no separate login. Leave empty to run without sending. |
 | `smtp_port` | SMTP port, default 465. Port 465 uses TLS from the first byte. Any other port, such as 587, must offer STARTTLS, or the app does not connect. The app never sends without TLS. |
-| `daily_send_limit` | At most this many mails in any 24 hours, confirmation codes and letters together, 1 to 450. Default 100. See "Sending" below. |
+| `daily_send_limit` | At most this many mails in any 24 hours, confirmation codes, letters and follow-ups together, 1 to 450. Default 100. See "Sending" below. |
 
 If `mailbox_host`, `mailbox_user`, `mailbox_password` and `mailbox_address` are all empty, the app runs without a scan. If any of them is set, server, user and password must be correct, or the app does not start.
 
@@ -70,7 +70,7 @@ The lines mean:
 - **`Upstream: … invalid entries kept as stored, … warnings`:** How many upstream entries were invalid (they stay at their old state) and how many warnings the sync had. Only if the sync applied something, the warnings themselves follow as `warning: …`, at most 20, then `... and N more warnings`. A warning `warning: person 3 holds region 'xx', which upstream no longer lists` names people only by their number.
 - **`Drafts: … added, … changed, … removed`:** The cycle changed drafts of people, for example after the sync added a broker. The line is missing when no draft changed.
 - **`Drafts failed: …`:** The drafts could not be brought up to date, for example `Drafts failed: database is locked`. The next cycle tries again.
-- **`Scan: done`:** The scan ran. Below it, per folder, `read, matched, skipped` (`main` is the main folder, `junk` the spam folder) and one line per new (`new`) or time-widened (`widened`) piece of evidence: broker, name, strength, sender domain, folder, first and last arrival. `skipped` counts mails without a readable sender or date, and mails from a broker that count as a reply (see "Replies from brokers").
+- **`Scan: done`:** The scan ran. Below it, per folder, `read, matched, skipped` (`main` is the main folder, `junk` the spam folder) and one line per new (`new`) or time-widened (`widened`) piece of evidence: broker, name, strength, sender domain, folder, first and last arrival. `skipped` counts mails without a readable sender or date, and reply candidates the app could not use: a candidate without a Message-ID, one whose headers could not be read, and one whose structure or bounce report could not be read and that belongs to no letter (see "Replies and follow-ups"). A broker's mail that arrived at or after the first letter to that broker gives no evidence and is not counted as `matched`; it is read as a possible reply instead.
 - **`Scan skipped: no mailbox is configured`:** No mailbox is set up.
 - **`Scan waiting: no broker list yet; it runs after the first sync`:** There has never been a successful sync, so there is nothing to match against. The scan runs in the first cycle after a successful sync. To avoid waiting, restart the app.
 - **`Sync failed: …`** / **`Scan failed: …`:** The step failed. The line gives the reason (see below). The app keeps running and tries again in the next cycle. If the sync fails, it scans against the last stored broker list.
@@ -83,8 +83,8 @@ Through Ingress the app shows its own panel in the Home Assistant sidebar, as so
 
 ### What every user sees
 
-- **Personen** (people): the people this HA user created, each as a row with the number of their regions or the note `Region fehlt` (region missing), and below them **Person hinzufügen** (add person) with a name and a first mail address. The name must follow the name rule (see "Renaming a person and the name rule"). The form is collapsed as long as there are people already. If no work mailbox is set up, a notice with the link **Postfach einrichten** (set up mailbox) appears above the list. Nobody sees other users' people on the panel, not even an administrator. A person created through the command line belongs to no HA user and appears on the panel for nobody. The name and numbers of every person, however, are shown by the sensors to all HA users (see "Sensors in Home Assistant" below).
-- **One person:** at the top the name and the buttons **Umbenennen** (rename) and **Person löschen** (delete person). Below them the card **Stand** (status) with six numbers: regions, applicable brokers, drafts, `freigegeben` (approved), `gesendet` (sent) and `Zustellung unklar oder abgelehnt` (delivery unknown or refused). The card also says why drafts cannot go out, whether sending is ready, and lists the letters that need attention (see "Withdrawing and sending again"). Then, while the person has drafts or approved letters not sent yet, the card **Briefe** (letters) with the letter of each law, its brokers and the button **Freigeben…** (approve; see "Letters and approval"). Below, side by side on wide screens: **Kontaktdaten** (contact details) with all mail addresses, phone numbers and postal addresses, each `aktuell` (current) or `veraltet` (outdated), with buttons to switch and delete, the code buttons on mail addresses (see "Confirming mail addresses") and one collapsed form each to add; and **Regionen** (regions) with the selection, which stays open as long as the person has no region. **Person löschen** opens a dialog. Deleting requires the checkbox "Ja, diese Person endgültig löschen" (yes, delete this person permanently) and also deletes the person's drafts, approvals and letters. Once letters were sent, the dialog says how many and that replies arriving after the deletion are no longer assigned to the person. Earlier backups still contain the data.
+- **Personen** (people): the people this HA user created, each as a row with the number of their regions or the note `Region fehlt` (region missing), and below them **Person hinzufügen** (add person) with a name and a first mail address. The name must follow the name rule (see "Renaming a person and the name rule"). The form is collapsed as long as there are people already. If no work mailbox is set up, a notice with the link **Postfach einrichten** (set up mailbox) appears above the list. Nobody sees other users' people on the panel, not even an administrator. A person created through the command line belongs to no HA user and appears on the panel for nobody. The name and numbers of every person, however, are shown by the sensors to all HA users (see "Sensors in Home Assistant" below). Below the people, the card **Statistik** (statistics) shows the app-wide numbers of all people (see "Metric sensors").
+- **One person:** at the top the name and the buttons **Umbenennen** (rename) and **Person löschen** (delete person). Below them the card **Stand** (status) with six numbers: regions, applicable brokers, drafts, `freigegeben` (approved), `gesendet` (sent) and `Zustellung unklar oder abgelehnt` (delivery unknown or refused; this number also counts next rounds that wait for approval). The card also says why drafts cannot go out, whether sending is ready, and lists the letters that need attention (see "Withdrawing and sending again") and the next rounds that wait for approval. Then, while the person has drafts or approved letters not sent yet, or once a letter went out, the card **Briefe** (letters) with the automatic continuation, the sent letters with their outcomes (see "Replies and follow-ups"), the letter of each law, its brokers and the button **Freigeben…** (approve; see "Letters and approval"). Below, side by side on wide screens: **Kontaktdaten** (contact details) with all mail addresses, phone numbers and postal addresses, each `aktuell` (current) or `veraltet` (outdated), with buttons to switch and delete, the code buttons on mail addresses (see "Confirming mail addresses") and one collapsed form each to add; and **Regionen** (regions) with the selection, which stays open as long as the person has no region. **Person löschen** opens a dialog. Deleting requires the checkbox "Ja, diese Person endgültig löschen" (yes, delete this person permanently) and also deletes the person's drafts, approvals and letters. Once letters were sent, the dialog says how many and that replies arriving after the deletion are no longer assigned to the person. Earlier backups still contain the data.
 - **Postfach** (mailbox): the page **Arbeits-Postfach** (work mailbox): whether a work mailbox is set up (`eingerichtet`, set up, or `nicht eingerichtet`, not set up), the four steps to set one up when there is none, whether sending is ready, and the connection test (see below).
 
 Notes on the panel:
@@ -104,7 +104,7 @@ A draft is a request that waits for approval: one broker, one law, the person's 
 
 - A person has a draft for every broker on the broker list that applies to one of the person's regions in the first rollout (EU and USA), one per broker and law. That can be hundreds: for a person in `eu` it was 807 in testing. Platforms and company data get no draft.
 - A draft whose broker or law no longer applies, for example after a region was removed, disappears. A draft whose legal basis or regions changed is updated. Approved and sent requests are never changed this way, and there is never a second open request for the same person, broker and law.
-- A broker that got a letter for the person in the last 6 months gets no new draft. After that, a draft for the next round appears; its letter names the date and reference of the earlier one. Like every draft, it waits for approval.
+- A broker that got a letter for the person in the last 6 months gets no new draft. After that, a draft for the next round appears; its letter names the date and reference of the earlier one. If the person's last approval still covers it, it is approved on its own; otherwise it waits for the owner (see "Approval carries into later rounds").
 - The drafts follow after every change to a person on the panel (adding the person, contact details, regions, renaming, a confirmed address), after `person add`, `region add`, `region remove` and `sync` on the command line, and in every cycle after the sync. A law that comes into force or a 6-month interval that ends therefore counts within one cycle.
 - A person with only unconfirmed mail addresses also gets drafts. Whether a draft may go out is decided at approval and again right before sending (see "Letters and approval").
 - The attribute `drafts` of the person's sensor therefore changes on its own, for example after a sync.
@@ -149,7 +149,7 @@ An entry that is not six digits gets the field error `Bitte die sechs Ziffern au
 
 Nothing reaches a broker before the person's owner approves it on the person's page.
 
-The card **Briefe** (letters) is shown whenever the person has drafts or approved requests not sent yet, also before an address is confirmed and without `smtp_host`. It holds one folded entry per law, `<law> – <n> Broker`, with the law's name from the broker list, for example `GDPR Article 17 erasure and Article 21 objection – 807 Broker`:
+The card **Briefe** (letters) is shown whenever the person has drafts or approved requests not sent yet, also before an address is confirmed and without `smtp_host`, and from the first letter on. It holds one folded entry per law, `<law> – <n> Broker`, with the law's name from the broker list, for example `GDPR Article 17 erasure and Article 21 objection – 807 Broker`:
 
 - the letter of that law as a broker gets it, with the person's name and confirmed addresses. The broker's name, the reference and, for a broker written to before, the earlier request show as placeholders in angle brackets, because the app fills them in when it sends. Before an address is confirmed, `<no confirmed address yet>` stands in place of the addresses;
 - folded inside, **Broker und ihre Adressen** (brokers and their addresses): every broker with the address its letter goes to, or `nur per Formular` (by form only) when the broker has no usable mail address.
@@ -159,16 +159,32 @@ The card **Briefe** (letters) is shown whenever the person has drafts or approve
 - for each law, how many drafts may go out, as `<law>: <n> Entwürfe`;
 - the drafts that cannot go out, with the reason (see the table below);
 - an estimate: `<n> Briefe, beim Tageslimit ≈ <d> Tage` (n letters, about d days at the daily limit);
+- what the approval also covers: reminders, rebuttals of a demanded form or ID, one resend after a bounce, and the next rounds, as long as the letter stays the same;
 - the required checkbox `Ja, diese Anträge im Namen der Person senden` (yes, send these requests in the person's name) and the button **Jetzt freigeben** (approve now).
 
-One approval covers all drafts of the person that may go out, exactly as the page showed them. Afterwards the page says `Freigegeben. Die Briefe gehen nach und nach unter dem Tageslimit hinaus.` (Approved. The letters go out bit by bit under the daily limit.) If the drafts, the letter text or an address changed after the page was loaded, nothing is approved, and the page says `Die Daten haben sich geändert, bitte erneut prüfen. Nichts wurde freigegeben.` (The data changed, please check again. Nothing was approved.) If everything was approved already, it says `Es war schon alles freigegeben; nichts geändert.` (Everything was approved already; nothing changed.)
+One approval covers all drafts of the person that may go out, exactly as the page showed them. Afterwards the page says `Freigegeben. Die Briefe gehen nach und nach unter dem Tageslimit hinaus.` (Approved. The letters go out bit by bit under the daily limit.) If the drafts, the letter text or an address changed after the page was loaded, nothing is approved, and the page says `Die Daten haben sich geändert, bitte erneut prüfen. Nichts wurde freigegeben.` (The data changed, please check again. Nothing was approved.) If everything was approved already, it says `Es war schon alles freigegeben. Die automatische Fortsetzung ist an.` (Everything was approved already. The automatic continuation is on.)
 
-An approval never covers what comes later:
+What an approval covers later:
 
-- A draft that appears after the approval, for a new broker, a new region or the next round, stays a draft until the owner approves again.
+- A draft for a new broker, for example after a new region or a sync, stays a draft until the owner approves again.
+- A draft for the next round of a broker already written to is approved on its own while the letter stays the same (see "Approval carries into later rounds" below).
 - Renaming the person, confirming another address, and a change of the law's text or of the broker's name, subject or address in the broker list change what the letter would say. Approved requests not sent yet then need a new approval: the page offers **Freigeben…** again, and one approval covers them again. Until then, the sender returns them to draft when it reaches them, all of that broker's requests together, so a broker never gets one law alone because another law's text changed. A request whose broker no longer applies to the person's regions returns to draft on its own.
 
 What a letter contains is described under "Sending" below.
+
+### Approval carries into later rounds
+
+Six months after a letter, the broker's next round appears as a draft (see "Request drafts"). In each cycle, right after the drafts, the app approves such a draft on its own when all of these hold:
+
+- the person's **automatic continuation** is on;
+- the draft's letter would go to the same recipient with the same letter text and the same broker part as the request it follows, so the person's name, confirmed addresses, the law's text and the broker's entry in the broker list are unchanged;
+- the earlier letter did not end `unzustellbar` (undeliverable).
+
+A broker's drafts continue together or not at all, so a broker never gets one law alone while another law's round waits. A draft for a broker the person never wrote to always waits for the owner. Without `smtp_host` nothing continues.
+
+A next round that does not continue waits for the owner. The card **Stand** lists it as `Neue Runde` (or `<n> neue Runden`) with the badge `wartet auf Freigabe` (waits for approval) and the text `Der Brief oder eine Adresse hat sich geändert; deshalb geht die neue Runde erst nach deiner Freigabe hinaus.` (The letter or an address changed; so the new round goes out only after your approval.) It counts in the person's `needs_attention`, and the owner gets one notification per person and waiting round (see "Notifications").
+
+The card **Briefe** shows `Automatische Fortsetzung: an` (on) or `Automatische Fortsetzung: aus` (off) with a line on what that means. The continuation is on for every person after the update and after each approval. **Freigabe zurücknehmen** switches it off: from then on no reminder, rebuttal or resend goes out for the person's letters, and no later round continues, until the owner approves again. Queued follow-ups are dropped when the sender reaches them. The outcomes still move on their timers, so a letter can still end `abgelehnt` (refused) or `ohne Ergebnis` (no result) while the continuation is off. With the continuation off and nothing to approve, the card offers **Fortsetzung einschalten…** (switch continuation on), a dialog with the checkbox `Ja, für diese Person wieder einschalten` (yes, switch it on again for this person) and **Jetzt einschalten** (switch on now).
 
 Why a draft cannot go out, as the card **Stand** and the dialog list it, with the number of drafts:
 
@@ -183,7 +199,7 @@ Why a draft cannot go out, as the card **Stand** and the dialog list it, with th
 
 ### Withdrawing and sending again
 
-- **Freigabe zurücknehmen** (withdraw approval) on the card **Stand**, shown while the person has approved requests, returns every approved request not yet handed to the mail server to draft: `Freigabe zurückgenommen; die Anträge sind wieder Entwürfe.` If a letter is being handed to the mail server at that moment, it cannot be stopped, and the page says so; if that handover does not get through, its requests become drafts instead of going out later. Sent letters stay sent.
+- **Freigabe zurücknehmen** (withdraw approval) on the card **Stand**, shown while the person has approved requests, returns every approved request not yet handed to the mail server to draft: `Freigabe zurückgenommen; die Anträge sind wieder Entwürfe.` If a letter is being handed to the mail server at that moment, it cannot be stopped, and the page says so; if that handover does not get through, its requests become drafts instead of going out later. Sent letters stay sent. Withdrawing also switches the person's automatic continuation off, and the card says `Danach ruhen Erinnerungen, Einwände und spätere Runden bis zur nächsten Freigabe.` (After that, reminders, rebuttals and later rounds rest until the next approval.)
 - The card **Stand** lists each letter whose delivery is unknown or refused, with the broker, the time and a badge: `kam vielleicht an` (may have arrived) for a letter whose handover the mail server did not confirm, for example because the connection broke, and `nicht zugestellt` (not delivered) for a letter the mail server refused. An unknown letter is never sent again on its own. Its line says `Erneutes Senden kann einen zweiten Brief bringen.` (Sending again can bring a second letter.)
 - **Erneut senden** (send again) next to such a letter, shown with `smtp_host` set, queues its requests again: `Der Brief wird erneut gesendet.` The sender then sends a new letter with a new reference, after the owner's approval as it stands, so a change since then returns the requests to draft as above. If the approval was withdrawn while that letter was being handed over, nothing is sent: its requests become drafts at once, and the page says `Die Freigabe für diesen Brief wurde zurückgenommen; seine Anträge sind wieder Entwürfe. Er geht erst nach einer neuen Freigabe hinaus.` (The approval for this letter was withdrawn; its requests are drafts again. It goes out only after a new approval.) This is the only way past the 6-month rule.
 - Withdrawing also returns the requests of an unknown or refused letter to draft. An unknown letter still counts for the 6-month rule, because it may have arrived; a refused one does not.
@@ -254,7 +270,7 @@ The panel writes no line per request to the log. The only line from it is:
 
 ### People of a deleted HA user
 
-If an HA user is deleted, their people stay in the database with all their data, but appear on the panel for nobody. **Requests the deleted user approved keep going out** until an administrator deletes the person: the app cannot ask Home Assistant whether a user still exists, and the approval came from that user while it existed. Nobody can withdraw them on the panel. Their sensors stay visible to all HA users until the person is deleted. Even a newly created user with the same name does not see them, because the new user gets a new ID. Only an administrator can remove them, through the command line in the container (see also "By hand in the container" further below):
+If an HA user is deleted, their people stay in the database with all their data, but appear on the panel for nobody. **Requests the deleted user approved keep going out** until an administrator deletes the person, and so do the follow-ups to sent letters and the later rounds that continue the approval: the app cannot ask Home Assistant whether a user still exists, and the approval came from that user while it existed. Nobody can withdraw them on the panel. Their sensors stay visible to all HA users until the person is deleted. Even a newly created user with the same name does not see them, because the new user gets a new ID. Only an administrator can remove them, through the command line in the container (see also "By hand in the container" further below):
 
 ```sh
 python3 -m databroker_shield --db /data/databroker-shield.sqlite3 person list
@@ -275,15 +291,15 @@ Inside the panel, every HA user sees and changes only their own people. A person
 
 ## Sending
 
-With `smtp_host` set, one background sender in the app hands every mail to the SMTP server of the work mailbox: confirmation codes, and the letters the owners have approved. All mail leaves from the work mailbox address, over TLS. The sender runs on its own, between and during cycles, and starts again with the app.
+With `smtp_host` set, one background sender in the app hands every mail to the SMTP server of the work mailbox: confirmation codes, the letters the owners have approved, and the follow-ups to those letters (see "Replies and follow-ups"). All mail leaves from the work mailbox address, over TLS. The sender runs on its own, between and during cycles, and starts again with the app.
 
 ### Pace and daily limit
 
 - One mail at a time, with a pause of 60 to 120 seconds, chosen at random, between two mails.
-- At most `daily_send_limit` mails in any 24 hours, codes and letters together. Codes go before letters. Of the limit, 5 mails are kept for codes, or half the limit, rounded down, when the limit is below 10. With the default of 100, at most 95 letters go out in 24 hours; with a limit of 3, two letters. At most 20 codes go out in 24 hours.
-- Letters go in the order they were approved: one large approval delays a later one by days. The approval dialog shows the estimate.
+- At most `daily_send_limit` mails in any 24 hours, codes, letters and follow-ups together. Codes go first, then follow-ups, then letters. Follow-ups share the letters' part of the limit. Of the limit, 5 mails are kept for codes, or half the limit, rounded down, when the limit is below 10. With the default of 100, at most 95 letters and follow-ups go out in 24 hours; with a limit of 3, two. At most 20 codes go out in 24 hours.
+- Follow-ups go oldest first. Letters go in the order they were approved: one large approval delays a later one by days. The approval dialog shows the estimate.
 - One letter per person and broker covers every law of the person's approved requests to that broker, for example both GDPR and CCPA for a person in `eu` and `california`.
-- **The 6-month rule:** a letter to a broker that was sent, or may have been sent, holds that broker for the person for 183 days from the letter, across all laws. During that time the broker gets no new draft, and a stored draft for it cannot go out. A refused letter does not count. The only way past the rule is **Erneut senden** on an unknown or refused letter.
+- **The 6-month rule:** a letter to a broker that was sent, or may have been sent, holds that broker for the person for 183 days from the letter, across all laws. During that time the broker gets no new draft, and a stored draft for it cannot go out. A refused letter does not count. The only way past the rule is **Erneut senden** on an unknown or refused letter. The automatic resend after a bounce (see "Automatic follow-ups") repeats the same letter and is not a new one.
 
 The panel shows the state of sending on the card **Stand** and on the mailbox page, and the work mailbox sensor shows it as the attribute `sending`:
 
@@ -308,18 +324,22 @@ The panel shows the state of sending on the card **Stand** and on the mailbox pa
 
 A pause lasts across a restart of the app. A letter that was being handed over when the app stopped becomes `kam vielleicht an` at the next start.
 
+A follow-up is never sent twice. One that may have gone out (the connection broke after the content, or the app stopped while handing it over) counts as sent. One the mail server refused after the content is never tried again: a refused resend makes the letter `unzustellbar`, and a refused reminder or rebuttal leaves the letter on its timer. A follow-up that failed before the content was handed over stays queued, as a letter does.
+
 ### What a letter contains
 
 A letter is a plain-text mail in English:
 
 - **From** the work mailbox address, **to** the broker's mail address from the broker list. The subject is the broker's request subject from the broker list, or `Data protection request`, followed by the reference in brackets, for example `[DBS-ABCDEFGHJK]`. The reference is random and unique in the app.
-- **In the person's voice:** the person's name and their confirmed mail addresses, current and former. It says that the person chose the address the mail comes from for this correspondence and asks for the reply there.
+- **In the person's voice:** the person's name and their confirmed mail addresses, current and former. It says that the person chose the address the mail comes from for this correspondence and asks for the reply there, where the app reads it.
 - **One section per law,** each ending with the deadline for the answer in days from the broker list:
   - GDPR: access under Article 15, including the source of the data (Article 15(1)(g)), followed by the broker list's GDPR request, erasure under Article 17 and objection under Article 21;
   - CCPA: to know what was collected, from which sources, for which purpose and to whom it was disclosed; deletion, also by service providers and contractors; and an opt-out of the sale and sharing of the data;
   - every other law: the request text from the broker list.
 - For a broker written to before, the date and reference of the earlier letter.
-- At the end: for identity checks the broker should write to one of the listed addresses, from where the person confirms the request; please do not ask for an identity document; the reference to quote in the reply; and the person's name.
+- At the end: please send the answer to the address the mail comes from; if the broker needs to verify the person's identity, it may send a confirmation mail to one of the listed addresses, from where the person confirms the request; please do not ask for an identity document; the reference to quote in the reply; and the person's name.
+
+Up to version 0.6.3 the closing asked a broker that wanted to verify the person to write to one of the person's own addresses, which the app never reads, so a confirmation could have gone unseen. Since version 0.7.0 the closing asks for the answer at the sending address first and offers the confirmation mail as an option. Because the letter text changed, an approval given before 0.7.0 no longer matches: every person needs one new approval (see the changelog).
 
 A letter never contains a phone number, a postal address, an unconfirmed mail address, a birth date, an identity document or the app password. Of the work mailbox it shows only the sender address. The broker list has no category for address traders, so in this version no letter carries a postal address.
 
@@ -329,15 +349,9 @@ Besides the letter, a broker sees the mail's headers. The Message-ID ends with t
 
 ### Who speaks in the letter
 
-The letter is written in the first person, in the person's name, and names the work mailbox as the address the person chose for this correspondence. The code mail records the person's agreement. A broker may still treat the shared mailbox as an agent and ask for proof of authority: the European Data Protection Board's guidance lets a controller ask an agent for it, and the CCPA regulations let a business demand signed permission. Most other US state laws let an agent only opt out on someone's behalf. This version attaches no authorisation; a broker that asks for one has to be answered by hand.
+The letter is written in the first person, in the person's name, and names the work mailbox as the address the person chose for this correspondence. The code mail records the person's agreement. A broker may still treat the shared mailbox as an agent and ask for proof of authority: the European Data Protection Board's guidance lets a controller ask an agent for it, and the CCPA regulations let a business demand signed permission. Most other US state laws let an agent only opt out on someone's behalf. This version attaches no authorisation and sends no postal address. A demanded form or ID gets the app's rebuttal (see "Automatic follow-ups"); a request for proof of authority or for a postal address has to be answered by hand from the work mailbox. Both are planned for a later version.
 
 Californians can also use California's Delete Request and Opt-out Platform (DROP). A resident enrols there themselves; the app does not create accounts. The app still sends its CCPA letters by mail.
-
-### Replies from brokers
-
-A broker's mail that reaches the work mailbox at or after the first letter to that broker counts as a reply, not as evidence. It does not raise the work mailbox sensor, triggers no notification and starts no draft; the scan counts it under `skipped`. That stays so after the person is deleted.
-
-**Version 0.6.0 does not read replies.** Until a later version recognises them, someone with access to the work mailbox has to look at its inbox and its spam folder at least every two weeks (Gmail deletes spam after 30 days) and answer by hand when a broker asks to verify the request. An unanswered verification request can let the request lapse, while the 6-month rule blocks sending it again.
 
 ### Lines in the log
 
@@ -352,20 +366,138 @@ The sender writes these lines only when what they say changes, never one per mai
 | `send: <n> letters left as unknown after a restart` | At the start, letters that were being handed over when the app stopped became `kam vielleicht an`. They wait for the owner. |
 | `send: unexpected <class>` | An error the code does not expect. Only the type is shown, because its text could contain a secret. Sending keeps running. Please report it with the line. |
 
+## Replies and follow-ups
+
+Since version 0.7.0 the app reads the brokers' replies to its own letters, gives every letter an outcome with a legal deadline, and sends reminders, rebuttals and one resend by itself. Nobody has to read broker mail, and no approval is needed beyond the person's last one (see "Approval carries into later rounds"). Fixed German and English rules decide everything; no AI is involved. Reading replies needs the mailbox settings; sending follow-ups also needs `smtp_host`.
+
+### How replies are found
+
+In every scan, for each folder, the app looks for mail that belongs to an **open letter**: a letter that was handed to the mail server (`gesendet`, or `kam vielleicht an`) and whose outcome is not yet `gelöscht` or `keine Daten`.
+
+- **Server-side search.** The app asks the mail server for mail whose `In-Reply-To` or `References` header holds one of its Message-IDs (of the letter, of its follow-ups, or of an earlier letter replaced by **Erneut senden**), for mail whose subject holds `DBS-` and the letter's reference, and for mail from `mailer-daemon` whose text holds one of its Message-IDs, which is how bounces are found. Each search covers mail since one day before the oldest open letter. The server answers only with the numbers of matching mails, so the app never reads a header of mail that does not refer to its letters.
+- **Sender alone, main folder only.** A mail whose sender belongs to a broker counts for that broker's letter only when exactly one letter to that broker is open and not final, the mail arrived after that letter, it is not bulk or list mail (`Precedence: bulk` or `list`, or a `List-Unsubscribe` header), and it refers to no other letter of the app. If two or more letters to that broker are open, for example for two people, such a mail is ignored for good: the app keeps a hash of its Message-ID so it never gives the mail to whichever letter is left later.
+- **Never a reply:** mail sent from the work mailbox address and mail carrying one of the app's own Message-IDs, such as the copies of its letters in the main folder.
+
+A mail belongs to a letter by its threading headers first, then by the reference in its subject (the reference of a replaced letter belongs to the letter that took over its requests), then, for a bounce, by the Message-ID of the returned mail, and only then by its sender.
+
+### What the app reads and keeps
+
+- **Step 1, every candidate:** the headers `From`, `Message-ID`, `In-Reply-To`, `References`, `Subject`, `Auto-Submitted`, `Precedence`, `List-Unsubscribe` and `Content-Type`, and the mail's structure. A mail the app already stored stops here. A mail that belongs to no letter stops here too; its text is never fetched.
+- **Step 2, a bounce report found by the search:** its delivery-status part and the headers of the returned mail, each capped at 16 KiB, and nothing else. They are fetched before the report is given to a letter, because the returned Message-ID in them is what names the letter.
+- **Step 3, only a mail that belongs to a letter:** the first 16 KiB of its first plain-text part, or else of its HTML part, and never an attachment.
+- The folders are opened read-only and every part is fetched without marking it read. No mail is flagged, moved or deleted.
+- **Kept per reply:** a SHA-256 hash of its Message-ID, the letter it belongs to (and the follow-up, when it answers one), its class, its folder (`main` or `junk`) and its arrival time. For a mail ignored under the sender rule, only the hash and the arrival time. Subject, text, sender address and quoted text exist only in memory during the scan and never reach the database, the log, a sensor, a notification or the panel.
+- Reading the same mail again, in the next cycle, in the other folder or after a restart or crash, changes nothing.
+- A mail without a `Message-ID` header cannot be recognised again, so it is never used and counts under `skipped` in every scan.
+- A mail that cannot be read never stops the scan. If it belongs to a letter, it counts as an answer (`geantwortet`); otherwise it counts under `skipped`.
+
+### Classes
+
+The text is matched sentence by sentence after quoted text (`>` lines, "On … wrote:", "Am … schrieb", "-----Original Message-----", `From:`/`Von:` header blocks) and every sentence of the app's own letters are cut out, so a broker that quotes the request never confirms it by accident. The first rule that holds, in this order, decides:
+
+| Class | When |
+|---|---|
+| Hard bounce, address gone | A delivery-status report with `Action: failed` and a status `5.1.x`: the address does not exist. |
+| Other hard bounce | A delivery-status report with `Action: failed` and any other `5.x.x` status, for example a full mailbox (`5.2.2`) or a policy block (`5.7.x`). Delay notices, delivery notices and `4.x.x` reports are ignored. |
+| Receipt | Any mail with `Auto-Submitted: auto-replied` is at most a receipt. |
+| Refused by the broker | The broker says it is unable to comply or declines, rejects or refuses the request. |
+| Demand | The broker asks for an action: to use a web form or portal, to send a copy of an ID or passport, to verify the identity, or to click a link to confirm. |
+| Extension | The broker announces that it needs more time or extends the deadline. A mere possibility ("may extend") does not count. |
+| No data | The broker says it holds or found no data about the person. |
+| Deleted | The broker says in the past or perfect tense that the data was deleted or erased. A negation or a condition within the five words before it ("not deleted", "once verified we will delete") never counts. |
+| Receipt | The broker confirms that the request arrived or says it will process it. |
+| Answered | Everything else, including a reply that hands out data. |
+
+When the rules are not sure, the class is "answered": that keeps the reminder path alive, while a wrong "deleted" would end it. A demand in automated mail (any `Auto-Submitted` value other than `no`) or in bulk mail counts only as an answer, so the app never writes back to a machine. Replies in other languages count as answers. A stored class is final; a later version with more phrases does not change it.
+
+### Outcomes
+
+Every letter handed over has an outcome beside its delivery state. The person's page shows it as a badge:
+
+| Outcome on the panel | Meaning | Next step |
+|---|---|---|
+| `wartet` (waiting) | No reply yet. | Reminder after the deadline. |
+| `Eingang bestätigt` (receipt confirmed) | The broker or its system confirmed the request. | Reminder after the deadline. |
+| `geantwortet` (answered) | A human answer the rules could not place. | Reminder after the deadline. |
+| `verlängert` (extended) | The broker announced an extension before the deadline; the deadline moved. | Reminder after the new deadline. |
+| `Formular/Ausweis verlangt` (form or ID demanded) | The broker asked for a form or an ID. | The rebuttal goes out. |
+| `Einspruch gesendet` (rebuttal sent) | The rebuttal was handed over. | Reminder after the deadline, at least 14 days after the rebuttal. |
+| `erinnert` (reminded) | The reminder was handed over. | `ohne Ergebnis` 14 days later. |
+| `unzustellbar, Neuversand folgt` (undeliverable, resend follows) | A bounce that may pass came back. | One resend 24 hours after the bounce. |
+| `gelöscht` (deleted) | The broker confirmed the deletion. | None. |
+| `keine Daten` (no data) | The broker holds no data about the person. | None. |
+| `abgelehnt` (refused) | The broker refused, or demanded a form or ID again after the rebuttal. | None. |
+| `ohne Ergebnis` (no result) | No success 14 days after the reminder. | None. |
+| `unzustellbar` (undeliverable) | The address does not exist, the resend bounced, or the resend could not go out. | None. |
+| `abgelöst` (closed by the next round) | The next round's letter to this broker was handed over. | None. |
+
+- `gelöscht` and `keine Daten` are a **success**. A success replaces any other outcome, also a final one, and nothing changes it afterwards.
+- `abgelehnt`, `ohne Ergebnis`, `unzustellbar` and `abgelöst` are **final**: only a late success changes them, and that sends nothing.
+- Otherwise a reply moves a letter forward, never back: a receipt after an answer leaves it answered.
+- When a later round's letter to a broker is handed over, every earlier outcome of that person and broker that is not final becomes `abgelöst`, and its queued follow-ups are deleted.
+- A reply or bounce to a letter shown as `kam vielleicht an` proves that it went out. The letter becomes `gesendet`, as of its creation, with its requests, so its next round can follow, and it no longer needs attention.
+- Letters sent before 0.7.0 get the outcome `wartet` with their deadline at the first scan after the update, and their replies are read from then on.
+
+### Deadlines
+
+The deadline counts from the moment the letter was handed to the mail server, or from its creation for a letter shown as `kam vielleicht an`:
+
+| Law | Deadline | Extended deadline |
+|---|---|---|
+| GDPR and UK GDPR | The same day of the next month; when that month is shorter, its last day. A letter of 31 August has its deadline on 30 September. | Three months after the start, so two months more. A letter of 31 May: 30 June, extended 31 August. |
+| CCPA | 45 days, whatever the broker list says. | 90 days after the start. |
+| Every other law | The days the broker list gives for the law. | Twice those days. |
+
+- A letter covering several laws takes the latest deadline. A deadline on a Saturday or Sunday moves to the Monday after. Holidays are not counted.
+- An extension counts once, and only when it arrived before the deadline. A later announcement counts as an answer.
+- The letter itself still names the broker list's days for each law. The app's deadline follows the rules above.
+- **Overdue:** a letter is overdue from one day after its deadline in force, the grace day, until its outcome is final.
+
+### Automatic follow-ups
+
+Right after a scan of every folder succeeded, the app decides which follow-ups are due, measured against the time that scan started. If the scan failed, for example because the mail server could not be reached, nothing is queued and no outcome ends on a timer, so an outage never sends a reminder blind. The sender then sends the queued follow-ups before new letters.
+
+- **Rebuttal**, once per letter: when a human demanded a form or an ID. It says that the request needs no form, that no ID will be sent, and that the broker may verify the identity by a confirmation mail to one of the addresses listed in the request. For every law except the CCPA, other US state laws included, it cites Article 12(2) and 12(6) GDPR and the European Data Protection Board's Guidelines 01/2022; for the CCPA it cites sections 7060 and 7063 of the CCPA regulations; a letter covering both gets both. If a human demands a form or an ID again at least 24 hours after the rebuttal, the outcome becomes `abgelehnt` once the deadline has passed.
+- **Reminder**, once per letter: from the grace day after the deadline in force, and at least 14 days after a rebuttal, when the outcome is neither a success nor final, no bounce waits for its resend, and no other follow-up of the letter waits to go out. It says that the request has not been completed and that neither a confirmation of erasure nor one of holding no data arrived. 14 days after it was handed over without a success, the outcome becomes `ohne Ergebnis`; if the mail server refused the reminder, 14 days after it was queued. **The chain ends there.** The app files no complaint with a supervisory authority.
+- **Resend**, once per letter: after a hard bounce that may pass (a status other than `5.1.x`), 24 hours after the bounce arrived. It repeats the original letter with its subject under a new Message-ID and goes to the recipient the owner approved, and only while the letter would still be approved as it is: if the person's name or confirmed addresses, the law's text or the broker's entry changed since the approval, nothing is sent and the outcome becomes `unzustellbar`. A bounce of the resend, or a refusal of the resend by the mail server, makes the outcome `unzustellbar`. A `5.1.x` bounce makes it `unzustellbar` at once, without a resend. A bounce of a reminder or a rebuttal changes nothing.
+
+Every follow-up is a fixed English text from the work mailbox to the broker's address. A reminder and a rebuttal have the subject `Re:` plus the original subject with its reference. Every follow-up names the original letter in `In-Reply-To` and `References`, so it lands in the same thread. Each kind goes out at most once per letter. No follow-up answers automated or bulk mail, except that a bounce report starts the resend. Follow-ups stop at a success, when the next round goes out, and when the owner withdraws the approval. The follow-up texts are not part of what an approval checks, so a later version can change them without a new approval.
+
+A letter that ended `unzustellbar` gets no automatic next round; its next round waits for the owner.
+
+### On the person's page
+
+The card **Briefe** stays once a letter went out. Below the line on the automatic continuation, it folds the sent letters into `Braucht einen Schritt oder überfällig` (needs a step or overdue; open), `Wartet` (waiting) and `Abgeschlossen` (finished), each with its number. Each letter is one line with the broker, the outcome badge, a delivery badge for a letter shown as `kam vielleicht an` or `nicht zugestellt`, the badge `überfällig` (overdue) when it is, the deadline as `Frist bis <date>` and the next step: `Erinnerung am <date>` (reminder on), `Einspruch geht raus` (rebuttal goes out), `ohne Ergebnis am <date>` (no result on), `Neuversand am <date>` (resend on) or `keine weiteren Schritte` (no further steps). Dates are days in UTC. The overview page has the card **Statistik** with the numbers of the metric sensors (see "Metric sensors" below), or `Noch keine Anfragen gesendet` (no requests sent yet) before anything was counted.
+
+### After updating to 0.7.0
+
+- The update runs database migration 8 at the first start by itself. It adds the tables for replies, outcomes, follow-ups and counters and needs nothing from you.
+- **Every person needs one new approval.** The letter's closing changed, so its text no longer matches the stamp of an approval given before 0.7.0. Approved letters not sent yet return to draft when the sender reaches them, and the page offers **Freigeben…** again. A next round after a letter sent before 0.7.0 waits for the owner once, with a notification, for the same reason. After that one approval, later rounds continue on their own.
+- **Letters sent before 0.7.0 get follow-ups at once.** The automatic continuation is on for every person after the update, and reminders and rebuttals do not depend on the letter text. So the first scan that succeeds after the update can queue a reminder for every such letter past its deadline and grace day, and a rebuttal for a form or ID demand it finds, before any new approval. To hold them, choose **Freigabe zurücknehmen** on the person's page; that drops every queued follow-up of the person that has not gone out yet. One that the sender already handed over cannot be stopped.
+- **No resend for letters sent before 0.7.0.** A resend checks the letter against the stamp of its own approval, which has the old letter text, and a new approval does not restamp letters already sent. A bounce that may pass therefore ends such a letter as `unzustellbar` without a resend, and its next round waits for the owner.
+- The counters of the metric sensors start at 0. Letters sent before the update are not counted in `letters_sent`, but their replies count from now on.
+- Until the checks of the installation guide confirm that Gmail finds replies and bounces, look at the work mailbox's inbox and spam folder now and then.
+
 ## Sensors in Home Assistant
 
-The app creates two kinds of sensors in Home Assistant and keeps them up to date. Every HA user sees all of them.
+The app creates three kinds of sensors in Home Assistant and keeps them up to date: one per person, one for the work mailbox and ten app-wide metric sensors. Every HA user sees all of them.
 
 ### One sensor per person
 
 - **Entity:** `sensor.databroker_shield_person_<key>`. The key is a random sequence of 12 characters per person. It stays the same when the person is renamed, and no later person gets the key of a deleted one.
 - **Name:** `<Name>: zutreffende Broker` (applicable brokers), for example "Erika Muster: zutreffende Broker". Control characters are dropped, and the name is cut off after 120 characters.
-- **State:** the number of brokers on the broker list that apply to the person's regions in the first rollout (EU and USA), unit `Broker` (brokers). Without such a region, or before the first sync, it is 0. The number says which brokers come into question, **not** that they hold the person's data. There is no per-person evidence in this version. A later version adds the answers to the requests (answered, deleted).
+- **State:** the number of brokers on the broker list that apply to the person's regions in the first rollout (EU and USA), unit `Broker` (brokers). Without such a region, or before the first sync, it is 0. The number says which brokers come into question, **not** that they hold the person's data. There is no per-person evidence in this version; what came of the letters is in the attributes below.
 - **Attribute `regions`:** the number of the person's legal regions, including regions without requests yet and regions upstream no longer lists. It never names a region.
 - **Attribute `drafts`:** the number of request drafts of the person. Because there is one draft per broker and law, it can be larger than the state, for example for a person in the EU and in a US state. Drafts follow the regions, the broker list and the date on their own, so this number also changes without anyone pressing a button, for example after a sync.
 - **Attribute `approved`:** the number of approved requests not sent yet, including those of a letter whose delivery is unknown or refused.
 - **Attribute `sent`:** the number of requests whose letter the mail server took. A letter covers one broker and can cover several laws, so this counts requests, not letters.
-- **Attribute `needs_attention`:** the number of letters whose delivery is unknown or refused and that still wait for the owner (see "Withdrawing and sending again").
+- **Attribute `needs_attention`:** the number of letters whose delivery is unknown or refused and that still wait for the owner (see "Withdrawing and sending again"), plus each next round that waits for the owner's approval (see "Approval carries into later rounds"). A round counts once, however many brokers it holds.
+- **Attributes of the person's letters** (see "Replies and follow-ups"), each a number over the person's letters handed over:
+  - `answered`: letters with at least one human answer, that is any reply except a receipt or a bounce. A deletion, a refusal or a demand counts here too, so this is more than the outcome `geantwortet`;
+  - `deleted`, `no_data`, `refused`, `undeliverable` and `no_result`: letters whose outcome is `gelöscht`, `keine Daten`, `abgelehnt`, `unzustellbar` or `ohne Ergebnis`;
+  - `overdue`: letters past their deadline and its grace day whose outcome is not final.
+
+The person sensors have no long-term statistics (no `state_class`), so that no statistics are left over from a deleted person.
 
 ### The work mailbox sensor
 
@@ -373,13 +505,35 @@ The app creates two kinds of sensors in Home Assistant and keeps them up to date
 - **State:** the number of brokers with evidence for the address of the work mailbox, unit `Broker` (brokers), including brokers that upstream no longer carries. `unknown` as long as no mailbox is set up or no scan has finished since the app started. After a restart of the app it is therefore `unknown` until the first scan of this run is finished. If a later scan fails, the number stays. The sensor has long-term statistics (`state_class: measurement`), the person sensors do not, so that no statistics are left over from a deleted person.
 - **Attributes** from the start of the app:
   - `sending`: `off`, `ready`, `paused` or `blocked`, as in the table under "Sending";
-  - `sent_24h`: the codes and letters handed to the mail server in the last 24 hours, the mails the daily limit counts.
+  - `sent_24h`: the codes, letters and follow-ups handed to the mail server in the last 24 hours, the mails the daily limit counts.
 - **Attributes** after the first cycle since the app started, missing before that:
   - `last_cycle`: start of the last cycle in UTC;
   - `sync`: `ok` or `failed`;
   - `scan`: `done` (scan ran), `skipped` (no mailbox set up), `waiting` (no broker list yet) or `failed`.
 
   The reason for a failure is shown by the status block in the log, never by the sensor.
+
+### Metric sensors
+
+Ten sensors show app-wide numbers over all people. Their entity IDs are fixed, and each has a unit and a state class but no device class, so Home Assistant keeps their long-term statistics and shows their history:
+
+| Entity | Name | Unit | State class | Value |
+|---|---|---|---|---|
+| `sensor.databroker_shield_letters_sent` | `Databroker Shield: Briefe gesendet` | `Briefe` | `total_increasing` | Letters handed to the mail server, confirmed or not. |
+| `sensor.databroker_shield_answered` | `Databroker Shield: geantwortet` | `Briefe` | `total_increasing` | Letters with at least one human answer, as the person attribute `answered`. |
+| `sensor.databroker_shield_deleted` | `Databroker Shield: gelöscht` | `Briefe` | `total_increasing` | Letters that reached `gelöscht`. |
+| `sensor.databroker_shield_no_data` | `Databroker Shield: keine Daten` | `Briefe` | `total_increasing` | Letters that reached `keine Daten`. |
+| `sensor.databroker_shield_refused` | `Databroker Shield: abgelehnt` | `Briefe` | `total_increasing` | Letters that reached `abgelehnt`. |
+| `sensor.databroker_shield_undeliverable` | `Databroker Shield: unzustellbar` | `Briefe` | `total_increasing` | Letters that reached `unzustellbar`. |
+| `sensor.databroker_shield_reminders_sent` | `Databroker Shield: Erinnerungen gesendet` | `Erinnerungen` | `total_increasing` | Reminders handed to the mail server. Rebuttals and resends are not counted. |
+| `sensor.databroker_shield_answer_rate` | `Databroker Shield: Antwortquote` | `%` | `measurement` | Letters with a human answer, in percent of the letters that are answered or past their deadline, with one decimal. A fresh answer counts at once, and the rate never exceeds 100. |
+| `sensor.databroker_shield_median_days_to_answer` | `Databroker Shield: Tage bis zur Antwort (Median)` | `Tage` | `measurement` | The median of the days from handover to the first human answer, over the answered letters, with one decimal. |
+| `sensor.databroker_shield_overdue` | `Databroker Shield: überfällig` | `Briefe` | `measurement` | Letters past their deadline and its grace day whose outcome is not final. |
+
+- The **counters** (`total_increasing`) never go down, not even when a person and their letters are deleted. A letter raises each counter at most once, however often its replies are read. They start at 0 with version 0.7.0.
+- The **gauges** (`measurement`) are computed over the current letters, so a deleted person's letters leave them. They are `unknown` while there is nothing to measure: the answer rate until a letter is answered or past its deadline, the median until a letter is answered, and `overdue` until a letter has an outcome.
+- The overdue number moves when a deadline passes, also between two cycles.
+- No metric sensor names a person, an address, a region, a broker, a reference or an HA user.
 
 ### When the sensors change
 
@@ -420,7 +574,7 @@ One card with every person, the work mailbox and a button that opens the app's p
 
 ## Dashboard card
 
-The app brings its own card for dashboards. It shows every person's numbers and the work mailbox at a glance, in the look of the panel and in the dashboard's theme. You need no YAML and nothing else to install.
+The app brings its own card for dashboards. It shows every person's numbers, the app-wide statistics and the work mailbox at a glance, in the look of the panel and in the dashboard's theme. You need no YAML and nothing else to install.
 
 ### Adding the card
 
@@ -433,7 +587,8 @@ The app brings its own card for dashboards. It shows every person's numbers and 
 The card is in German, like the panel. It reads only the app's sensors (see "Sensors in Home Assistant"), sends no request of its own and shows names only as text.
 
 - **Head:** the app's shield and the title, by default `Databroker Shield`.
-- **One block per person,** sorted by name: the person's name and five numbers labelled as on the panel's **Stand** card: **Regionen** (regions), **zutreffende Broker** (applicable brokers), **Entwürfe** (drafts), **freigegeben** (approved) and **gesendet** (sent). When letters need attention, a warn badge next to the name says `Zustellung unklar oder abgelehnt: <n>` (delivery unknown or refused). A missing number shows as `–`, for example while the sensors still come from an older version of the app. A person added or deleted on the panel appears or disappears by itself; the card needs no editing. The sensor of a removed person ("Databroker Shield: entfernte Person") gets no block.
+- **One block per person,** sorted by name: the person's name and seven numbers: **Regionen** (regions), **zutreffende Broker** (applicable brokers), **Entwürfe** (drafts), **freigegeben** (approved) and **gesendet** (sent), labelled as on the panel's **Stand** card, and **geantwortet** (answered) and **gelöscht** (deleted) from the attributes `answered` and `deleted`. When the attribute `needs_attention` is above 0, a warn badge next to the name says `Zustellung unklar oder abgelehnt: <n>` (delivery unknown or refused); the number also includes next rounds that wait for approval. A missing number shows as `–`, for example while the sensors still come from an older version of the app. A person added or deleted on the panel appears or disappears by itself; the card needs no editing. The sensor of a removed person ("Databroker Shield: entfernte Person") gets no block.
+- **Statistik** (statistics): the numbers of the metric sensors (see "Metric sensors"), first **geantwortet**, **gelöscht**, **überfällig** (overdue), **Antwortquote** (answer rate) and **bis zur Antwort (Median)** (median days to an answer), then under `Weitere Zahlen` (more figures) **Briefe gesendet** (letters sent), **keine Daten** (no data), **abgelehnt** (refused), **unzustellbar** (undeliverable) and **Erinnerungen gesendet** (reminders sent). The rate shows as a whole percent such as `42 %`, the median in whole days such as `12 Tage`, and `unknown` as `–`. The section is missing while Home Assistant has none of the metric sensors, for example before the update to 0.7.0.
 - **Arbeits-Postfach** (work mailbox): the number of brokers with evidence (`Broker mit Nachweis`), the number of mails in the last 24 hours (`gesendet (24 h)`, sent in 24 hours), a badge for the last cycle, a badge for sending, and the line `Letzter Zyklus` (last cycle) with its date and time. While the sensor is `unknown` (no mailbox set up, or no scan finished since the app started), the number of brokers shows as `–`.
 - **Panel öffnen** (open panel): the only button. It opens the app's panel. The card offers no other action; everything that changes data stays on the panel. If the card cannot find the app's panel, it shows no button.
 
@@ -457,7 +612,7 @@ The badge for sending:
 | `Versand pausiert` (sending paused) | The mail server asked for a pause. |
 | `Versand gestoppt` (sending stopped) | The mail server refused the login; nothing is sent until the app restarts. |
 
-Without the attribute `sending`, for example from an older version of the app, the card shows no badge for sending. The card shows the new numbers and badges after the update to 0.6.0 once the browser page is reloaded (see "Adding the card").
+Without the attribute `sending`, for example from an older version of the app, the card shows no badge for sending. The card shows the new numbers and sections after an update, such as **geantwortet**, **gelöscht** and **Statistik** after the update to 0.7.0, once the browser page is reloaded (see "Adding the card").
 
 Without any sensor of the app the card shows only `Noch keine Daten von Databroker Shield` (no data from Databroker Shield yet), and without people `Noch keine Person angelegt.` (no person created yet).
 
@@ -512,7 +667,7 @@ The app writes these lines only when something changes, never one per attempt. N
 
 ## Notifications
 
-With the option `notify_entity`, the app reports when a cycle finds evidence for a broker that has never been reported for the work mailbox or for a person.
+With the option `notify_entity`, the app reports when a cycle finds evidence for a broker that has never been reported for the work mailbox or for a person, and when a person's next round waits for the owner's approval.
 
 **Finding the notify entity:** The Companion app creates a notify entity for every phone. Under **Developer tools > States**, filter for `notify.` and copy the phone's entity, for example `notify.mobile_app_` followed by the name of the phone. It must be listed there as a state. An action of the same name is not enough. Enter the option in the **Configuration** tab, save it and restart the app. Only `notify.` followed by lowercase letters, digits and `_` is allowed.
 
@@ -522,7 +677,9 @@ With the option `notify_entity`, the app reports when a cycle finds evidence for
 Arbeits-Postfach: 2 neue Broker
 ```
 
-(Work mailbox: 2 new brokers.) A person would appear with their name, for example "Erika Muster: 1 neuer Broker" (1 new broker). Broker names, mail addresses and regions never appear in a notification. In this version every notification concerns the work mailbox and is for information only. There is nothing to do. Lines for people come only once there is evidence per person. This version collects evidence only for the work mailbox. A broker's mail after the first letter to that broker is a reply and is never reported (see "Replies from brokers").
+(Work mailbox: 2 new brokers.) A person would appear with their name, for example "Erika Muster: 1 neuer Broker" (1 new broker). Broker names, mail addresses and regions never appear in a notification. Lines with new brokers are for information only; there is nothing to do. Lines for people with new brokers come only once there is evidence per person; this version collects evidence only for the work mailbox. A broker's mail after the first letter to that broker is a reply and is never reported as evidence (see "Replies and follow-ups").
+
+A next round that waits for the owner (see "Approval carries into later rounds") gets one line per person and round, for example "Erika Muster: Eine neue Runde wartet im Panel auf Freigabe." (A new round waits for approval in the panel.) This line asks for action: open the person's page and approve. It names no broker. Each waiting round is reported once.
 
 **Never twice:**
 
@@ -613,7 +770,7 @@ Scan:
 | `Scan failed: TLS check of the mail server failed` | The server's certificate does not match the host name or is not trusted. |
 | `Scan failed: login refused by the mail server` | User or app password wrong or revoked. The app tries again every cycle, at most once per hour. |
 | `Scan failed: connection to the mail server was lost` | The connection dropped. What had been read until then is stored. |
-| `Scan failed: the mail server sent an unexpected answer` | The server answered differently than expected. |
+| `Scan failed: the mail server sent an unexpected answer` | The server answered differently than expected, for example by refusing one of the searches for replies. While the scan fails, no follow-up is queued and no outcome ends on a timer. |
 
 Both steps:
 

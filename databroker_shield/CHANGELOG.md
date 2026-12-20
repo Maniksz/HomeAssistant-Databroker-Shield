@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.7.0
+
+Upgrade note:
+
+- **Every person needs one new approval after the update.** The letter's closing changed (see below), so the letter text no longer matches the stamp of an approval given before 0.7.0. Approved letters not sent yet return to draft when the sender reaches them, and a next round after a letter sent before 0.7.0 waits for the owner once. Open each person's page and choose **Freigeben…** again; later rounds then continue on their own.
+- **Letters sent before 0.7.0 get follow-ups without a new approval.** Every person's automatic continuation is on after the update, so the first successful scan can queue a reminder for each such letter past its deadline and a rebuttal for a demand it finds. Withdrawing the person's approval drops the queued ones that have not gone out yet. A bounce of such a letter ends as `unzustellbar` without a resend, because the resend checks the letter's old approval stamp.
+- Database migration 8 runs by itself at the first start. It adds tables for replies, outcomes, follow-ups and counters and new columns with defaults to people and requests; no stored value changes.
+- Reload the browser page after the update so the dashboard card shows the new numbers.
+
+Added:
+
+- **Replies are read.** Each scan finds the replies and bounces to the app's own letters: by the threading headers and the reference in the subject, by server-side search, by the returned Message-ID of a bounce, and by the sender when exactly one letter to that broker is open. Only for a mail that belongs to a letter does the app fetch the first 16 KiB of its text, never an attachment. Of a reply it keeps only a hash of its Message-ID, the letter, the class, the folder and the arrival time; subject, text and sender address never reach the database, the log, a sensor or the panel. The mailbox stays unchanged.
+- **Fixed German and English rules** sort a reply into receipt, deleted, no data, form or ID demanded, extension, refused, hard bounce (address gone or other) or answered. Unsure means answered; a negated or conditional statement never counts as deleted. No AI is involved.
+- **Outcomes and deadlines.** Every letter handed over has an outcome next to its delivery state, from `wartet` (waiting) to `gelöscht` (deleted), `keine Daten` (no data), `abgelehnt` (refused), `ohne Ergebnis` (no result), `unzustellbar` (undeliverable) or `abgelöst` (closed by the next round), and a legal deadline: one month for GDPR and UK GDPR (same day next month, clamped to the month's end, extended up to three months), 45 days for the CCPA (extended up to 90), the broker list's days for other laws (extended to twice that), past weekends.
+- **Automatic follow-ups without the owner:** one reminder a grace day after the deadline, after a successful scan only; one rebuttal to a form or ID demand, citing Art. 12(2) and 12(6) GDPR and the EDPB Guidelines 01/2022, or the CCPA regulations; one resend 24 hours after a bounce that may pass. A bounce saying the address does not exist (5.1.x), or a bounce of the resend, ends as `unzustellbar`. 14 days after the reminder without success the outcome is `ohne Ergebnis`, and the chain ends there. Follow-ups go before new letters under the same daily limit.
+- **The approval carries into later rounds.** A next-round draft is approved on its own while its letter would go out unchanged, the person's automatic continuation is on and the earlier letter was deliverable. Otherwise it waits for the owner, counts in `needs_attention`, and the owner gets one notification per waiting round, without a broker name. The card **Briefe** shows `Automatische Fortsetzung: an` or `aus`; withdrawing an approval switches it off, which stops follow-ups and later rounds until the next approval, and **Fortsetzung einschalten…** switches it on again when there is nothing to approve. The approval dialog says what an approval covers.
+- **On the person's page** every sent letter shows its broker, outcome, deadline and next step, folded into `Braucht einen Schritt oder überfällig`, `Wartet` and `Abgeschlossen`. The overview gains a **Statistik** card.
+- **Metric sensors with history:** `sensor.databroker_shield_letters_sent`, `_answered`, `_deleted`, `_no_data`, `_refused`, `_undeliverable` and `_reminders_sent` are counters (`total_increasing`) that never go down, not even when a person is deleted; `_answer_rate` (%), `_median_days_to_answer` (days) and `_overdue` are gauges (`measurement`) and `unknown` while there is nothing to measure. The counters start at 0.
+- The person sensor gains the attributes `answered`, `deleted`, `no_data`, `refused`, `undeliverable`, `no_result` and `overdue`. `needs_attention` now also counts next rounds that wait for approval.
+- The dashboard card shows **geantwortet** and **gelöscht** per person and a **Statistik** section with the app-wide numbers.
+
+Changed:
+
+- The letter's closing asks the broker to send its answer to the address the mail comes from, where the app reads it, and still offers verification by a confirmation mail to one of the listed addresses. Before, it asked a broker that wanted to verify the person to write to the person's own address, which the app never reads.
+- A broker's mail after the first letter to it no longer counts under `skipped` in the status block; it is read as a possible reply. `skipped` now also counts reply candidates the app could not use.
+
+Not in this version: drafts triggered by new evidence, the postal address and an authorisation document for brokers that ask for them, and a broker category for address traders. They are planned for the next slice.
+
 ## 0.6.3
 
 Changed:
