@@ -97,6 +97,16 @@ class AutoSubmittedTest(unittest.TestCase):
                 with self.subTest(value=value, text=text):
                     self.assertEqual(_classify(text, auto_submitted=value), RECEIPT)
 
+    def test_an_auto_reply_that_points_to_a_form_is_a_demand(self) -> None:
+        """A broker's auto-reply that refuses mail and names a form asks for an action."""
+        for text in (
+            "Thank you for your email. We do not accept privacy requests received via email."
+            " Please submit your request via this form (https://forms.example.org/r/abc).",
+            "Bitte nutzen Sie unser Webformular.",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(_classify(text, auto_submitted="auto-replied"), DEMAND)
+
     def test_other_automated_mail_runs_the_full_rules(self) -> None:
         for value in ("auto-generated", "auto-notified", "no", "auto-replied-later"):
             with self.subTest(value=value):
@@ -128,7 +138,12 @@ class PhraseTest(unittest.TestCase):
         ("Please send a copy of a government-issued photo ID.", DEMAND),
         ("We need to verify your identity first.", DEMAND),
         ("Click the link to confirm your request.", DEMAND),
+        ("Please submit your request via this form (https://forms.example.org/r/abc).", DEMAND),
+        ("Submit your privacy request through our online form.", DEMAND),
+        ("We do not accept privacy requests received via email.", DEMAND),
+        ("We cannot process requests sent by e-mail.", DEMAND),
         ("Bitte nutzen Sie unser Webformular.", DEMAND),
+        ("Anfragen per E-Mail können wir leider nicht bearbeiten.", DEMAND),
         ("Bitte stellen Sie Ihren Antrag über unser Online-Formular.", DEMAND),
         ("Bitte senden Sie uns eine Ausweiskopie.", DEMAND),
         ("Bitte senden Sie uns eine Kopie Ihres Personalausweises.", DEMAND),
@@ -221,6 +236,8 @@ class NearMissTest(unittest.TestCase):
             ("Sie erreichen uns auch über unser Kontaktformular.", ANSWERED),
             ("You can track your request via our portal.", ANSWERED),
             ("Our web form is also available.", ANSWERED),
+            ("You can also submit feedback via this form.", ANSWERED),
+            ("We do not accept attachments sent by email.", ANSWERED),
         ):
             with self.subTest(text=text):
                 self.assertEqual(_classify(text), expected)

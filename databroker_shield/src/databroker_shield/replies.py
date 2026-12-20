@@ -62,9 +62,10 @@ def classify(reply: Reply, *, templates: tuple[str, ...]) -> ReplyClass | None:
     """
     if reply.dsn is not None:
         return _bounce(reply.dsn)
-    if header_token(reply.auto_submitted or "") == "auto-replied":
-        return ReplyClass.RECEIPT
     sentences = _sentences(reply.text, templates)
+    if header_token(reply.auto_submitted or "") == "auto-replied":
+        # An auto-reply confirms nothing, but one that names a form asks for an action.
+        return ReplyClass.DEMAND if _holds(_DEMAND, sentences) else ReplyClass.RECEIPT
     for family in _FAMILIES:
         if _holds(family, sentences):
             return family.reply_class
@@ -279,10 +280,17 @@ _FAMILIES = (
         patterns=_phrases(
             rf"\b(?:use|submit|fill in|fill out|complete)\s+{_GAP}{{0,3}}?"
             r"(?:(?:web|online|request|privacy|deletion) ?form|portal)\b",
+            r"\bsubmit\s+(?:your|the|a|any)\s+(?:[\w-]+\s+)?requests?\s+"
+            r"(?:via|through|using|with|on|at|in)\s+(?:this|our|the|that)\s+(?:[\w-]+\s+)?"
+            r"(?:form|portal)\b",
+            r"(?:\bnot|n['’]t|\bcannot)\s+(?:accept|process|handle|respond to)\s+"
+            rf"{_GAP}{{0,2}}?requests?\s+{_GAP}{{0,2}}?(?:via|by|through|over)\s+e-?mail\b",
             rf"\bcopy of (?:your|a|an)\s+{_GAP}{{0,2}}?(?:id|identification|identity|passport)\b",
             r"\b(?:verify|confirm) your identity\b",
             rf"\bclick\s+{_GAP}{{0,8}}?(?:confirm|verify)\b",
             rf"\b(?:nutzen|verwenden|benutzen|füllen|stellen)\s+{_GAP}{{0,5}}?[\w-]*formular",
+            rf"\b(?:anfragen|anträge|antrag|ersuchen|anliegen)\s+per\s+e-?mail\s+{_GAP}{{0,4}}?"
+            r"nicht\b",
             r"\b\w*ausweis(?:kopie|es|e)?\b",
             rf"\bidentität\s+{_GAP}{{0,2}}?(?:bestätigen|verifizieren|nachweisen)\b",
             rf"\bklicken\s+{_GAP}{{0,8}}?(?:bestätigen|verifizieren)\b",
@@ -352,3 +360,5 @@ _FAMILIES = (
     ),
 )
 """The families in priority order; refusal comes first, receipt last."""
+_DEMAND = next(family for family in _FAMILIES if family.reply_class is ReplyClass.DEMAND)
+"""The one family an auto-reply is read for."""

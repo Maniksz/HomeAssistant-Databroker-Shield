@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.4
+
+Fixed:
+
+- **An automatic reply that sends the request to a form is a demand.** Before, every mail with `Auto-Submitted: auto-replied` counted as a receipt, so a broker that answers each mail with "we do not accept requests by email, use this form" never got the rebuttal. Such an auto-reply is now read for the demand phrases only; any other auto-reply stays a receipt.
+- New demand phrases: "submit your request via this form", "we do not accept (privacy) requests received via email", "we cannot process requests sent by e-mail" and "Anfragen per E-Mail können wir nicht bearbeiten". A reply classified before the update keeps its class.
+
 ## 0.7.3
 
 Changed:
