@@ -356,6 +356,9 @@ def connect(path: str | os.PathLike) -> sqlite3.Connection:
     try:
         conn.execute("PRAGMA busy_timeout = 5000")
         conn.execute("PRAGMA foreign_keys = ON")
+        # The AppArmor profile grants no temp directory; keep SQLite's temporary
+        # tables, indexes and sorts in memory, or a migration cannot open its temp file.
+        conn.execute("PRAGMA temp_store = MEMORY")
         _refuse_newer_schema(conn)
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA secure_delete = ON")

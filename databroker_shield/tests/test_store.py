@@ -91,6 +91,11 @@ class SchemaTest(StoreTestCase):
         self.assertEqual(self.conn.execute("PRAGMA foreign_keys").fetchone(), (1,))
         self.assertEqual(self.conn.execute("PRAGMA journal_mode").fetchone(), ("wal",))
 
+    def test_temporary_storage_stays_in_memory(self) -> None:
+        # The app's AppArmor profile leaves Python no writable temp directory, so a
+        # migration that needs a temporary file fails with "unable to open database file".
+        self.assertEqual(self.conn.execute("PRAGMA temp_store").fetchone(), (2,))
+
     def test_database_from_newer_code_is_refused_and_untouched(self) -> None:
         self.conn.execute("PRAGMA user_version = 8")
         self.conn.close()
