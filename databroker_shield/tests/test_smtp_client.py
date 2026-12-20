@@ -338,7 +338,7 @@ class OutcomeTest(SmtpTestCase):
 
     def test_a_wrong_password_costs_one_login_attempt_whatever_the_server_offers(self) -> None:
         """Gmail offers LOGIN and PLAIN; smtplib's login() would try both."""
-        for offered in ("PLAIN", "LOGIN PLAIN", "PLAIN LOGIN"):
+        for offered in ("PLAIN", "LOGIN PLAIN", "PLAIN LOGIN", "LOGIN", "CRAM-MD5 PLAIN LOGIN"):
             with self.subTest(offered):
                 server = self.serve(mechanisms=offered)
 
@@ -353,6 +353,23 @@ class OutcomeTest(SmtpTestCase):
 
     def test_a_server_without_auth_refuses_the_login(self) -> None:
         self.assert_outcome(LoginRefused(), auth=False)
+
+    def test_the_right_password_logs_in_with_plain_or_login_whatever_else_is_offered(
+        self,
+    ) -> None:
+        """A server may offer CRAM-MD5 and refuse it; the session is TLS, so PLAIN serves."""
+        for offered, used in (("CRAM-MD5 PLAIN", "PLAIN"), ("LOGIN", "LOGIN")):
+            with self.subTest(offered):
+                server = self.assert_outcome(Sent(), stored=1, mechanisms=offered)
+
+                [auth] = [line for line in server.log if line.upper().startswith(b"AUTH")]
+                self.assertTrue(auth.startswith(b"AUTH " + used.encode() + b" "), auth)
+
+    def test_no_login_in_common_refuses_the_login_without_trying_one(self) -> None:
+        server = self.assert_outcome(LoginRefused(), mechanisms="CRAM-MD5 XOAUTH2")
+
+        self.assertNotIn("AUTH", server.commands())
+        self.assertNotIn("MAIL", server.commands())
 
     def test_refusals_and_transient_answers_keep_only_the_code(self) -> None:
         cases = [

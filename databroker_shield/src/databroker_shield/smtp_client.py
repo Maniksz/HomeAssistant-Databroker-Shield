@@ -23,9 +23,10 @@ from databroker_shield.settings import SmtpSecurity, SmtpSettings
 
 TIMEOUT_SECONDS = 30
 EHLO_NAME = "localhost"
-_MECHANISMS = ("CRAM-MD5", "PLAIN", "LOGIN")
-"""The AUTH mechanisms smtplib knows, in its order of preference."""
 """Sent in EHLO instead of the container's host name, which no broker needs to see."""
+_MECHANISMS = ("PLAIN", "LOGIN")
+"""The AUTH mechanisms tried, in this order. The session is always TLS, so no
+challenge mechanism is needed, and a server may offer CRAM-MD5 and still refuse it."""
 
 type TlsContext = Callable[[], ssl.SSLContext]
 
@@ -205,7 +206,7 @@ def _open(
 
 
 def _authenticate(conn: smtplib.SMTP, settings: SmtpSettings) -> None:
-    """Log in with one AUTH attempt, in smtplib's order of preference.
+    """Log in with one AUTH attempt: PLAIN when offered, else LOGIN.
 
     ``SMTP.login`` tries every mechanism the server offers, so one wrong app
     password would cost two refused logins at Gmail, which offers LOGIN and PLAIN.
@@ -217,7 +218,7 @@ def _authenticate(conn: smtplib.SMTP, settings: SmtpSettings) -> None:
     if mechanism is None:
         raise smtplib.SMTPException("no AUTH mechanism in common")
     conn.user, conn.password = settings.user, settings.password.reveal()
-    method = getattr(conn, "auth_" + mechanism.lower().replace("-", "_"))
+    method = getattr(conn, "auth_" + mechanism.lower())
     conn.auth(mechanism, method, initial_response_ok=True)
 
 

@@ -2,7 +2,7 @@
 
 It listens on 127.0.0.1 only, with implicit TLS, with STARTTLS or without TLS,
 and logs every command line and stores every message it accepts. AUTH PLAIN
-is offered only inside TLS and accepts one invented user and password. Each
+and LOGIN are offered only inside TLS and accept one invented user and password. Each
 step can be scripted to answer a fixed reply or to drop the connection without
 one. Reply texts carry an invented address, so tests can prove that no server
 text reaches the app.
@@ -56,7 +56,7 @@ class Script:
     auth: bool = True
     """Offer AUTH inside TLS."""
     mechanisms: str = "PLAIN"
-    """The AUTH mechanisms offered; only PLAIN can succeed, any other is refused."""
+    """The AUTH mechanisms offered; PLAIN and LOGIN can succeed, any other is refused."""
     on_data: Callable[[], None] | None = None
     """Called in the server thread when DATA arrives, before the answer, while the client waits."""
 
@@ -137,6 +137,7 @@ class FakeSmtpServer:
         self.messages: list[bytes] = []
         self.connections = 0
         self._credentials = base64.b64encode(f"\0{user}\0{password}".encode())
+        self._login = [base64.b64encode(user.encode()), base64.b64encode(password.encode())]
         self._context = None if certificate is None else certificate.server_context()
         self._server = _Server(("127.0.0.1", 0), self._handler())
         self._thread = threading.Thread(
@@ -199,8 +200,7 @@ class FakeSmtpServer:
         if verb == "EHLO":
             self._answer(conn, Step.EHLO, self._extensions(conn.secure))
         elif verb == "AUTH" and conn.secure:
-            mechanism, *given = line.split(b" ")[1:]
-            accepted = mechanism.upper() == b"PLAIN" and given == [self._credentials]
+            accepted = self._accepts(conn, *line.split(b" ")[1:])
             self._answer(conn, Step.AUTH, b"235 2.7.0 accepted" if accepted else b"535 5.7.8")
         elif verb == "MAIL":
             self._answer(conn, Step.MAIL, b"250 2.1.0 ok")
@@ -215,6 +215,20 @@ class FakeSmtpServer:
                 self._answer(conn, Step.CONTENT, b"250 2.0.0 queued", stored=content)
         else:
             conn.write(b"502 5.5.1 not implemented")
+
+    def _accepts(self, conn: _Connection, mechanism: bytes, *given: bytes) -> bool:
+        """Whether the login is right; LOGIN asks for what the client did not send at once."""
+        match mechanism.upper():
+            case b"PLAIN":
+                return list(given) == [self._credentials]
+            case b"LOGIN":
+                answers = list(given)
+                # The challenges are base64 of "Username:" and "Password:".
+                for challenge in (b"334 VXNlcm5hbWU6", b"334 UGFzc3dvcmQ6")[len(answers) :]:
+                    conn.write(challenge)
+                    answers.append(conn.readline() or b"")
+                return answers == self._login
+        return False
 
     def _offers_starttls(self, secure: bool) -> bool:
         return self.tls is Tls.STARTTLS and not secure
