@@ -14,6 +14,7 @@ from databroker_shield.letters import (
     PLACEHOLDER_BROKER,
     PLACEHOLDER_PREVIOUS,
     PLACEHOLDER_REFERENCE,
+    TEMPLATE_SENTENCES,
     DataSubject,
     LawPart,
     Letter,
@@ -27,6 +28,9 @@ from databroker_shield.letters import (
     new_message_id,
     new_reference,
     preview,
+    rebuttal_message,
+    reminder_message,
+    resend_message,
     text_sha,
 )
 from databroker_shield.people import (
@@ -44,6 +48,7 @@ from tests.upstream_fixture import UPSTREAM
 WORK = "shield@example.net"
 REFERENCE = "ABCDEFGHJK"
 MESSAGE_ID = "<token@example.net>"
+FOLLOW_UP_ID = "<follow@example.net>"
 CONFIRMED = "erika@example.org"
 FORMER = "erika.alt@example.org"
 UNCONFIRMED = "unbestaetigt@example.org"
@@ -63,6 +68,16 @@ def _law(key: str) -> LawPart:
 
 GDPR = _law("gdpr")
 CCPA = _law("ccpa")
+TEST_LAW = LawPart(
+    key="test",
+    law=Law(
+        name="Test law request",
+        text="I ask you to delete my data.",
+        regulator_name=None,
+        regulator_route="",
+        deadline_days=45,
+    ),
+)
 
 
 def _identity(value, *, status=IdentityStatus.CURRENT, confirmed=True) -> StoredIdentity:
@@ -302,18 +317,8 @@ class LetterTest(unittest.TestCase):
         self.assertNotIn("earlier request", _body(letter_message(_letter())))
 
     def test_the_text_of_a_minimal_letter_is_fixed(self) -> None:
-        part = LawPart(
-            key="test",
-            law=Law(
-                name="Test law request",
-                text="I ask you to delete my data.",
-                regulator_name=None,
-                regulator_route="",
-                deadline_days=45,
-            ),
-        )
         person = data_subject(_person("Erika Muster", _identity(Email(address=CONFIRMED))))
-        message = letter_message(_letter(part, person=person))
+        message = letter_message(_letter(TEST_LAW, person=person))
         self.assertEqual(message.get_content_type(), "text/plain")
         self.assertEqual(message.get_content_charset(), "utf-8")
         self.assertEqual(message["Message-ID"], MESSAGE_ID)
@@ -335,9 +340,10 @@ class LetterTest(unittest.TestCase):
             "\n"
             "Please respond within 45 days of receiving this request.\n"
             "\n"
-            "If you need to verify my identity, please write to one of the email"
-            " addresses above; I will confirm this request from there. Please do not"
-            " ask for an identity document.\n"
+            "Please send your answer to the address this email comes from. If you need to"
+            " verify my identity, you may send a confirmation email to one of the addresses"
+            " listed above; I will confirm this request from there. Please do not ask for"
+            " an identity document.\n"
             "\n"
             "Reference: [DBS-ABCDEFGHJK]. Please quote it in your reply.\n"
             "\n"
@@ -525,9 +531,10 @@ class PreviewTest(unittest.TestCase):
             "\n"
             "Please respond within 45 days of receiving this request.\n"
             "\n"
-            "If you need to verify my identity, please write to one of the email"
-            " addresses above; I will confirm this request from there. Please do not"
-            " ask for an identity document.\n"
+            "Please send your answer to the address this email comes from. If you need to"
+            " verify my identity, you may send a confirmation email to one of the addresses"
+            " listed above; I will confirm this request from there. Please do not ask for"
+            " an identity document.\n"
             "\n"
             "Reference: [DBS-<reference>]. Please quote it in your reply.\n"
             "\n"
@@ -559,6 +566,30 @@ class HashTest(unittest.TestCase):
         )
         self.assertEqual(text_sha(only_confirmed, GDPR), text_sha(_erika(), GDPR))
 
+    def test_the_text_hash_of_the_letter_with_the_reply_address_closing_is_pinned(self) -> None:
+        """KTD10: the closing changed once, so every person needs one new approval.
+
+        The law is invented, so only the app's own template moves this value. A
+        change here means every stored approval stops matching: change it only on
+        purpose.
+        """
+        person = DataSubject(name="Erika Muster", addresses=(CONFIRMED,))
+        self.assertEqual(
+            text_sha(person, TEST_LAW),
+            "e538aac8b1d3b910964cd79ae05760da2ffac462ee506182e4b973849eae4cca",
+        )
+
+    def test_every_law_preview_carries_the_reply_address_closing(self) -> None:
+        old = "please write to one of the email addresses above"
+        new = "Please send your answer to the address this email comes from. If you need to"
+        laws = [key for kind, key in _TABLE if kind is RecordKind.LAW]
+        self.assertIn("gdpr", laws)
+        for key in laws:
+            with self.subTest(law=key):
+                text = preview(_erika(), _law(key))
+                self.assertIn(new, text)
+                self.assertNotIn(old, text)
+
     def test_the_broker_hash_covers_name_and_subject_as_rendered(self) -> None:
         base = broker_sha(_recipient())
         self.assertEqual(base, hashlib.sha256(f"Acme Data\n{FIXED_SUBJECT}".encode()).hexdigest())
@@ -574,6 +605,228 @@ class HashTest(unittest.TestCase):
         self.assertEqual(
             broker_sha(_recipient(subject="a\nb")), broker_sha(_recipient(subject=FIXED_SUBJECT))
         )
+
+
+def _minimal(*laws: LawPart) -> Letter:
+    """The letter as the sender stored it: one confirmed address, the original Message-ID."""
+    person = data_subject(_person("Erika Muster", _identity(Email(address=CONFIRMED))))
+    return _letter(*laws, person=person)
+
+
+ORIGINAL_SUBJECT = f"Data protection request [DBS-{REFERENCE}]"
+GDPR_REBUTTAL = (
+    "Under Article 12(2) GDPR, you must facilitate the exercise of my rights. Under"
+    " Article 12(6) GDPR, you may request additional information only where you have"
+    " reasonable doubts about my identity, and only the information necessary to confirm"
+    " it. The European Data Protection Board's Guidelines 01/2022 on the right of access"
+    " add that asking for a copy of an identity document is in general disproportionate.\n"
+)
+CCPA_REBUTTAL = (
+    "Under section 7060 of the CCPA regulations (Cal. Code Regs. tit. 11), you may not"
+    " require me to verify my identity to opt out of the sale or sharing of my personal"
+    " information, and you must generally avoid requesting additional information for"
+    " verification. Under section 7063, if you treat this request as made through an"
+    " authorized agent, you may ask me to verify my identity directly with you, which I"
+    " will do from one of the addresses listed in my request.\n"
+)
+
+
+class FollowUpThreadingTest(unittest.TestCase):
+    """KTD8: every follow-up threads to the original letter."""
+
+    def test_reminder_and_rebuttal_reply_to_the_original_letter(self) -> None:
+        letter = _letter(GDPR, CCPA)
+        for render in (reminder_message, rebuttal_message):
+            with self.subTest(render=render.__name__):
+                message = render(letter, message_id=FOLLOW_UP_ID)
+                self.assertEqual(message["From"], WORK)
+                self.assertEqual(message["To"], "privacy@acme.example.org")
+                self.assertEqual(message["Subject"], f"Re: {ORIGINAL_SUBJECT}")
+                self.assertEqual(message["Message-ID"], FOLLOW_UP_ID)
+                self.assertEqual(message["In-Reply-To"], MESSAGE_ID)
+                self.assertEqual(message["References"], MESSAGE_ID)
+
+    def test_a_follow_up_keeps_the_brokers_own_subject(self) -> None:
+        letter = _letter(recipient=_recipient(subject="Privacy request – EU"))
+        message = reminder_message(letter, message_id=FOLLOW_UP_ID)
+        self.assertEqual(message["Subject"], f"Re: Privacy request – EU [DBS-{REFERENCE}]")
+
+    def test_a_resend_repeats_the_original_letter_with_a_new_message_id(self) -> None:
+        previous = PreviousRound(reference="ZZZZZZZZ22", sent_on=date(2026, 6, 1))
+        letter = _letter(GDPR, CCPA, previous=previous)
+        original = letter_message(letter)
+        resend = resend_message(letter, message_id=FOLLOW_UP_ID)
+        self.assertEqual(_body(resend), _body(original))
+        self.assertEqual(resend["Subject"], ORIGINAL_SUBJECT)
+        self.assertEqual(resend["To"], original["To"])
+        self.assertEqual(resend["From"], WORK)
+        self.assertEqual(resend["Message-ID"], FOLLOW_UP_ID)
+        self.assertEqual(resend["In-Reply-To"], MESSAGE_ID)
+        self.assertEqual(resend["References"], MESSAGE_ID)
+
+    def test_follow_ups_survive_serialisation(self) -> None:
+        letter = _letter(GDPR, CCPA, recipient=_recipient(subject="Demande – données"))
+        for render in (reminder_message, rebuttal_message, resend_message):
+            with self.subTest(render=render.__name__):
+                message = render(letter, message_id=FOLLOW_UP_ID)
+                received = _sent(message)
+                self.assertEqual(received["Subject"], message["Subject"])
+                self.assertEqual(received["In-Reply-To"], MESSAGE_ID)
+                self.assertEqual(received["References"], MESSAGE_ID)
+                self.assertEqual(_body(received), _body(message))
+
+
+class ReminderTest(unittest.TestCase):
+    def test_the_text_of_a_reminder_is_fixed(self) -> None:
+        message = reminder_message(_minimal(GDPR), message_id=FOLLOW_UP_ID)
+        self.assertEqual(message.get_content_type(), "text/plain")
+        self.assertEqual(message.get_content_charset(), "utf-8")
+        self.assertEqual(
+            _body(message),
+            "To Acme Data,\n"
+            "\n"
+            "I am writing again about my data protection request, sent to you from this"
+            " address. The request has not been completed. I have received neither a"
+            " confirmation that you have erased my personal data nor a confirmation that you"
+            " hold no personal data about me.\n"
+            "\n"
+            "Please complete the request and send your answer to the address this email"
+            " comes from.\n"
+            "\n"
+            "Reference: [DBS-ABCDEFGHJK]. Please quote it in your reply.\n"
+            "\n"
+            "Kind regards,\n"
+            "Erika Muster\n",
+        )
+
+
+class RebuttalTest(unittest.TestCase):
+    """R12: no form, no ID, verification by a mail to a listed address, with the law cited."""
+
+    def test_the_text_of_a_gdpr_rebuttal_is_fixed(self) -> None:
+        message = rebuttal_message(_minimal(GDPR), message_id=FOLLOW_UP_ID)
+        self.assertEqual(
+            _body(message),
+            "To Acme Data,\n"
+            "\n"
+            "Thank you for your answer to my data protection request. This request does not"
+            " require a form, and I will not send an identity document.\n"
+            "\n"
+            "If you need to verify my identity, you may send a confirmation email to one of"
+            " the addresses listed in my request; I will confirm this request from there.\n"
+            "\n" + GDPR_REBUTTAL + "\n"
+            "Please complete the request and send your answer to the address this email"
+            " comes from.\n"
+            "\n"
+            "Reference: [DBS-ABCDEFGHJK]. Please quote it in your reply.\n"
+            "\n"
+            "Kind regards,\n"
+            "Erika Muster\n",
+        )
+
+    def test_the_rebuttal_names_no_address_but_points_to_the_request(self) -> None:
+        """Only the approved letter names addresses; one confirmed later never reaches a broker."""
+        body = _body(rebuttal_message(_letter(GDPR, CCPA), message_id=FOLLOW_UP_ID))
+        self.assertNotIn(CONFIRMED, body)
+        self.assertNotIn(FORMER, body)
+        self.assertEqual(body.count("one of the addresses listed in my request"), 2)
+
+    def test_the_rebuttal_cites_the_law_of_the_letter(self) -> None:
+        cases = {
+            "gdpr": ((GDPR,), (GDPR_REBUTTAL,)),
+            "ccpa": ((CCPA,), (CCPA_REBUTTAL,)),
+            "gdpr and ccpa": ((GDPR, CCPA), (GDPR_REBUTTAL, CCPA_REBUTTAL)),
+            "another law": ((_law("vcdpa"),), (GDPR_REBUTTAL,)),
+        }
+        for case, (laws, cited) in cases.items():
+            with self.subTest(case=case):
+                body = _body(rebuttal_message(_letter(*laws), message_id=FOLLOW_UP_ID))
+                for paragraph in (GDPR_REBUTTAL, CCPA_REBUTTAL):
+                    self.assertEqual(paragraph in body, paragraph in cited)
+                self.assertEqual(body.count("Under "), 2 * len(cited))
+
+
+class FollowUpNeverContainsTest(unittest.TestCase):
+    """A follow-up carries no postal address, no birth date and no attachment."""
+
+    def test_no_follow_up_carries_more_than_the_letter_did(self) -> None:
+        letter = _letter(GDPR, CCPA)
+        for render in (reminder_message, rebuttal_message, resend_message):
+            with self.subTest(render=render.__name__):
+                message = render(letter, message_id=FOLLOW_UP_ID)
+                self.assertFalse(message.is_multipart())
+                self.assertEqual(list(message.iter_attachments()), [])
+                self.assertEqual(
+                    sorted(message.keys()),
+                    sorted(
+                        [
+                            "From",
+                            "To",
+                            "Subject",
+                            "Message-ID",
+                            "In-Reply-To",
+                            "References",
+                            "MIME-Version",
+                            "Content-Type",
+                            "Content-Transfer-Encoding",
+                        ]
+                    ),
+                )
+                text = _body(message) + "".join(str(value) for value in message.values())
+                for stored in (PHONE, STREET, POSTAL_CODE, CITY, UNCONFIRMED):
+                    self.assertNotIn(stored, text)
+                self.assertNotIn("birth", text.lower())
+
+
+class TemplateSentencesTest(unittest.TestCase):
+    """U2 cuts these from a reply, so a quoted copy of the app's own mail classifies nothing."""
+
+    @staticmethod
+    def _rest(text: str) -> str:
+        for sentence in TEMPLATE_SENTENCES:
+            text = text.replace(sentence, "")
+        return " ".join(text.split())
+
+    def test_each_sentence_is_fixed_text_the_app_sends(self) -> None:
+        letter = _letter(GDPR, CCPA)
+        sent = "".join(
+            _body(render(letter, message_id=FOLLOW_UP_ID))
+            for render in (reminder_message, rebuttal_message, resend_message)
+        )
+        for sentence in TEMPLATE_SENTENCES:
+            with self.subTest(sentence=sentence):
+                self.assertIn(sentence, sent)
+                self.assertNotIn("{", sentence)
+                self.assertNotIn("<", sentence)
+                self.assertEqual(sentence, " ".join(sentence.split()))
+
+    def test_cutting_the_sentences_leaves_only_the_variable_parts_of_a_follow_up(self) -> None:
+        letter = _minimal(GDPR, CCPA)
+        tail = f"Reference: [DBS-{REFERENCE}]. Kind regards, Erika Muster"
+        self.assertEqual(
+            self._rest(_body(reminder_message(letter, message_id=FOLLOW_UP_ID))),
+            f"To Acme Data, {tail}",
+        )
+        self.assertEqual(
+            self._rest(_body(rebuttal_message(letter, message_id=FOLLOW_UP_ID))),
+            f"To Acme Data, {tail}",
+        )
+
+    def test_cutting_the_sentences_leaves_no_request_wording_of_a_ccpa_letter(self) -> None:
+        body = _body(letter_message(_minimal(CCPA)))
+        self.assertEqual(
+            self._rest(body),
+            f"To Acme Data, My name is Erika Muster. - {CONFIRMED}"
+            " Request under the California Consumer Privacy Act (CCPA)"
+            " Please respond within 45 days of receiving this request."
+            f" Reference: [DBS-{REFERENCE}]. Kind regards, Erika Muster",
+        )
+
+    def test_the_gdpr_access_request_is_cut_but_upstreams_text_is_not(self) -> None:
+        """Upstream's law text is data, not a constant, so U2 cannot take it from here."""
+        rest = self._rest(_body(letter_message(_minimal(GDPR))))
+        self.assertNotIn("Article 15", rest)
+        self.assertIn(" ".join(GDPR.law.text.split()), rest)
 
 
 if __name__ == "__main__":

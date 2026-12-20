@@ -20,6 +20,18 @@ SHA-256 (``text_sha``) and the SHA-256 of the broker part as rendered
 (``broker_sha``) let approval and the sender compare what the owner saw with
 what would go out.
 
+The letter asks for the broker's answer at the address it comes from, the work
+mailbox the app reads, and offers that the broker may verify the person's
+identity by a mail to one of the listed addresses, which the person confirms
+from there.
+
+Follow-ups are fixed English texts that thread to the original letter: a
+reminder, a rebuttal of a form or ID demand, and a resend of the letter itself.
+They are not part of ``text_sha``, so changing them needs no new approval, and
+they carry nothing about the person the letter did not. ``TEMPLATE_SENTENCES``
+lists the fixed sentences of every mail to a broker, so a reply quoting one is
+not read as the broker's own words.
+
 The code mail is a fixed German text whose only variable is the code.
 """
 
@@ -51,44 +63,106 @@ _CODE = re.compile(r"[0-9]{6}")
 
 type RandomBytes = Callable[[int], bytes]
 
-_GDPR_ACCESS = (
+_OPENING_SENTENCES = (
+    "I am writing to you about the personal data you hold about me.",
+    "I chose the address this email comes from for this correspondence; please send your"
+    " reply there.",
+)
+_ADDRESSES_SENTENCE = "You may hold personal data about me under these email addresses:"
+_GDPR_ACCESS_SENTENCES = (
     "Under Article 15 of the General Data Protection Regulation, I request access to the"
     " personal data you process about me: a copy of the data, the purposes of the"
     " processing, the categories of data, the recipients to whom the data have been or will"
-    " be disclosed, and the period for which the data will be stored. Under Article"
-    " 15(1)(g), I also request all available information about the source from which you"
-    " obtained my data."
+    " be disclosed, and the period for which the data will be stored.",
+    "Under Article 15(1)(g), I also request all available information about the source from"
+    " which you obtained my data.",
 )
-_CCPA = (
+_CCPA_SENTENCES = (
     "Under the California Consumer Privacy Act, Cal. Civ. Code sections 1798.110 and"
     " 1798.115, I request to know the categories and specific pieces of personal"
     " information you have collected about me, the categories of sources from which you"
     " collected it, the business or commercial purpose for collecting, selling or sharing"
-    " it, and the categories of third parties to whom you disclosed it. Under section"
-    " 1798.105, I request that you delete the personal information you hold about me and"
-    " direct your service providers and contractors to do the same. Under sections"
-    " 1798.120 and 1798.135, I opt out of the sale and sharing of my personal information."
+    " it, and the categories of third parties to whom you disclosed it.",
+    "Under section 1798.105, I request that you delete the personal information you hold"
+    " about me and direct your service providers and contractors to do the same.",
+    "Under sections 1798.120 and 1798.135, I opt out of the sale and sharing of my personal"
+    " information.",
 )
+_CLOSING_SENTENCES = (
+    "Please send your answer to the address this email comes from.",
+    "If you need to verify my identity, you may send a confirmation email to one of the"
+    " addresses listed above; I will confirm this request from there.",
+    "Please do not ask for an identity document.",
+)
+_QUOTE_REFERENCE = "Please quote it in your reply."
+_REMINDER_SENTENCES = (
+    "I am writing again about my data protection request, sent to you from this address.",
+    "The request has not been completed.",
+    "I have received neither a confirmation that you have erased my personal data nor a"
+    " confirmation that you hold no personal data about me.",
+)
+_REBUTTAL_SENTENCES = (
+    "Thank you for your answer to my data protection request.",
+    "This request does not require a form, and I will not send an identity document.",
+)
+_REBUTTAL_VERIFY = (
+    "If you need to verify my identity, you may send a confirmation email to one of the"
+    " addresses listed in my request; I will confirm this request from there."
+)
+_REBUTTAL_GDPR_SENTENCES = (
+    "Under Article 12(2) GDPR, you must facilitate the exercise of my rights.",
+    "Under Article 12(6) GDPR, you may request additional information only where you have"
+    " reasonable doubts about my identity, and only the information necessary to confirm"
+    " it.",
+    "The European Data Protection Board's Guidelines 01/2022 on the right of access add that"
+    " asking for a copy of an identity document is in general disproportionate.",
+)
+_REBUTTAL_CCPA_SENTENCES = (
+    "Under section 7060 of the CCPA regulations (Cal. Code Regs. tit. 11), you may not"
+    " require me to verify my identity to opt out of the sale or sharing of my personal"
+    " information, and you must generally avoid requesting additional information for"
+    " verification.",
+    "Under section 7063, if you treat this request as made through an authorized agent, you"
+    " may ask me to verify my identity directly with you, which I will do from one of the"
+    " addresses listed in my request.",
+)
+_COMPLETE = "Please complete the request and send your answer to the address this email comes from."
+
+TEMPLATE_SENTENCES = (
+    *_OPENING_SENTENCES,
+    _ADDRESSES_SENTENCE,
+    *_GDPR_ACCESS_SENTENCES,
+    *_CCPA_SENTENCES,
+    *_CLOSING_SENTENCES,
+    _QUOTE_REFERENCE,
+    *_REMINDER_SENTENCES,
+    *_REBUTTAL_SENTENCES,
+    _REBUTTAL_VERIFY,
+    *_REBUTTAL_GDPR_SENTENCES,
+    *_REBUTTAL_CCPA_SENTENCES,
+    _COMPLETE,
+)
+"""The app's own sentences in a mail to a broker, without placeholders, as sent.
+
+Section headings, the deadline line, the earlier-round line, greeting and sign-off
+are left out, and so is upstream's law text, which is data, not a constant.
+"""
+
+_GDPR_ACCESS = " ".join(_GDPR_ACCESS_SENTENCES)
+_CCPA = " ".join(_CCPA_SENTENCES)
 _OPENING = (
     "To {broker},\n"
     "\n"
-    "I am writing to you about the personal data you hold about me. I chose the address"
-    " this email comes from for this correspondence; please send your reply there.\n"
+    f"{' '.join(_OPENING_SENTENCES)}\n"
     "\n"
-    "My name is {name}. You may hold personal data about me under these email addresses:\n"
+    f"My name is {{name}}. {_ADDRESSES_SENTENCE}\n"
     "{addresses}"
 )
 _PREVIOUS = "This request follows my earlier request of {sent_on}, reference DBS-{reference}."
 _SECTION = "{heading}\n\n{text}\n\nPlease respond within {days} days of receiving this request."
-_CLOSING = (
-    "If you need to verify my identity, please write to one of the email addresses above;"
-    " I will confirm this request from there. Please do not ask for an identity document.\n"
-    "\n"
-    "Reference: [DBS-{reference}]. Please quote it in your reply.\n"
-    "\n"
-    "Kind regards,\n"
-    "{name}\n"
-)
+_SIGN_OFF = f"Reference: [DBS-{{reference}}]. {_QUOTE_REFERENCE}\n\nKind regards,\n{{name}}\n"
+_CLOSING = f"{' '.join(_CLOSING_SENTENCES)}\n\n{_SIGN_OFF}"
+_REMINDER = f"To {{broker}},\n\n{' '.join(_REMINDER_SENTENCES)}\n\n{_COMPLETE}\n\n{_SIGN_OFF}"
 
 _CODE_SUBJECT = "Dein Bestätigungscode"
 _CODE_BODY = (
@@ -218,10 +292,49 @@ def letter_message(letter: Letter) -> EmailMessage:
     return _message(
         sender=letter.work_address,
         recipient=letter.recipient.address,
-        subject=f"{_subject(letter.recipient)} [DBS-{letter.reference}]",
+        subject=_letter_subject(letter),
         message_id=letter.message_id,
         body=body,
     )
+
+
+def reminder_message(letter: Letter, *, message_id: str) -> EmailMessage:
+    """The reminder to ``letter``: the request is not completed, no confirmation arrived."""
+    body = _REMINDER.format(
+        broker=_broker_name(letter.recipient),
+        reference=letter.reference,
+        name=letter.person.name,
+    )
+    return _follow_up(letter, message_id=message_id, body=body)
+
+
+def rebuttal_message(letter: Letter, *, message_id: str) -> EmailMessage:
+    """The one answer to a form or ID demand, citing the law of the letter's requests.
+
+    It points to the addresses of the request instead of listing them, so an address
+    confirmed after the owner's approval never reaches the broker.
+
+    CCPA gets its regulations; every other law, GDPR or not, gets the GDPR paragraph,
+    and a letter covering both gets both.
+    """
+    keys = {part.key for part in letter.laws}
+    paragraphs = [" ".join(_REBUTTAL_SENTENCES), _REBUTTAL_VERIFY]
+    if keys - {"ccpa"}:
+        paragraphs.append(" ".join(_REBUTTAL_GDPR_SENTENCES))
+    if "ccpa" in keys:
+        paragraphs.append(" ".join(_REBUTTAL_CCPA_SENTENCES))
+    paragraphs.append(_COMPLETE)
+    opening = f"To {_broker_name(letter.recipient)},"
+    sign_off = _SIGN_OFF.format(reference=letter.reference, name=letter.person.name)
+    body = "\n\n".join([opening, *paragraphs, sign_off])
+    return _follow_up(letter, message_id=message_id, body=body)
+
+
+def resend_message(letter: Letter, *, message_id: str) -> EmailMessage:
+    """``letter`` again, as rendered first, under a new Message-ID and its own subject."""
+    resend = letter_message(dataclasses.replace(letter, message_id=message_id))
+    _thread(resend, letter.message_id)
+    return resend
 
 
 def preview(person: DataSubject, part: LawPart) -> str:
@@ -294,6 +407,27 @@ def _section(part: LawPart) -> str:
         case _:
             heading, text = part.law.name, part.law.text
     return _SECTION.format(heading=heading, text=text, days=part.law.deadline_days) + "\n"
+
+
+def _follow_up(letter: Letter, *, message_id: str, body: str) -> EmailMessage:
+    message = _message(
+        sender=letter.work_address,
+        recipient=letter.recipient.address,
+        subject=f"Re: {_letter_subject(letter)}",
+        message_id=message_id,
+        body=body,
+    )
+    _thread(message, letter.message_id)
+    return message
+
+
+def _thread(message: EmailMessage, original_id: str) -> None:
+    message["In-Reply-To"] = original_id
+    message["References"] = original_id
+
+
+def _letter_subject(letter: Letter) -> str:
+    return f"{_subject(letter.recipient)} [DBS-{letter.reference}]"
 
 
 def _message(
