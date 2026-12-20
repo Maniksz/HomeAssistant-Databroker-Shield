@@ -1158,6 +1158,69 @@ class ClaimCheckTest(SenderTestCase):
         )
 
 
+class HandedOverCountTest(SenderTestCase):
+    """Covers R20: each letter handed over raises ``letters_sent`` once, confirmed or not."""
+
+    def letters_sent(self) -> int:
+        row = self.conn.execute(
+            "SELECT value FROM metric_total WHERE name = 'letters_sent'"
+        ).fetchone()
+        return 0 if row is None else row[0]
+
+    def test_a_confirmed_and_an_unconfirmed_letter_each_count_once(self) -> None:
+        self.approve()
+        self.server.script = Script(drop=Step.CONTENT)
+        sending = self.sender()
+        self.run_pass(sending)
+        self.server.script = Script()
+
+        for _ in range(4):
+            self.run_pass(sending)
+
+        self.assertEqual([state for _, state, _ in self.letters()], ["unknown", "sent", "sent"])
+        self.assertEqual(self.letters_sent(), 3)
+
+    def test_a_letter_refused_or_failing_before_data_counts_nothing(self) -> None:
+        self.approve()
+        for script in (
+            Script(replies={Step.MAIL: "451 4.3.0"}),
+            Script(replies={Step.RCPT: "550"}),
+        ):
+            self.server.script = script
+            self.run_pass(self.sender())
+
+        self.assertEqual(self.letters(), [("ca-1000", "refused", '["ccpa","gdpr"]')])
+        self.assertEqual(self.letters_sent(), 0)
+
+    def test_a_letter_left_sending_by_a_crash_counts_once_at_recovery(self) -> None:
+        self.approve()
+
+        def crash(settings, message, *, recipient):
+            raise Crash
+
+        with self.assertRaises(Crash):
+            self.run_pass(self.sender(send=crash))
+        self.assertEqual(self.letters_sent(), 0)
+
+        sender.recover(self.conn)
+        sender.recover(self.conn)
+
+        self.assertEqual(self.letters_sent(), 1)
+
+    def test_a_letter_its_person_took_along_counts_nothing(self) -> None:
+        self.approve()
+
+        def delete_erika() -> None:
+            with contextlib.closing(store.connect(self.path)) as conn:
+                conn.execute("DELETE FROM person WHERE id = ?", (self.erika,))
+
+        self.server.script = Script(on_data=delete_erika)
+
+        self.run_pass(self.sender())
+
+        self.assertEqual(self.letters_sent(), 0)
+
+
 class RecoveryTest(SenderTestCase):
     def test_recovery_without_letters_or_codes_changes_nothing(self) -> None:
         self.assertEqual(sender.recover(self.conn), 0)
@@ -1263,6 +1326,7 @@ class FollowupSendTest(SenderTestCase):
         for text in (GDPR_HEADING, CCPA_HEADING, "Erika Muster", ERIKA, ERIKA_FORMER):
             self.assertIn(text, mail.get_content())
         self.assertEqual(self.outcome()[0], "waiting")
+        self.assertEqual(self.totals(), {"letters_sent": 3})
 
     def test_follow_ups_go_before_approved_letters_and_count_for_the_daily_limit(self) -> None:
         """A limit of 10 keeps 5 for codes: 3 letters, the reminder and one more letter."""
@@ -1345,7 +1409,7 @@ class FollowupSendTest(SenderTestCase):
 
         self.assertEqual(self.followups(), [(self.letter_id, "resend", "refused", 0)])
         self.assertEqual(self.outcome()[0], "undeliverable")
-        self.assertEqual(self.totals(), {"undeliverable": 1})
+        self.assertEqual(self.totals(), {"letters_sent": 3, "undeliverable": 1})
 
     def test_a_follow_up_dropped_after_data_is_unknown_handed_over_and_never_retried(self) -> None:
         self.queue("reminder")
@@ -1456,7 +1520,54 @@ class FollowupSendTest(SenderTestCase):
         self.assertEqual(self.server.messages, [])
         self.assertEqual(self.followups(), [])
         self.assertEqual(self.outcome()[0], "undeliverable")
-        self.assertEqual(self.totals(), {"undeliverable": 1})
+        self.assertEqual(self.totals(), {"letters_sent": 3, "undeliverable": 1})
+
+    def test_a_reminder_handed_over_counts_once_and_other_follow_ups_do_not(self) -> None:
+        """Covers R20: confirmed or not, each reminder raises ``reminders_sent`` once."""
+        others = self.conn.execute(
+            "SELECT id FROM letter WHERE id <> ? ORDER BY id", (self.letter_id,)
+        ).fetchall()
+        self.queue("reminder")
+        self.queue("reminder", letter_id=others[0][0])
+        self.queue("rebuttal", outcome="demand", letter_id=others[1][0])
+        self.server.script = Script(drop=Step.CONTENT)
+        sending = self.sender()
+        self.run_pass(sending)
+        self.server.script = Script()
+
+        for _ in range(4):
+            self.run_pass(sending)
+
+        self.assertEqual(
+            sorted(state for _, kind, state, _ in self.followups()), ["sent", "sent", "unknown"]
+        )
+        self.assertEqual(
+            sorted(state for _, kind, state, _ in self.followups() if kind == "reminder"),
+            ["sent", "unknown"],
+        )
+        self.assertEqual(self.totals(), {"letters_sent": 3, "reminders_sent": 2})
+
+    def test_a_reminder_refused_by_the_mail_server_counts_nothing(self) -> None:
+        self.queue("reminder")
+        self.server.script = Script(replies={Step.CONTENT: "550 5.7.0"})
+
+        self.run_pass(self.sender())
+
+        self.assertEqual(self.totals(), {"letters_sent": 3})
+
+    def test_a_reminder_left_sending_by_a_crash_counts_once_at_recovery(self) -> None:
+        self.queue("reminder")
+
+        def crash(settings, message, *, recipient):
+            raise Crash
+
+        with self.assertRaises(Crash):
+            self.run_pass(self.sender(send=crash))
+
+        sender.recover(self.conn)
+        sender.recover(self.conn)
+
+        self.assertEqual(self.totals(), {"letters_sent": 3, "reminders_sent": 1})
 
     def test_handing_over_round_two_closes_round_one_and_deletes_its_queued_follow_up(
         self,

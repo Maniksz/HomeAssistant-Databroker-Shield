@@ -157,7 +157,7 @@ class Publisher:
         self._marks_read = 0
         self._blocked_read = False
         self._clock_change: datetime | None = None
-        """When the last read's sending state or sent_24h goes stale by the clock alone."""
+        """When the last read's sending state, sent_24h or a metric goes stale by the clock."""
         self._cycles_notified = 0
         self._desired: dict[str, EntityState] = {}
         self._sent: dict[str, EntityState | None] = {}

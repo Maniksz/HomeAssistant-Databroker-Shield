@@ -52,7 +52,7 @@ FINAL = SUCCESS | {
 _S = OutcomeState
 _C = ReplyClass
 _BOUNCES = frozenset({_C.BOUNCE_GONE, _C.BOUNCE_OTHER})
-_HUMAN = frozenset(set(_C) - _BOUNCES - {_C.RECEIPT})
+HUMAN = frozenset(set(_C) - _BOUNCES - {_C.RECEIPT})
 """Classes only a person writes; a receipt may be an automatic one."""
 _SUCCESS_OF = {_C.DELETED: _S.DELETED, _C.NO_DATA: _S.NO_DATA}
 _MOVES = {
@@ -149,7 +149,7 @@ def fold(standing: Standing, events: Iterable[Event], *, terms: Terms) -> Standi
     for event in sorted(events, key=lambda event: event.at):
         standing = _step(standing, event, terms)
         earned = _COUNTED_STATES.get(standing.state)
-        if isinstance(event, Answer) and event.reply_class in _HUMAN:
+        if isinstance(event, Answer) and event.reply_class in HUMAN:
             standing = _count(standing, Counter.ANSWERED)
         if earned is not None:
             standing = _count(standing, earned)

@@ -18,7 +18,7 @@ import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from databroker_shield import evidence, people, store
+from databroker_shield import evidence, followups, metrics, people, store
 from databroker_shield.core_api import (
     Done,
     Failed,
@@ -60,6 +60,8 @@ BLANKED = {
     "attributes": {"friendly_name": "Databroker Shield: entfernte Person"},
 }
 """What a person sensor shows when Core will not delete it: no name is left."""
+METRIC_ENTITIES = tuple(map(metrics.entity_id, metrics.SPECS))
+OVERDUE = "sensor.databroker_shield_overdue"
 OLD_BODY = {"state": "3", "attributes": {"friendly_name": "Alte Person: zutreffende Broker"}}
 
 
@@ -252,7 +254,12 @@ class FirstPassTest(PublisherTestCase):
             sorted(calls[2:]),
             sorted(
                 ("post", entity)
-                for entity in (self.entity(self.erika), self.entity(max_id), WORK_MAILBOX_ENTITY)
+                for entity in (
+                    self.entity(self.erika),
+                    self.entity(max_id),
+                    WORK_MAILBOX_ENTITY,
+                    *METRIC_ENTITIES,
+                )
             ),
         )
         self.assertNotIn(STALE, self.core.states)
@@ -583,6 +590,61 @@ class SendingTest(PublisherTestCase):
         self.publisher.run_pass()
 
         self.assertEqual(self.sending(), ("ready", 0))
+
+
+class MetricSensorTest(PublisherTestCase):
+    """Covers R19, R20 and KTD11: the metric sensors follow the clock and outlive a restart."""
+
+    def hand_over(self) -> datetime:
+        """Erika's letter goes out now; returns when its grace day ends."""
+        with self.database() as conn, store.transaction(conn):
+            letter_id = conn.execute(
+                "INSERT INTO letter (person_id, broker_key, recipient, sender, laws, reference,"
+                " message_id, state, created_at, sent_at)"
+                " VALUES (?, 'ca-1000', 'privacy@broker.example', ?, '[\"gdpr\"]',"
+                " 'DBS-SENTINEL', '<sentinel@mail.example.org>', 'sent', ?, ?)",
+                (self.erika, WORK_ADDRESS, store.utc_iso(NOW), store.utc_iso(NOW)),
+            ).lastrowid
+            assert letter_id is not None
+            followups.handed_over(conn, letter_id, store.load_current(conn))
+            (deadline,) = conn.execute(
+                "SELECT deadline_at FROM outcome WHERE letter_id = ?", (letter_id,)
+            ).fetchone()
+        return datetime.fromisoformat(deadline) + timedelta(days=1)
+
+    def overdue(self) -> tuple[object, object]:
+        """The app-wide overdue sensor's state and Erika's overdue count."""
+        person = self.core.bodies[self.entity(self.erika)]["attributes"]
+        assert isinstance(person, dict)
+        return self.core.states[OVERDUE], person["overdue"]
+
+    def test_a_deadline_passing_between_cycles_raises_overdue_at_the_next_pass(self) -> None:
+        grace_ends = self.hand_over()
+        self.publisher.run_pass()
+        self.assertEqual(self.overdue(), ("0", 0))
+
+        self.now = grace_ends - timedelta(seconds=1)
+        self.publisher.run_pass()
+        self.assertEqual(self.overdue(), ("0", 0))
+        self.now = grace_ends
+        self.publisher.run_pass()
+
+        self.assertEqual(self.overdue(), ("1", 1))
+
+    def test_metric_sensors_are_posted_again_after_a_core_restart(self) -> None:
+        self.hand_over()
+        self.publisher.run_pass()
+        self.core.restart()
+
+        self.publisher.run_pass()
+
+        bodies = self.core.shield_bodies()
+        self.assertEqual(
+            {key: bodies[key] for key in METRIC_ENTITIES},
+            {key: body for key, body in self.expected().items() if key in METRIC_ENTITIES},
+        )
+        self.assertEqual(self.core.states["sensor.databroker_shield_letters_sent"], "0")
+        self.assertEqual(self.core.states[OVERDUE], "0")
 
 
 class TickTest(PublisherTestCase):

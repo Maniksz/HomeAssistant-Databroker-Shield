@@ -383,7 +383,7 @@ class FlowTest(SenderTestCase):
         self.assertEqual(self.cycle(datetime(2027, 2, 3, 9, 0, tzinfo=UTC)), 0)
         self.assertEqual(self.outcome(), "refused")
         self.assertEqual(self.followups(), [("rebuttal", "sent")])
-        self.assertEqual(self.totals(), {"answered": 1, "refused": 1})
+        self.assertEqual(self.totals(), {"letters_sent": 3, "answered": 1, "refused": 1})
 
     def test_a_demand_only_in_automated_mail_queues_no_rebuttal(self) -> None:
         self.reply(
@@ -405,7 +405,7 @@ class FlowTest(SenderTestCase):
 
         self.assertEqual(self.outcome(), "undeliverable")
         self.assertEqual(self.followups(), [])
-        self.assertEqual(self.totals(), {"undeliverable": 1})
+        self.assertEqual(self.totals(), {"letters_sent": 3, "undeliverable": 1})
 
     def test_a_full_mailbox_gets_one_resend_a_day_later_and_its_bounce_ends_it(self) -> None:
         """Covers AE5: a second bounce ends undeliverable, and no third mail follows."""
@@ -426,7 +426,7 @@ class FlowTest(SenderTestCase):
         self.assertEqual(self.outcome(), "undeliverable")
         self.assertEqual(self.followups(), [("resend", "sent")])
         self.assertEqual(len(self.mails()), 1)
-        self.assertEqual(self.totals(), {"undeliverable": 1})
+        self.assertEqual(self.totals(), {"letters_sent": 3, "undeliverable": 1})
 
     def test_a_bounce_report_marked_auto_submitted_still_queues_the_resend(self) -> None:
         bounced_at = LETTERS_SENT + timedelta(hours=1)

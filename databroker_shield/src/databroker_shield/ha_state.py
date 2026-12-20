@@ -1,9 +1,10 @@
 """What Home Assistant should show: the sensors, their difference and the notification digest.
 
-Pure module: a snapshot of persons and the work mailbox in, entity states and a
-digest out. No database, no network, no clock. Nothing here names a mail
-address, region, broker or HA user: a person appears by display name and a
-random key, the work mailbox by fixed words.
+Pure module: a snapshot of persons, the work mailbox and the metrics in, entity
+states and a digest out. No database, no network, no clock. Nothing here names
+a mail address, region, broker, reference or HA user: a person appears by
+display name and a random key, the work mailbox and the metrics by fixed words,
+and every attribute is a count or a fixed word (R22).
 
 A person's sensor counts the brokers that apply to the person's first-build-out
 regions. Its attributes are counts only:
@@ -15,7 +16,15 @@ regions. Its attributes are counts only:
   delivery is unknown or refused;
 - ``sent``: requests whose letter the mail server took;
 - ``needs_attention``: letters whose delivery is unknown or refused and that
-  still hold requests, plus each later round that waits for approval.
+  still hold requests, plus each later round that waits for approval;
+- ``answered``, ``deleted``, ``no_data``, ``refused``, ``undeliverable``,
+  ``no_result`` and ``overdue``: the person's handed-over letters by what came
+  of them (R19), as ``metrics.LetterCounts`` has them.
+
+The person sensor has no state class: long-term statistics of a deleted person
+would stay behind. Each metric of ``metrics.SPECS`` has a sensor of its own with
+a fixed entity ID, unit and state class and no device class, so Home Assistant
+keeps its history (KTD11); a gauge with nothing to measure is ``unknown``.
 
 The work mailbox sensor counts the brokers with evidence for the configured
 mailbox address. Its attributes are ``sending``, a ``SendingWord``, and
@@ -29,6 +38,8 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
 
+from databroker_shield import metrics
+from databroker_shield.metrics import LetterCounts, Metric, Value
 from databroker_shield.scan import ScanResult
 from databroker_shield.service import CycleReport, ScanNotRun, StepFailed
 
@@ -89,6 +100,8 @@ class PersonFacts:
     sent: int
     needs_attention: int
     """Letters whose delivery is unknown or refused and that still hold requests."""
+    letters: LetterCounts = LetterCounts()
+    """The person's handed-over letters by what came of them."""
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -101,13 +114,17 @@ class Snapshot:
     sending: SendingWord
     sent_24h: int
     """Codes and letters sent in the last 24 hours."""
+    metrics: Mapping[Metric, Value] = dataclasses.field(
+        default_factory=lambda: metrics.NOTHING.values
+    )
+    """One value per metric of ``metrics.SPECS``; a fresh database's by default."""
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class EntityState:
     entity_id: str
     state: str
-    attributes: Mapping[str, str | int]
+    attributes: Mapping[str, str | int | float]
 
     def body(self) -> dict[str, object]:
         """The JSON body Core's ``POST /api/states/<entity_id>`` takes."""
@@ -221,8 +238,13 @@ def person_entity_id(ha_key: str) -> str:
 
 
 def desired_states(snapshot: Snapshot) -> dict[str, EntityState]:
-    """Every entity state HA should hold, by entity ID: one per person and the work mailbox."""
-    states = [*map(_person_state, snapshot.persons), _work_mailbox_state(snapshot)]
+    """Every entity state HA should hold, by entity ID: one per person, the work mailbox
+    and one per metric."""
+    states = [
+        *map(_person_state, snapshot.persons),
+        _work_mailbox_state(snapshot),
+        *(_metric_state(metric, snapshot.metrics[metric]) for metric in metrics.SPECS),
+    ]
     return {state.entity_id: state for state in states}
 
 
@@ -240,8 +262,27 @@ def _person_state(person: PersonFacts) -> EntityState:
             "approved": person.approved,
             "sent": person.sent,
             "needs_attention": person.needs_attention,
+            **dataclasses.asdict(person.letters),
         },
     )
+
+
+def _metric_state(metric: Metric, value: Value) -> EntityState:
+    spec = metrics.SPECS[metric]
+    return EntityState(
+        entity_id=metrics.entity_id(metric),
+        state=_UNKNOWN if value is None else _number(value),
+        attributes={
+            "friendly_name": spec.friendly_name,
+            "unit_of_measurement": spec.unit,
+            "state_class": metrics.state_class(metric).value,
+        },
+    )
+
+
+def _number(value: int | float) -> str:
+    """A whole number without a decimal point, any other with its one decimal."""
+    return str(int(value)) if float(value).is_integer() else str(value)
 
 
 def _work_mailbox_state(snapshot: Snapshot) -> EntityState:

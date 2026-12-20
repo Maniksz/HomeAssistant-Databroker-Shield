@@ -32,12 +32,26 @@ from databroker_shield.ha_state import (
     sending_word,
 )
 from databroker_shield.matching import FolderRole
+from databroker_shield.metrics import NOTHING, Counter, Gauge, LetterCounts, Metric, Tally, Value
 from databroker_shield.requests import Derived
 from databroker_shield.service import CycleReport, ScanNotRun, StepFailed, SyncDone
 from databroker_shield.sync import Totals
 
 STARTED = datetime(2026, 12, 17, 10, 30, 5, 123456, tzinfo=timezone(timedelta(hours=1)))
 WORK = "sensor.databroker_shield_work_mailbox"
+METRIC_ENTITIES = (
+    "sensor.databroker_shield_answer_rate",
+    "sensor.databroker_shield_answered",
+    "sensor.databroker_shield_deleted",
+    "sensor.databroker_shield_letters_sent",
+    "sensor.databroker_shield_median_days_to_answer",
+    "sensor.databroker_shield_no_data",
+    "sensor.databroker_shield_overdue",
+    "sensor.databroker_shield_refused",
+    "sensor.databroker_shield_reminders_sent",
+    "sensor.databroker_shield_undeliverable",
+)
+"""Every metric sensor, in entity order."""
 ERIKA = PersonFacts(
     ha_key="0a1b2c3d4e5f",
     name="Erika Muster",
@@ -47,6 +61,9 @@ ERIKA = PersonFacts(
     approved=3,
     sent=2,
     needs_attention=1,
+    letters=LetterCounts(
+        answered=4, deleted=1, no_data=2, refused=1, undeliverable=1, no_result=1, overdue=3
+    ),
 )
 MAX = PersonFacts(
     ha_key="f5e4d3c2b1a0",
@@ -84,6 +101,7 @@ def _snapshot(
     cycle=DONE,
     sending: SendingWord = SendingWord.READY,
     sent_24h: int = 4,
+    metrics: dict[Metric, Value] | None = None,
 ) -> Snapshot:
     return Snapshot(
         persons=persons,
@@ -91,6 +109,7 @@ def _snapshot(
         last_cycle=cycle,
         sending=sending,
         sent_24h=sent_24h,
+        metrics={**NOTHING.values, **(metrics or {})},
     )
 
 
@@ -120,6 +139,13 @@ class PersonSensorTest(unittest.TestCase):
                     "approved": 3,
                     "sent": 2,
                     "needs_attention": 1,
+                    "answered": 4,
+                    "deleted": 1,
+                    "no_data": 2,
+                    "refused": 1,
+                    "undeliverable": 1,
+                    "no_result": 1,
+                    "overdue": 3,
                 },
             ),
         )
@@ -129,11 +155,14 @@ class PersonSensorTest(unittest.TestCase):
 
         self.assertEqual(
             sorted(states),
-            [
-                "sensor.databroker_shield_person_0a1b2c3d4e5f",
-                "sensor.databroker_shield_person_f5e4d3c2b1a0",
-                WORK,
-            ],
+            sorted(
+                [
+                    "sensor.databroker_shield_person_0a1b2c3d4e5f",
+                    "sensor.databroker_shield_person_f5e4d3c2b1a0",
+                    WORK,
+                    *METRIC_ENTITIES,
+                ]
+            ),
         )
         self.assertEqual(
             [
@@ -162,6 +191,13 @@ class PersonSensorTest(unittest.TestCase):
                     "approved": 0,
                     "sent": 0,
                     "needs_attention": 0,
+                    "answered": 0,
+                    "deleted": 0,
+                    "no_data": 0,
+                    "refused": 0,
+                    "undeliverable": 0,
+                    "no_result": 0,
+                    "overdue": 0,
                 },
             },
         )
@@ -413,8 +449,10 @@ class DiffTest(unittest.TestCase):
             diff(desired, {}),
             Changes(
                 posts=(
+                    *(desired[key] for key in METRIC_ENTITIES[:7]),
                     desired["sensor.databroker_shield_person_0a1b2c3d4e5f"],
                     desired["sensor.databroker_shield_person_f5e4d3c2b1a0"],
+                    *(desired[key] for key in METRIC_ENTITIES[7:]),
                     desired[WORK],
                 ),
                 deletes=(),
@@ -425,10 +463,117 @@ class DiffTest(unittest.TestCase):
         self.assertEqual(
             diff({}, self.sent).deletes,
             (
+                *METRIC_ENTITIES[:7],
                 "sensor.databroker_shield_person_0a1b2c3d4e5f",
                 "sensor.databroker_shield_person_f5e4d3c2b1a0",
+                *METRIC_ENTITIES[7:],
                 WORK,
             ),
+        )
+
+
+class MetricSensorTest(unittest.TestCase):
+    """Covers R20 and KTD11: each metric is its own sensor with history."""
+
+    def test_a_counter_rises_only_and_carries_its_unit(self) -> None:
+        state = desired_states(_snapshot(metrics={Tally.LETTERS_SENT: 12}))[
+            "sensor.databroker_shield_letters_sent"
+        ]
+
+        self.assertEqual(
+            state,
+            EntityState(
+                entity_id="sensor.databroker_shield_letters_sent",
+                state="12",
+                attributes={
+                    "friendly_name": "Databroker Shield: Briefe gesendet",
+                    "unit_of_measurement": "Briefe",
+                    "state_class": "total_increasing",
+                },
+            ),
+        )
+
+    def test_a_gauge_is_a_measurement_and_unknown_with_nothing_to_measure(self) -> None:
+        rate = "sensor.databroker_shield_answer_rate"
+
+        self.assertEqual(
+            desired_states(_snapshot())[rate],
+            EntityState(
+                entity_id=rate,
+                state="unknown",
+                attributes={
+                    "friendly_name": "Databroker Shield: Antwortquote",
+                    "unit_of_measurement": "%",
+                    "state_class": "measurement",
+                },
+            ),
+        )
+
+    def test_counters_are_total_increasing_and_gauges_measurements_each_with_a_unit(
+        self,
+    ) -> None:
+        states = desired_states(_snapshot(ERIKA))
+        classes = {
+            key: (
+                states[key].attributes["state_class"],
+                states[key].attributes["unit_of_measurement"],
+            )
+            for key in METRIC_ENTITIES
+        }
+
+        self.assertEqual(
+            classes,
+            {
+                "sensor.databroker_shield_answer_rate": ("measurement", "%"),
+                "sensor.databroker_shield_answered": ("total_increasing", "Briefe"),
+                "sensor.databroker_shield_deleted": ("total_increasing", "Briefe"),
+                "sensor.databroker_shield_letters_sent": ("total_increasing", "Briefe"),
+                "sensor.databroker_shield_median_days_to_answer": ("measurement", "Tage"),
+                "sensor.databroker_shield_no_data": ("total_increasing", "Briefe"),
+                "sensor.databroker_shield_overdue": ("measurement", "Briefe"),
+                "sensor.databroker_shield_refused": ("total_increasing", "Briefe"),
+                "sensor.databroker_shield_reminders_sent": ("total_increasing", "Erinnerungen"),
+                "sensor.databroker_shield_undeliverable": ("total_increasing", "Briefe"),
+            },
+        )
+
+    def test_no_sensor_carries_a_device_class_and_no_person_a_state_class(self) -> None:
+        states = desired_states(_snapshot(ERIKA, MAX))
+
+        for key, state in states.items():
+            with self.subTest(key):
+                self.assertNotIn("device_class", state.attributes)
+        self.assertNotIn(
+            "state_class", states["sensor.databroker_shield_person_0a1b2c3d4e5f"].attributes
+        )
+
+    def test_a_whole_number_shows_without_a_decimal_and_any_other_with_one(self) -> None:
+        values = {Gauge.ANSWER_RATE: 50.0, Gauge.MEDIAN_DAYS_TO_ANSWER: 1.5, Gauge.OVERDUE: 0}
+
+        states = desired_states(_snapshot(metrics=values))
+
+        self.assertEqual(
+            [
+                states[f"sensor.databroker_shield_{name}"].state
+                for name in ("answer_rate", "median_days_to_answer", "overdue")
+            ],
+            ["50", "1.5", "0"],
+        )
+
+    def test_a_changed_metric_posts_only_its_sensor(self) -> None:
+        sent = desired_states(_snapshot(ERIKA))
+        desired = desired_states(_snapshot(ERIKA, metrics={Counter.DELETED: 1}))
+
+        self.assertEqual(diff(desired, sent).posts, (desired["sensor.databroker_shield_deleted"],))
+
+    def test_a_changed_letter_count_posts_only_that_person_sensor(self) -> None:
+        """Covers R19."""
+        sent = desired_states(_snapshot(ERIKA, MAX))
+        answered = dataclasses.replace(MAX, letters=LetterCounts(answered=1))
+        desired = desired_states(_snapshot(ERIKA, answered))
+
+        self.assertEqual(
+            diff(desired, sent).posts, (desired["sensor.databroker_shield_person_f5e4d3c2b1a0"],)
         )
 
 

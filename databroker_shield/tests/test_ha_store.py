@@ -12,7 +12,7 @@ import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from databroker_shield import approval, evidence, people, store
+from databroker_shield import approval, evidence, followups, people, store
 from databroker_shield.applicability import applicable_entries
 from databroker_shield.ha_state import (
     WORK_MAILBOX,
@@ -30,10 +30,17 @@ from databroker_shield.ha_state import (
     digest,
     person_entity_id,
 )
-from databroker_shield.ha_store import pending_notices, read_snapshot, record_sent
+from databroker_shield.ha_store import (
+    next_clock_change,
+    pending_notices,
+    read_snapshot,
+    record_sent,
+)
 from databroker_shield.matching import FolderRole, MatchKind
+from databroker_shield.metrics import Counter, Gauge, LetterCounts
+from databroker_shield.outcomes import Answer
 from databroker_shield.people import IdentityStatus
-from databroker_shield.requests import LetterState, RequestStatus, derive_drafts
+from databroker_shield.requests import LetterState, ReplyClass, RequestStatus, derive_drafts
 from tests.upstream_fixture import sync_fixture
 
 NOW = datetime(2026, 12, 17, 9, 0, tzinfo=UTC)
@@ -154,6 +161,31 @@ class HaStoreTestCase(unittest.TestCase):
         )
         assert cursor.lastrowid is not None
         return cursor.lastrowid
+
+    def handed_over(self, letter_id: int) -> datetime:
+        """The letter's outcome waits for its deadline, which is returned."""
+        with store.transaction(self.conn):
+            followups.handed_over(self.conn, letter_id, store.load_current(self.conn))
+        (deadline,) = self.conn.execute(
+            "SELECT deadline_at FROM outcome WHERE letter_id = ?", (letter_id,)
+        ).fetchone()
+        return datetime.fromisoformat(deadline)
+
+    def reply(self, letter_id: int, reply_class: ReplyClass, at: datetime) -> None:
+        """A reply ledgered and folded into its letter's outcome, as the scan stores one."""
+        with store.transaction(self.conn):
+            (count,) = self.conn.execute("SELECT count(*) FROM reply").fetchone()
+            self.conn.execute(
+                "INSERT INTO reply (id_sha, letter_id, class, folder_role, received_at)"
+                " VALUES (?, ?, ?, 'main', ?)",
+                (f"{count + 1:064x}", letter_id, reply_class.value, store.utc_iso(at)),
+            )
+            followups.apply(
+                self.conn,
+                letter_id,
+                [Answer(at=at, reply_class=reply_class)],
+                store.load_current(self.conn),
+            )
 
     def log_mail(self, kind: str, age: timedelta) -> None:
         code = kind == "code"
@@ -450,6 +482,59 @@ class SendingTest(HaStoreTestCase):
         self.assertEqual(self.snapshot().sent_24h, 0)
 
 
+class MetricsTest(HaStoreTestCase):
+    """Covers R19 and R20: the snapshot carries the metrics and each person's letter counts."""
+
+    def test_the_snapshot_counts_each_persons_letters_and_carries_the_metrics(self) -> None:
+        max_id = self.add_person("Max Muster", "max.sentinel@example.org")
+        deleted = self.letter(self.erika, "ca-1000", LetterState.SENT)
+        self.handed_over(deleted)
+        self.handed_over(self.letter(self.erika, "ca-1002", LetterState.UNKNOWN))
+        self.reply(deleted, ReplyClass.DELETED, NOW + timedelta(days=3))
+
+        snapshot = self.snapshot()
+
+        self.assertEqual(
+            [person.letters for person in snapshot.persons],
+            [LetterCounts(answered=1, deleted=1), LetterCounts()],
+        )
+        self.assertEqual(self.person_facts(max_id).letters, LetterCounts())
+        self.assertEqual(
+            [snapshot.metrics[metric] for metric in (Counter.DELETED, Gauge.ANSWER_RATE)],
+            [1, 100],
+        )
+
+    def test_overdue_moves_at_the_next_deadline_or_end_of_a_grace_day(self) -> None:
+        deadline = self.handed_over(self.letter(self.erika, "ca-1000", LetterState.SENT))
+        grace_ends = deadline + timedelta(days=1)
+
+        self.assertEqual(next_clock_change(self.conn, NOW), deadline)
+        self.assertEqual(next_clock_change(self.conn, deadline), grace_ends)
+        self.assertIsNone(next_clock_change(self.conn, grace_ends))
+        self.assertEqual(self.person_facts_at(grace_ends).letters, LetterCounts(overdue=1))
+
+    def test_a_letter_queued_again_by_the_owner_leaves_every_gauge_and_count(self) -> None:
+        """Its requests went back to the queue, so the letter waits for nothing any more."""
+        letter_id = self.letter(self.erika, "ca-1000", LetterState.UNKNOWN)
+        self.request(self.erika, "ca-1000", RequestStatus.APPROVED, letter_id)
+        grace_ends = self.handed_over(letter_id) + timedelta(days=1)
+        approval.requeue_owned(self.conn, self.a, self.erika, letter_id)
+
+        self.assertIsNone(next_clock_change(self.conn, NOW))
+        self.assertEqual(self.person_facts_at(grace_ends).letters, LetterCounts())
+        self.assertIsNone(self.snapshot(now=grace_ends).metrics[Gauge.OVERDUE])
+
+    def test_a_pause_ending_first_comes_before_the_deadline(self) -> None:
+        self.handed_over(self.letter(self.erika, "ca-1000", LetterState.SENT))
+        self.pause(NOW + timedelta(hours=1))
+
+        self.assertEqual(next_clock_change(self.conn, NOW), NOW + timedelta(hours=1))
+
+    def person_facts_at(self, now: datetime) -> PersonFacts:
+        (facts,) = self.snapshot(now=now).persons
+        return facts
+
+
 class NoLeakTest(HaStoreTestCase):
     """Covers R4: states, attributes and the digest hold no address, region, broker or user."""
 
@@ -461,7 +546,10 @@ class NoLeakTest(HaStoreTestCase):
         self.observe(WORK_ADDRESS, "ca-1001")
         for key, state in (("ca-1002", LetterState.UNKNOWN), ("ca-1003", LetterState.SENT)):
             status = RequestStatus.SENT if state is LetterState.SENT else RequestStatus.APPROVED
-            self.request(self.erika, key, status, self.letter(self.erika, key, state))
+            letter_id = self.letter(self.erika, key, state)
+            self.request(self.erika, key, status, letter_id)
+            self.handed_over(letter_id)
+            self.reply(letter_id, ReplyClass.REFUSED, NOW + timedelta(days=2))
         self.log_mail("code", timedelta(minutes=1))
         self.pause(NOW + timedelta(hours=1))
 

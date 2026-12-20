@@ -16,12 +16,19 @@ A person also gets one notice per later round that waits for approval (R15):
 its drafts past round 1 whose ``request.notified_at`` is empty. The ledger is
 keyed by broker and filled from evidence, so it cannot track rounds; and the
 notice names no broker (KTD9).
+
+The metrics come from ``read_metrics``: the stored totals and the facts of every
+letter with an outcome that is still handed over, sent or unknown; a letter the
+owner queued again gave its requests back and waits for nothing. A letter's
+answer time is its first reply a person wrote, which is any reply but a receipt
+or a bounce, as the outcome's ``answered`` counter has it. Its grace day ends
+one day after its deadline in force, unless its outcome is final.
 """
 
 import sqlite3
 from datetime import datetime
 
-from databroker_shield import approval, people
+from databroker_shield import approval, metrics, people
 from databroker_shield.applicability import Entry
 from databroker_shield.ha_state import (
     WORK_MAILBOX,
@@ -35,7 +42,16 @@ from databroker_shield.ha_state import (
     Snapshot,
     sending_word,
 )
-from databroker_shield.requests import NothingToDraft, RequestStatus, applicable_brokers
+from databroker_shield.deadlines import GRACE
+from databroker_shield.metrics import LetterCounts, LetterFacts, Readings
+from databroker_shield.outcomes import FINAL, HUMAN
+from databroker_shield.requests import (
+    LetterState,
+    NothingToDraft,
+    OutcomeState,
+    RequestStatus,
+    applicable_brokers,
+)
 from databroker_shield.sending import DAY
 from databroker_shield.store import load_current, transaction, utc_iso
 
@@ -72,6 +88,7 @@ def read_snapshot(
         (sent_24h,) = conn.execute(
             "SELECT count(*) FROM send_log WHERE sent_at > ?", (utc_iso(now - DAY),)
         ).fetchone()
+        found = _readings(conn, now)
     return Snapshot(
         persons=tuple(
             PersonFacts(
@@ -83,6 +100,7 @@ def read_snapshot(
                 approved=statuses.get((person.id, RequestStatus.APPROVED), 0),
                 sent=statuses.get((person.id, RequestStatus.SENT), 0),
                 needs_attention=attention.get(person.id, 0),
+                letters=found.persons.get(person.id, LetterCounts()),
             )
             for person in persons
         ),
@@ -90,14 +108,58 @@ def read_snapshot(
         last_cycle=last_cycle,
         sending=sending_word(configured=sending_configured, blocked=login_refused, paused=paused),
         sent_24h=sent_24h,
+        metrics=found.values,
     )
 
 
-def next_clock_change(conn: sqlite3.Connection, now: datetime) -> datetime | None:
-    """When the sending state or ``sent_24h`` next changes with the clock alone.
+def read_metrics(conn: sqlite3.Connection, now: datetime) -> Readings:
+    """Every metric's value at ``now`` and each person's letter counts, in one transaction."""
+    with transaction(conn):
+        return _readings(conn, now)
 
-    That is when the pause ends or the oldest mail of the last 24 hours leaves the
-    window; None when neither will happen.
+
+def _readings(conn: sqlite3.Connection, now: datetime) -> Readings:
+    totals = dict(conn.execute("SELECT name, value FROM metric_total"))
+    return metrics.readings(_letter_facts(conn), totals, now)
+
+
+_HANDED_OVER = (LetterState.SENT.value, LetterState.UNKNOWN.value)
+"""Letters still out with their broker; one the owner queued again waits for nothing."""
+_HUMAN = tuple(sorted(HUMAN))
+"""Replies a person wrote, as the outcome fold counts them (``outcomes.HUMAN``)."""
+
+
+def _letter_facts(conn: sqlite3.Connection) -> list[LetterFacts]:
+    rows = conn.execute(
+        "SELECT l.person_id, o.state, o.deadline_at, coalesce(l.sent_at, l.created_at),"
+        " (SELECT min(r.received_at) FROM reply r WHERE r.letter_id = l.id"
+        f"  AND r.class IN ({', '.join('?' * len(_HUMAN))}))"
+        " FROM outcome o JOIN letter l ON l.id = o.letter_id"
+        " WHERE l.state IN (?, ?) ORDER BY l.id",
+        [*(reply_class.value for reply_class in _HUMAN), *_HANDED_OVER],
+    )
+    facts = []
+    for person_id, state, deadline_at, handed_over_at, answered_at in rows:
+        outcome = OutcomeState(state)
+        deadline = datetime.fromisoformat(deadline_at)
+        facts.append(
+            LetterFacts(
+                person_id=person_id,
+                state=outcome,
+                deadline_at=deadline,
+                overdue_from=None if outcome in FINAL else deadline + GRACE,
+                handed_over_at=datetime.fromisoformat(handed_over_at),
+                answered_at=None if answered_at is None else datetime.fromisoformat(answered_at),
+            )
+        )
+    return facts
+
+
+def next_clock_change(conn: sqlite3.Connection, now: datetime) -> datetime | None:
+    """When the sending state, ``sent_24h`` or a metric next changes with the clock alone.
+
+    That is when the pause ends, the oldest mail of the last 24 hours leaves the
+    window, or a letter's deadline or grace day ends; None when none will happen.
     """
     pause = approval.active_pause(conn, now)
     (oldest,) = conn.execute(
@@ -106,6 +168,9 @@ def next_clock_change(conn: sqlite3.Connection, now: datetime) -> datetime | Non
     times = [] if pause is None else [pause.until]
     if oldest is not None:
         times.append(datetime.fromisoformat(oldest) + DAY)
+    deadline = metrics.next_change(_letter_facts(conn), now)
+    if deadline is not None:
+        times.append(deadline)
     return min(times, default=None)
 
 

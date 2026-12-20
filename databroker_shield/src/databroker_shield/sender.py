@@ -14,6 +14,8 @@ transaction open; a second short transaction records the outcome. A follow-up
 is claimed the same way, as ``sending`` with a send log row; recording it folds
 it into its letter's outcome, and a handed-over letter gets its waiting outcome
 and closes the outcomes of the person's earlier letters to that broker (KTD13).
+Each letter and each reminder raises its ``metrics`` tally once, when it leaves
+``sending`` handed over, confirmed or not, here or at the start-time recovery.
 
 An outcome before DATA frees the requests and deletes the letter and its log
 row, so the budget counts only mail handed over. A quota, rate or spam answer
@@ -41,10 +43,19 @@ from email.message import EmailMessage
 from email.utils import format_datetime
 from typing import Protocol, TextIO
 
-from databroker_shield import approval, confirmation, contacts, followups, letters, people
+from databroker_shield import (
+    approval,
+    confirmation,
+    contacts,
+    followups,
+    letters,
+    metrics,
+    people,
+)
 from databroker_shield.approval import Claimable
 from databroker_shield.confirmation import Code, CodeMail, random_code
 from databroker_shield.letters import Letter, PreviousRound, RandomBytes
+from databroker_shield.metrics import Tally
 from databroker_shield.outcomes import FollowupRefused, FollowupSent
 from databroker_shield.pass_thread import PassThread
 from databroker_shield.requests import FollowupKind, LetterState, OutcomeState
@@ -530,19 +541,21 @@ def _write_letter(
     """Record a letter's outcome; a letter its person took along when deleted changes nothing."""
     match outcome:
         case Sent():
-            conn.execute(
+            recorded = conn.execute(
                 "UPDATE letter SET state = ?, sent_at = ? WHERE id = ?",
                 (LetterState.SENT, utc_iso(now), claim.id),
-            )
+            ).rowcount
             conn.execute("UPDATE request SET status = 'sent' WHERE letter_id = ?", (claim.id,))
             _contacted(conn, claim.broker_key, claim.created_at)
-            followups.handed_over(conn, claim.id, load_current(conn))
+            if recorded:
+                _letter_handed_over(conn, claim.id, load_current(conn))
         case Unknown():
-            conn.execute(
+            recorded = conn.execute(
                 "UPDATE letter SET state = ? WHERE id = ?", (LetterState.UNKNOWN, claim.id)
-            )
+            ).rowcount
             _contacted(conn, claim.broker_key, claim.created_at)
-            followups.handed_over(conn, claim.id, load_current(conn))
+            if recorded:
+                _letter_handed_over(conn, claim.id, load_current(conn))
         case Refused(code=code) | Spam(code=int(code)):
             # A spam verdict about this mail refuses it, so it waits for the owner instead
             # of being claimed again first after every pause.
@@ -566,13 +579,17 @@ def _write_followup(
     """
     match outcome:
         case Sent():
-            conn.execute(
+            if conn.execute(
                 "UPDATE followup SET state = 'sent', sent_at = ? WHERE id = ?",
                 (utc_iso(now), claim.id),
-            )
+            ).rowcount:
+                _followup_handed_over(conn, claim.kind)
             event = FollowupSent(at=now, kind=claim.kind)
         case Unknown():
-            conn.execute("UPDATE followup SET state = 'unknown' WHERE id = ?", (claim.id,))
+            if conn.execute(
+                "UPDATE followup SET state = 'unknown' WHERE id = ?", (claim.id,)
+            ).rowcount:
+                _followup_handed_over(conn, claim.kind)
             event = FollowupSent(at=now, kind=claim.kind)
         case Refused() | Spam(code=int()):
             conn.execute("UPDATE followup SET state = 'refused' WHERE id = ?", (claim.id,))
@@ -582,6 +599,24 @@ def _write_followup(
             conn.execute("DELETE FROM send_log WHERE id = ?", (claim.log_id,))
             return
     followups.apply(conn, claim.letter_id, [event], load_current(conn))
+
+
+def _letter_handed_over(
+    conn: sqlite3.Connection, letter_id: int, records: Mapping[RecordKey, StoredRecord]
+) -> None:
+    """A letter just left ``sending`` handed over: it counts once and waits for its deadline.
+
+    Call it only when the letter's row changed; a letter its person took along
+    counts nothing.
+    """
+    metrics.bump(conn, Tally.LETTERS_SENT)
+    followups.handed_over(conn, letter_id, records)
+
+
+def _followup_handed_over(conn: sqlite3.Connection, kind: FollowupKind) -> None:
+    """A follow-up just left ``sending`` handed over; only a reminder counts."""
+    if kind is FollowupKind.REMINDER:
+        metrics.bump(conn, Tally.REMINDERS_SENT)
 
 
 def _contacted(conn: sqlite3.Connection, broker_key: str, created_at: str) -> None:
@@ -617,7 +652,9 @@ def recover(conn: sqlite3.Connection) -> int:
         ]
         records = load_current(conn) if letter_ids else None
         for letter_id in letter_ids:
-            followups.handed_over(conn, letter_id, records)
+            _letter_handed_over(conn, letter_id, records)
+        for (kind,) in conn.execute("SELECT kind FROM followup WHERE state = 'sending'").fetchall():
+            _followup_handed_over(conn, FollowupKind(kind))
         followups.recovered(conn, records)
         confirmation.drop_every_code(conn)
     return len(rows)
