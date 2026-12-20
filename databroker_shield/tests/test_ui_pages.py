@@ -941,7 +941,7 @@ class PersonPageTest(unittest.TestCase):
         )
         self.assertIn("Frühere Backups enthalten die Daten weiterhin.", parsed.text)
         (label,) = form.by_tag("label")
-        self.assertEqual(label.text, " Ja, diese Person endgültig löschen *")
+        self.assertEqual(label.text, "Ja, diese Person endgültig löschen *")
         cancel, button = form.by_tag("button")
         self.assertEqual(cancel.text, "Abbrechen")
         self.assertEqual(
@@ -1501,6 +1501,19 @@ class LettersCardTest(unittest.TestCase):
             dialog.text,
         )
 
+    def test_the_approval_tick_says_the_person_agrees_beside_its_box(self) -> None:
+        """The owner confirms the person's consent; the text sits beside the box, not above."""
+        form = Parsed(person_page(review=READY, sending=True)).form("approve-all")
+        shapes = [".".join([e.tag, *(e.attrs.get("class") or "").split()]) for e in form.elements]
+        start = shapes.index("div.field.confirm")
+        label = form.elements[start + 1]
+
+        self.assertEqual(shapes[start + 1 : start + 5], ["label", "input", "span", "span.required"])
+        self.assertEqual(
+            label.text,
+            "Ja, die Person ist einverstanden, dass die App diese Anträge in ihrem Namen sendet *",
+        )
+
     def test_the_letters_card_says_whether_the_approval_continues(self) -> None:
         """Covers R16: on until the owner withdraws, then off until the next approval."""
         cases = {
@@ -1983,7 +1996,7 @@ class ResumeTest(unittest.TestCase):
             "Automatische Fortsetzung einschalten"
             "Erinnerungen, Einwände, ein erneutes Senden nach einer Unzustellbarkeitsmeldung"
             " und die nächsten Runden gehen dann wieder ohne neue Freigabe hinaus, solange der"
-            " Brief gleich bleibt. Ja, für diese Person wieder einschalten *"
+            " Brief gleich bleibt.Ja, für diese Person wieder einschalten *"
             "AbbrechenJetzt einschalten",
         )
         form = parsed.form("approve-all")
@@ -2766,6 +2779,19 @@ class StyleSheetTest(unittest.TestCase):
         for variant in (".button.secondary", ".button.danger"):
             with self.subTest(variant=variant):
                 self.assertEqual(rules[variant]["background-color"], "var(--card)")
+        # ha-formfield: a tick's text in body size beside its box, centred on it.
+        tick = rules[".field.confirm label"]
+        self.assertEqual(tick["display"], "flex")
+        self.assertEqual(tick["align-items"], "center")
+        self.assertEqual(tick["gap"], "8px")
+        self.assertEqual(tick["font-size"], "14px")
+        self.assertEqual(tick["color"], "var(--text)")
+        # A dialog's action stays greyed, as HA's disabled button, until its tick is set.
+        waiting = rules[
+            'form:has(input[type="checkbox"][required]:not(:checked)) .button:not(.secondary)'
+        ]
+        self.assertEqual(waiting["opacity"], "0.38")
+        self.assertEqual(waiting["pointer-events"], "none")
         # A filled text field: tinted fill, a bottom line, top corners rounded.
         field = rules['input[type="text"]']
         self.assertEqual(field["background-color"], "var(--field)")
@@ -2892,9 +2918,10 @@ class OutlineTest(unittest.TestCase):
                 "form",
                 "input",
                 "input",
-                "div.field",
+                "div.field.confirm",
                 "label",
                 "input",
+                "span",
                 "span.required",
                 "div.dialog-actions",
                 "button.button.secondary",

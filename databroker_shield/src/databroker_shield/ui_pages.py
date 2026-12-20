@@ -1281,9 +1281,9 @@ def _confirm_field(form: Form, label: str, refill: _Refill) -> Markup:
     )
     return _el(
         "div",
-        _el("label", confirm, " ", label, " ", _required_mark(), for_=field_id),
+        _el("label", confirm, _el("span", label, " ", _required_mark()), for_=field_id),
         _field_error(error_id, error),
-        class_="field",
+        class_="field confirm",
     )
 
 

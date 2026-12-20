@@ -155,7 +155,7 @@ class ConfigTest(unittest.TestCase):
         project = tomllib.loads(_read("pyproject.toml"))["project"]
 
         self.assertEqual(_scalar(self.config, "version"), f'"{project["version"]}"')
-        self.assertEqual(project["version"], "0.7.2")
+        self.assertEqual(project["version"], "0.7.3")
 
     def test_package_version_equals_the_project_and_app_version(self) -> None:
         project = tomllib.loads(_read("pyproject.toml"))["project"]

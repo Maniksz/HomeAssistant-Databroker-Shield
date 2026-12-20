@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.3
+
+Changed:
+
+- **The tick of a dialog says what it confirms and sits beside its box.** The approval tick now reads `Ja, die Person ist einverstanden, dass die App diese Anträge in ihrem Namen sendet`: the owner confirms the person's consent. Every dialog tick shows its text in body size, centred on the box, instead of the small field-label style above it.
+- **A dialog's action stays greyed until its tick is set**, as Home Assistant's disabled button. The panel runs without script, so the browser still refuses a click without the tick; the button now shows it beforehand.
+
 ## 0.7.2
 
 Fixed:

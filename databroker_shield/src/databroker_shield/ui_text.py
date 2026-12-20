@@ -387,7 +387,9 @@ APPROVE_COVERS = (
     " ein erneutes Senden nach einer Unzustellbarkeitsmeldung und die nächsten Runden,"
     " solange der Brief gleich bleibt."
 )
-APPROVE_CONFIRM = "Ja, diese Anträge im Namen der Person senden"
+APPROVE_CONFIRM = (
+    "Ja, die Person ist einverstanden, dass die App diese Anträge in ihrem Namen sendet"
+)
 APPROVE_NOW = "Jetzt freigeben"
 
 

@@ -765,6 +765,30 @@ legend {
   color: var(--muted);
 }
 
+/* ha-formfield: the tick's text in body size beside its box, centred on it. */
+.field.confirm label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  margin: 0;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 400;
+  color: var(--text);
+}
+
+.field.confirm input {
+  flex: none;
+}
+
+/* Without script the browser only refuses the click: show the action greyed,
+   as HA's disabled button, until the dialog's required tick is set. */
+form:has(input[type="checkbox"][required]:not(:checked)) .button:not(.secondary) {
+  opacity: 0.38;
+  pointer-events: none;
+}
+
 fieldset.field label {
   display: inline-flex;
   align-items: center;
