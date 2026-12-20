@@ -1111,7 +1111,13 @@ class CodeItemTest(unittest.TestCase):
 
         self.assertEqual(
             self.code_forms(parsed),
-            [("request-code", "11"), ("confirm-code", "11"), ("request-code", "14")],
+            [("confirm-code", "11"), ("request-code", "11"), ("request-code", "14")],
+        )
+        # The code step is one row under the address: field, confirm, ask again.
+        self.assertEqual(
+            self.item(parsed, "erika@example.org"),
+            "erika@example.orgMail-Adresseaktuellunbestätigt – noch nicht geschützt"
+            "Als veraltet markierenLöschenCode aus der MailBestätigenNeuen Code senden",
         )
         again = parsed.form("request-code", identity="11")
         self.assertEqual(again.by_tag("button")[0].text, "Neuen Code senden")
@@ -1131,7 +1137,7 @@ class CodeItemTest(unittest.TestCase):
             },
         )
         (label,) = form.by_tag("label", **{"for": "code-11"})
-        self.assertEqual(label.text, "Code aus der Mail *")
+        self.assertEqual(label.text, "Code aus der Mail")
         (button,) = form.by_tag("button")
         self.assertEqual((button.attrs, button.text), ({"class": "button"}, "Bestätigen"))
 

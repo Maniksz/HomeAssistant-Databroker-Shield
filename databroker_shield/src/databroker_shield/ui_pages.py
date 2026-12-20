@@ -679,7 +679,7 @@ def _identity_item(view: PersonView, identity: StoredIdentity) -> Markup:
         ),
         _el(
             "div",
-            _request_code_form(view, identity, code) if offer_code else None,
+            _request_code_form(view, identity, code) if offer_code and code is None else None,
             _form(
                 Form.SET_IDENTITY_STATUS,
                 view.tokens,
@@ -697,7 +697,7 @@ def _identity_item(view: PersonView, identity: StoredIdentity) -> Markup:
             ),
             class_="actions",
         ),
-        _code_entry(view, identity) if code is CodeState.SENT else None,
+        _code_entry(view, identity, code) if code is CodeState.SENT else None,
         class_="item identity",
     )
 
@@ -718,8 +718,11 @@ def _request_code_form(
     )
 
 
-def _code_entry(view: PersonView, identity: StoredIdentity) -> Markup:
-    """The field for the mailed code; it never shows a posted value, so no code is echoed."""
+def _code_entry(view: PersonView, identity: StoredIdentity, code: CodeState) -> Markup:
+    """The code step in one row: the field, its confirm, and asking for a new code.
+
+    The field never shows a posted value, so no code is echoed.
+    """
     field_id = f"code-{identity.id}"
     error = _refill_for(view.refill, Form.CONFIRM_CODE, identity=str(identity.id)).errors.get(
         Field.CODE
@@ -727,7 +730,8 @@ def _code_entry(view: PersonView, identity: StoredIdentity) -> Markup:
     error_id = f"{field_id}-error"
     field = _el(
         "div",
-        _label(field_id, ui_text.CODE_LABEL),
+        # The form's only field: a required mark would tell nothing.
+        _el("label", ui_text.CODE_LABEL, for_=field_id),
         _el(
             "input",
             id=field_id,
@@ -751,7 +755,7 @@ def _code_entry(view: PersonView, identity: StoredIdentity) -> Markup:
         person=view.person.id,
         identity=identity.id,
     )
-    return _el("div", form, class_="code-entry")
+    return _el("div", form, _request_code_form(view, identity, code), class_="code-entry")
 
 
 def _value_text(value: IdentityValue) -> str:

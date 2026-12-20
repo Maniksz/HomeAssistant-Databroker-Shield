@@ -360,9 +360,15 @@ h2 {
   margin: 0;
 }
 
-/* The code entry takes a row of its own under the address it confirms. */
+/* The code step takes a row of its own under the address it confirms:
+   field, confirm and asking again, side by side. */
 .code-entry {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 0 8px;
   flex: 1 1 100%;
+  padding-bottom: 8px;
 }
 
 .code-entry form {
@@ -372,14 +378,20 @@ h2 {
   gap: 0 8px;
 }
 
+/* Six digits: the field is as wide as they need, the digits evenly spaced. */
 .code-entry .field {
-  flex: 1 1 160px;
-  max-width: 240px;
-  margin: 0 0 8px;
+  width: 152px;
+  margin: 0;
 }
 
-/* Centres the button on the field: label line, its gap, half the height difference. */
-.code-entry .form-actions {
+.code-entry input[type="text"] {
+  letter-spacing: 0.2em;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Centres the buttons on the field: label line, its gap, half the height difference. */
+.code-entry .form-actions,
+.code-entry > form:last-child {
   margin-top: 24px;
 }
 
@@ -792,6 +804,25 @@ input:focus-visible,
 .button:focus-visible {
   outline: 2px solid var(--primary);
   outline-offset: 2px;
+}
+
+/* A filled text field shows focus as HA does: its bottom line turns primary and thick. */
+input[type="text"]:focus-visible {
+  outline: none;
+  border-bottom: 2px solid var(--primary);
+}
+
+.field:focus-within label {
+  color: var(--link);
+}
+
+/* A refused value keeps its error line while the field has focus. */
+input[type="text"][aria-invalid="true"]:focus-visible {
+  border-bottom-color: var(--error);
+}
+
+.field:has(input[aria-invalid="true"]):focus-within label {
+  color: var(--error);
 }
 
 .notice,
