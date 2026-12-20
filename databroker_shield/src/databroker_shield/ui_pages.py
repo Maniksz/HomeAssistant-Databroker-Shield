@@ -689,6 +689,10 @@ def _letters_section(view: PersonView) -> Markup | None:
     )
 
 
+FOLD_SHOWN = 25
+"""Letters a fold lists before it folds the rest, so a fold of hundreds stays short."""
+
+
 def _outcome_groups(view: PersonView) -> Node:
     """The sent letters folded by what they need; the first fold is open (R18)."""
     grouped: dict[OutcomeGroup, list[LetterOutcome]] = {group: [] for group in OutcomeGroup}
@@ -698,20 +702,36 @@ def _outcome_groups(view: PersonView) -> Node:
         _el(
             "details",
             _el("summary", ui_text.outcome_group(group, len(letters))),
-            _el(
-                "ul",
-                (
-                    _outcome_item(letter, view.now)
-                    for letter in sorted(letters, key=lambda one: (one.deadline_at, one.broker))
-                ),
-                class_="list",
-            ),
+            _outcome_list(sorted(letters, key=_order(group)), view.now),
             class_="outcomes",
             open=group is OutcomeGroup.NEEDS_STEP,
         )
         for group, letters in grouped.items()
         if letters
     )
+
+
+def _order(group: OutcomeGroup) -> Callable[[LetterOutcome], tuple[object, ...]]:
+    """By deadline; while waiting, letters with news before the plain ones."""
+    if group is OutcomeGroup.WAITING:
+        return lambda one: (one.state is OutcomeState.WAITING, one.deadline_at, one.broker)
+    return lambda one: (one.deadline_at, one.broker)
+
+
+def _outcome_list(letters: Sequence[LetterOutcome], now: datetime) -> Node:
+    """The first ``FOLD_SHOWN`` letters, then the rest under a closed fold of its own."""
+    shown, rest = letters[:FOLD_SHOWN], letters[FOLD_SHOWN:]
+    more = (
+        _el(
+            "details",
+            _el("summary", ui_text.more_letters(len(rest))),
+            _el("ul", (_outcome_item(letter, now) for letter in rest), class_="list"),
+            class_="more-letters",
+        )
+        if rest
+        else None
+    )
+    return (_el("ul", (_outcome_item(letter, now) for letter in shown), class_="list"), more)
 
 
 def _group(letter: LetterOutcome, now: datetime) -> OutcomeGroup:
@@ -740,7 +760,10 @@ def _outcome_item(letter: LetterOutcome, now: datetime) -> Markup:
             _el("span", letter.broker, class_="value"),
             _el(
                 "span",
-                _el("span", words.label, class_=_BADGE_CLASSES[words.badge]),
+                # Plain waiting needs no badge: the fold says it already.
+                None
+                if letter.state is OutcomeState.WAITING
+                else _el("span", words.label, class_=_BADGE_CLASSES[words.badge]),
                 None if delivery is None else _el("span", delivery, class_="badge warn"),
                 _el("span", ui_text.OVERDUE, class_="badge warn")
                 if _overdue(letter, now)

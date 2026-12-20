@@ -1870,7 +1870,61 @@ class OutcomesTest(unittest.TestCase):
 
         acme, beta = outcome_rows(parsed)
         self.assertNotIn("kam vielleicht an", acme.text)
-        self.assertIn("wartetkam vielleicht an", beta.text)
+        self.assertEqual(badge_of(parsed, beta), ("kam vielleicht an", "badge warn"))
+        self.assertNotIn("wartet", beta.text)
+
+    def test_a_plain_waiting_letter_shows_no_badge_beside_its_group(self) -> None:
+        """The fold already says "Wartet"; a badge there would repeat it on every row."""
+        letters = (
+            sent(broker="Plain", deadline_at=datetime(2027, 1, 15, 9, tzinfo=UTC)),
+            sent(broker="Receipt", state=OutcomeState.RECEIPT),
+        )
+        parsed = Parsed(person_page(outcomes=letters))
+
+        receipt, plain = outcome_rows(parsed)
+        self.assertEqual(plain.text, "PlainFrist bis 15.01.2027Erinnerung am 16.01.2027")
+        start = parsed.elements.index(plain)
+        self.assertFalse(
+            any("badge" in e.attrs.get("class", "") for e in parsed.elements[start + 1 : start + 6])
+        )
+        self.assertEqual(badge_of(parsed, receipt), ("Eingang bestätigt", "badge"))
+
+    def test_waiting_letters_with_news_come_before_the_plain_ones(self) -> None:
+        letters = (
+            sent(broker="Early plain", deadline_at=AT + timedelta(days=5)),
+            sent(
+                broker="Late receipt",
+                state=OutcomeState.RECEIPT,
+                deadline_at=AT + timedelta(days=30),
+            ),
+            sent(
+                broker="Answered", state=OutcomeState.ANSWERED, deadline_at=AT + timedelta(days=20)
+            ),
+            sent(broker="Later plain", deadline_at=AT + timedelta(days=9)),
+        )
+        parsed = Parsed(person_page(outcomes=letters))
+
+        self.assertEqual(
+            groups(parsed),
+            [("Wartet (4)", False, ["Answered", "Late receipt", "Early plain", "Later plain"])],
+        )
+
+    def test_a_long_fold_shows_25_letters_and_folds_the_rest(self) -> None:
+        letters = tuple(
+            sent(broker=f"Broker {chr(65 + n // 26)}{chr(65 + n % 26)}") for n in range(30)
+        )
+        parsed = Parsed(person_page(outcomes=letters))
+
+        (more,) = parsed.by_class("more-letters")
+        self.assertEqual(more.tag, "details")
+        self.assertNotIn("open", more.attrs)
+        start = parsed.elements.index(more)
+        self.assertEqual(parsed.elements[start + 1].text, "Weitere 5 anzeigen")
+        rows = outcome_rows(parsed)
+        self.assertEqual(len(rows), 30)
+        self.assertEqual([row in rows[25:] for row in rows].count(True), 5)
+        self.assertTrue(all(row.text in more.text for row in rows[25:]))
+        self.assertFalse(any(row.text in more.text for row in rows[:25]))
 
     def test_open_letters_come_first_by_deadline_then_waiting_then_closed(self) -> None:
         """An overdue reminded letter is listed before a waiting one; closed ones are counted."""

@@ -491,6 +491,10 @@ def outcome_group(group: OutcomeGroup, count: int) -> str:
     return f"{OUTCOME_GROUPS[group]} ({count})"
 
 
+def more_letters(count: int) -> str:
+    return f"Weitere {count} anzeigen"
+
+
 ROUND_WAITING = "wartet auf Freigabe"
 ROUND_WAITING_TEXT = (
     "Der Brief oder eine Adresse hat sich geändert;"

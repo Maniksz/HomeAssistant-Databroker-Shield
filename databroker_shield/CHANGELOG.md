@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.7
+
+Changed:
+
+- **Shorter, clearer letter lists on the person's page.** A plain waiting letter shows no `wartet` badge, since its fold already says so; within `Wartet`, letters with news (`Eingang bestätigt`, `geantwortet`, `verlängert`) come first. A fold shows its first 25 letters and folds the rest under `Weitere <n> anzeigen`, so hundreds of letters no longer make the page endless. Rows are 56px high, as other lists in the panel.
+
 ## 0.7.6
 
 Fixed:

@@ -651,7 +651,25 @@ details.outcomes > .list {
 
 /* A sent letter: the broker, then its outcome, deadline and next step in one line. */
 .outcome {
-  min-height: 64px;
+  min-height: 56px;
+}
+
+/* The rest of a long fold, folded once more under the first letters. */
+details.more-letters {
+  border-top: 1px solid var(--border);
+}
+
+details.more-letters > summary {
+  min-height: 48px;
+  padding: 0 16px;
+  line-height: 48px;
+  font-weight: 500;
+  cursor: pointer;
+  color: var(--link);
+}
+
+details.more-letters > .list {
+  margin: 0;
 }
 
 .continuation + .hint,

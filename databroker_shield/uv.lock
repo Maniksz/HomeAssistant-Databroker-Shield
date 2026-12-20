@@ -74,7 +74,7 @@ wheels = [
 
 [[package]]
 name = "databroker-shield"
-version = "0.7.6"
+version = "0.7.7"
 source = { editable = "." }
 
 [package.dev-dependencies]
