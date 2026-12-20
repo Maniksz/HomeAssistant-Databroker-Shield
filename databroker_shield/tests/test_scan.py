@@ -1434,11 +1434,10 @@ class ReplyLedgerTest(ScanTestCase):
         self.assertEqual(self.outcome(letter_id), "receipt")
         self.assertEqual([row[3] for row in self.replies()], ["receipt", "bounce_other"])
 
-    def test_a_demand_in_automated_or_bulk_mail_is_only_an_answer(self) -> None:
-        """Covers R14: nothing answers automated or bulk mail, so its demand gets no rebuttal."""
+    def test_a_demand_in_bulk_mail_is_only_an_answer(self) -> None:
+        """Covers R14: nothing answers bulk mail, so its demand gets no rebuttal."""
         for number, automated in enumerate(
             (
-                "Auto-Submitted: auto-generated",
                 "List-Unsubscribe: <mailto:leave@helpdesk.example>",
                 "Precedence: list",
             ),
@@ -1471,23 +1470,37 @@ class ReplyLedgerTest(ScanTestCase):
         self.scan(self.serve(_gmail([human], [])))
         self.assertEqual(self.outcome(letter_id), "demand")
 
-    def test_an_auto_reply_that_sends_the_request_to_a_form_is_a_demand(self) -> None:
-        """A broker's auto-reply refusing mail requests gets the one rebuttal; once per letter
-        is the loop guard, so answering it cannot start a mail loop."""
-        letter_id = self.letter()
-        auto = _mail(
-            161,
-            "From: privacy@broker.example",
-            f"In-Reply-To: {OWN_ID}",
-            "Auto-Submitted: auto-replied",
-            text="Thank you for your email. We do not accept privacy requests received via"
-            " email. Please submit your request via this form (https://forms.example.org/r/a).",
-        )
+    def test_a_machine_reply_that_sends_the_request_to_a_form_is_a_demand(self) -> None:
+        """A broker's automatic answer refusing mail requests gets the one rebuttal; once per
+        letter is the loop guard, so answering it cannot start a mail loop. Outlook and
+        Exchange mark such answers auto-generated, others auto-replied."""
+        for number, (header, name) in enumerate(
+            (
+                ("Auto-Submitted: auto-replied", "Machine Alpha"),
+                ("Auto-Submitted: auto-generated", "Machine Beta"),
+            ),
+            start=1,
+        ):
+            with self.subTest(header):
+                message_id = f"<machine{number}@mail.example.org>"
+                letter_id = self.letter(
+                    person_id=people.add_person(self.conn, name, now=NOW),
+                    reference=f"MACHINEAA{'BC'[number - 1]}",
+                    message_id=message_id,
+                )
+                auto = _mail(
+                    160 + number,
+                    "From: privacy@broker.example",
+                    f"In-Reply-To: {message_id}",
+                    header,
+                    text="Thank you for your email. We do not accept privacy requests received"
+                    " via email. Please submit your request via this form"
+                    " (https://forms.example.org/r/a).",
+                )
 
-        self.scan(self.serve(_gmail([auto], [])))
+                self.scan(self.serve(_gmail([auto], [])))
 
-        self.assertEqual(self.outcome(letter_id), "demand")
-        self.assertEqual([row[3] for row in self.replies()], ["demand"])
+                self.assertEqual(self.outcome(letter_id), "demand")
 
     def test_a_deletion_then_an_automatic_receipt_stays_deleted(self) -> None:
         letter_id = self.letter()

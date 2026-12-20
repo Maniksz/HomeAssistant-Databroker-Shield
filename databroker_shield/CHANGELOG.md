@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.6
+
+Fixed:
+
+- **Outlook and Exchange auto-answers that send the request to a form get the rebuttal too.** They mark the mail `Auto-Submitted: auto-generated`, not `auto-replied`, so 0.7.5 still capped their demand to an answer. Now only bulk mail (`List-Unsubscribe`, `Precedence: bulk` or `list`) is capped. The same automatic answer to the rebuttal queues nothing, because each follow-up goes out at most once per letter.
+
 ## 0.7.5
 
 Fixed:

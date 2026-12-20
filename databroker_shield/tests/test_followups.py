@@ -390,10 +390,32 @@ class FlowTest(SenderTestCase):
         self.assertEqual(self.followups(), [("rebuttal", "sent")])
         self.assertEqual(self.totals(), {"letters_sent": 3, "answered": 1, "refused": 1})
 
-    def test_a_demand_only_in_automated_mail_queues_no_rebuttal(self) -> None:
+    def test_an_automatic_form_demand_queues_one_rebuttal_and_its_echo_nothing(self) -> None:
+        """A broker system's automatic "use our form" gets the one rebuttal; the same
+        automatic answer to the rebuttal queues nothing, so no loop starts."""
+        demand_at = LETTERS_SENT + timedelta(days=1)
+        self.reply(
+            demand_at,
+            "Auto-Submitted: auto-generated",
+            text="Please use our web form to submit your request.",
+        )
+
+        self.assertEqual(self.cycle(demand_at + timedelta(hours=1)), 1)
+        self.send(demand_at + timedelta(hours=2))
+        self.reply(
+            demand_at + timedelta(hours=2, minutes=5),
+            "Auto-Submitted: auto-generated",
+            text="Please use our web form to submit your request.",
+        )
+        self.assertEqual(self.cycle(demand_at + timedelta(hours=3)), 0)
+
+        self.assertEqual(self.outcome(), "rebutted")
+        self.assertEqual(self.followups(), [("rebuttal", "sent")])
+
+    def test_a_demand_only_in_bulk_mail_queues_no_rebuttal(self) -> None:
         self.reply(
             LETTERS_SENT + timedelta(days=1),
-            "Auto-Submitted: auto-generated",
+            "List-Unsubscribe: <mailto:leave@broker.example>",
             text="Please use our web form to submit your request.",
         )
 
