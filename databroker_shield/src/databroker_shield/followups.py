@@ -35,19 +35,20 @@ from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timedelta
 
 from databroker_shield import contacts, letters, metrics, outcomes
-from databroker_shield.deadlines import GRACE, NO_RESULT_AFTER, REBUTTAL_FLOOR
+from databroker_shield.deadlines import no_result_due, reminder_due
 from databroker_shield.letters import RandomBytes
 from databroker_shield.metrics import Counter
 from databroker_shield.outcomes import FINAL, Standing
 from databroker_shield.people import Person
 from databroker_shield.requests import (
+    HANDED_OVER,
     FollowupKind,
     FollowupState,
-    LetterState,
     OutcomeState,
     ReplyClass,
+    sql_list,
 )
-from databroker_shield.store import load_current, transaction, utc_iso
+from databroker_shield.store import load_current, parse_utc, transaction, utc_iso
 from databroker_shield.sync import StoredRecord
 from databroker_shield.upstream import RecordKey, RecordKind
 
@@ -121,18 +122,19 @@ def _steps(letter: OpenLetter, at: datetime) -> list[Step]:
     if _refused(letter, at):
         return [Conclude(letter_id=letter.id, state=_S.REFUSED)]
     tried = _reminded(letter)
-    if tried is not None and at >= tried + NO_RESULT_AFTER:
+    if tried is not None and at >= no_result_due(tried):
         return [Conclude(letter_id=letter.id, state=_S.NO_RESULT)]
     rows = letter.followups
     if standing.state is _S.DEMAND and _K.REBUTTAL not in rows:
         return [Queue(letter_id=letter.id, kind=_K.REBUTTAL)]
     if standing.state is _S.BOUNCED:
         bounced = letter.bounced_at
-        if _K.RESEND not in rows and bounced is not None and at >= bounced + REPEAT_AFTER:
+        if _K.RESEND not in rows and bounced is not None and at >= resend_due(bounced):
             return [Queue(letter_id=letter.id, kind=_K.RESEND)]
         return []
     pending = any(row.state in _PENDING for row in rows.values())
-    if _K.REMINDER not in rows and not pending and at >= _reminder_at(standing):
+    due_at = reminder_due(standing.deadline_at, standing.rebutted_at)
+    if _K.REMINDER not in rows and not pending and at >= due_at:
         return [Queue(letter_id=letter.id, kind=_K.REMINDER)]
     return []
 
@@ -159,12 +161,9 @@ def _reminded(letter: OpenLetter) -> datetime | None:
     return None
 
 
-def _reminder_at(standing: Standing) -> datetime:
-    """One grace day past the deadline in force, and at least 14 days after a rebuttal."""
-    at = standing.deadline_at + GRACE
-    if standing.rebutted_at is not None:
-        at = max(at, standing.rebutted_at + REBUTTAL_FLOOR)
-    return at
+def resend_due(bounced_at: datetime) -> datetime:
+    """When the resend of an original that bounced at ``bounced_at`` is due."""
+    return bounced_at + REPEAT_AFTER
 
 
 def settle(standing: Standing, state: OutcomeState) -> Standing:
@@ -181,10 +180,14 @@ def still_due(kind: FollowupKind, state: OutcomeState) -> bool:
 
 # The shell: outcome rows ------------------------------------------------------
 
-_HANDED_OVER = f"('{LetterState.SENT.value}', '{LetterState.UNKNOWN.value}')"
-_FINAL = ", ".join(f"'{state.value}'" for state in sorted(FINAL))
-FOLLOWUP_OUT = "('sending', 'sent', 'unknown')"
+_HANDED_OVER = sql_list(HANDED_OVER)
+_FINAL = sql_list(FINAL)
+FOLLOWUP_OUT = sql_list({FollowupState.SENDING, FollowupState.SENT, FollowupState.UNKNOWN})
 """Follow-up states that may have reached the broker."""
+ORIGINAL_BOUNCE = f"class = '{ReplyClass.BOUNCE_OTHER.value}' AND followup_id IS NULL"
+"""SQL condition on ``reply``: a bounce of the original that may pass; the first times a resend."""
+_PAUSED = "continue_approval = 0"
+"""SQL condition on ``person``: the owner withdrew the approval (R16)."""
 _COUNTED = ", ".join(f"{counter.flag}" for counter in Counter)
 _UPDATE_COUNTED = ", ".join(f"{counter.flag} = ?" for counter in Counter)
 
@@ -224,15 +227,11 @@ def _standing(stored: Sequence) -> Standing:
         state=OutcomeState(state),
         deadline_at=datetime.fromisoformat(deadline_at),
         extended=bool(extended),
-        rebutted_at=_time(rebutted_at),
-        reminded_at=_time(reminded_at),
+        rebutted_at=parse_utc(rebutted_at),
+        reminded_at=parse_utc(reminded_at),
         resent=bool(resent),
         counted=frozenset(counter for counter, flag in zip(Counter, flags, strict=True) if flag),
     )
-
-
-def _time(value: str | None) -> datetime | None:
-    return None if value is None else datetime.fromisoformat(value)
 
 
 def save_standing(
@@ -302,7 +301,7 @@ def handed_over(
         )
     earlier = "SELECT id FROM letter WHERE person_id = ? AND broker_key = ? AND id <> ?"
     conn.execute(
-        f"UPDATE outcome SET state = ? WHERE letter_id IN ({earlier}) AND state NOT IN ({_FINAL})",
+        f"UPDATE outcome SET state = ? WHERE letter_id IN ({earlier}) AND state NOT IN {_FINAL}",
         (_S.CLOSED.value, person_id, broker_key, letter_id),
     )
     conn.execute(
@@ -379,10 +378,15 @@ def paused_letters(conn: sqlite3.Connection) -> frozenset[int]:
     return frozenset(
         letter_id
         for (letter_id,) in conn.execute(
-            "SELECT l.id FROM letter l JOIN person p ON p.id = l.person_id"
-            " WHERE p.continue_approval = 0"
+            f"SELECT l.id FROM letter l JOIN person p ON p.id = l.person_id WHERE p.{_PAUSED}"
         )
     )
+
+
+def person_paused(conn: sqlite3.Connection, person_id: int) -> bool:
+    """Whether the person's owner withdrew the approval, so their letters get no follow-up (R16)."""
+    found = conn.execute(f"SELECT 1 FROM person WHERE id = ? AND {_PAUSED}", (person_id,))
+    return found.fetchone() is not None
 
 
 def _open_letters(conn: sqlite3.Connection) -> tuple[list[OpenLetter], dict[int, str]]:
@@ -392,7 +396,7 @@ def _open_letters(conn: sqlite3.Connection) -> tuple[list[OpenLetter], dict[int,
         " EXISTS (SELECT 1 FROM followup f WHERE f.letter_id = o.letter_id"
         f" AND f.kind = '{_K.RESEND.value}' AND f.state IN {FOLLOWUP_OUT})"
         " FROM letter l JOIN outcome o ON o.letter_id = l.id"
-        f" WHERE l.state IN {_HANDED_OVER} AND o.state NOT IN ({_FINAL}) ORDER BY l.id"
+        f" WHERE l.state IN {_HANDED_OVER} AND o.state NOT IN {_FINAL} ORDER BY l.id"
     ).fetchall()
     rows_by_letter: dict[int, dict[FollowupKind, Followup]] = {}
     for letter_id, kind, state, created_at in conn.execute(
@@ -403,9 +407,8 @@ def _open_letters(conn: sqlite3.Connection) -> tuple[list[OpenLetter], dict[int,
         )
     bounced = dict(
         conn.execute(
-            "SELECT letter_id, min(received_at) FROM reply WHERE class = ?"
-            " AND followup_id IS NULL GROUP BY letter_id",
-            (ReplyClass.BOUNCE_OTHER.value,),
+            f"SELECT letter_id, min(received_at) FROM reply WHERE {ORIGINAL_BOUNCE}"
+            " GROUP BY letter_id"
         )
     )
     demanded = dict(
@@ -419,8 +422,8 @@ def _open_letters(conn: sqlite3.Connection) -> tuple[list[OpenLetter], dict[int,
             id=letter_id,
             standing=_standing(stored),
             followups=rows_by_letter.get(letter_id, {}),
-            bounced_at=_time(bounced.get(letter_id)),
-            demanded_at=_time(demanded.get(letter_id)),
+            bounced_at=parse_utc(bounced.get(letter_id)),
+            demanded_at=parse_utc(demanded.get(letter_id)),
         )
         for letter_id, _, *stored in rows
     ]

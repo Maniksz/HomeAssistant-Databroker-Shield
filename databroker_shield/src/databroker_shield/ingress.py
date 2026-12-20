@@ -32,7 +32,15 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import BinaryIO, TextIO
 
-from databroker_shield import approval, confirmation, ha_store, people, requests, ui_pages
+from databroker_shield import (
+    approval,
+    confirmation,
+    followups,
+    ha_store,
+    people,
+    requests,
+    ui_pages,
+)
 from databroker_shield.applicability import active_fields
 from databroker_shield.approval import Approval, Requeued
 from databroker_shield.confirmation import CodeRefused, Entry, Refusal
@@ -46,10 +54,16 @@ from databroker_shield.mailbox_check import (
     NotConfigured,
 )
 from databroker_shield.people import HaUser
-from databroker_shield.requests import LetterState, NothingToDraft, OutcomeState, ReplyClass
+from databroker_shield.requests import (
+    HANDED_OVER,
+    LetterState,
+    NothingToDraft,
+    OutcomeState,
+    sql_list,
+)
 from databroker_shield.settings import MailboxSettings, SmtpSettings
 from databroker_shield.smtp_client import LoginOutcome
-from databroker_shield.store import load_current
+from databroker_shield.store import load_current, parse_utc
 from databroker_shield.sync import StoredRecord
 from databroker_shield.ui_forms import (
     MAX_BODY_BYTES,
@@ -597,7 +611,7 @@ def _form_page(
             blocked=panel.login_refused.is_set(),
             codes=confirmation.live_codes(conn, user, person_id, now=now),
             outcomes=_letter_outcomes(conn, person_id, records),
-            waiting_rounds=_waiting_rounds(conn, person_id),
+            waiting_rounds=approval.waiting_rounds(conn, person_id),
             now=now,
             refill=refill,
             banner=banner,
@@ -611,8 +625,7 @@ def _letter_outcomes(
 ) -> tuple[LetterOutcome, ...]:
     """The person's letters still handed over, sent or unknown, that have an outcome.
 
-    The bounce time is the first bounce of the original that may pass, as
-    ``followups`` times the resend from it.
+    The bounce time is the first bounce of the original that may pass.
     """
     names = {
         key: fields["name"] for key, fields in active_fields(records, RecordKind.BROKER).items()
@@ -620,15 +633,10 @@ def _letter_outcomes(
     rows = conn.execute(
         "SELECT l.broker_key, l.state, o.state, o.deadline_at, o.rebutted_at, o.reminded_at,"
         " (SELECT min(r.received_at) FROM reply r WHERE r.letter_id = l.id"
-        "  AND r.class = ? AND r.followup_id IS NULL)"
+        f"  AND {followups.ORIGINAL_BOUNCE})"
         " FROM letter l JOIN outcome o ON o.letter_id = l.id"
-        " WHERE l.person_id = ? AND l.state IN (?, ?) ORDER BY l.id",
-        (
-            ReplyClass.BOUNCE_OTHER.value,
-            person_id,
-            LetterState.SENT.value,
-            LetterState.UNKNOWN.value,
-        ),
+        f" WHERE l.person_id = ? AND l.state IN {sql_list(HANDED_OVER)} ORDER BY l.id",
+        (person_id,),
     )
     return tuple(
         LetterOutcome(
@@ -636,26 +644,12 @@ def _letter_outcomes(
             delivery=LetterState(delivery),
             state=OutcomeState(state),
             deadline_at=datetime.fromisoformat(deadline_at),
-            rebutted_at=_instant(rebutted_at),
-            reminded_at=_instant(reminded_at),
-            bounced_at=_instant(bounced_at),
+            rebutted_at=parse_utc(rebutted_at),
+            reminded_at=parse_utc(reminded_at),
+            bounced_at=parse_utc(bounced_at),
         )
         for broker_key, delivery, state, deadline_at, rebutted_at, reminded_at, bounced_at in rows
     )
-
-
-def _instant(stored: str | None) -> datetime | None:
-    return None if stored is None else datetime.fromisoformat(stored)
-
-
-def _waiting_rounds(conn: sqlite3.Connection, person_id: int) -> int:
-    """The person's later rounds waiting for approval, as ``attention_counts`` counts them."""
-    (count,) = conn.execute(
-        "SELECT count(DISTINCT round) FROM request"
-        " WHERE person_id = ? AND status = 'draft' AND round > 1",
-        (person_id,),
-    ).fetchone()
-    return count
 
 
 def _failure(error: Exception, err: TextIO) -> Answer:

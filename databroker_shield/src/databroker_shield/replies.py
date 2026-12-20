@@ -62,7 +62,7 @@ def classify(reply: Reply, *, templates: tuple[str, ...]) -> ReplyClass | None:
     """
     if reply.dsn is not None:
         return _bounce(reply.dsn)
-    if _token(reply.auto_submitted or "") == "auto-replied":
+    if header_token(reply.auto_submitted or "") == "auto-replied":
         return ReplyClass.RECEIPT
     sentences = _sentences(reply.text, templates)
     for family in _FAMILIES:
@@ -73,7 +73,7 @@ def classify(reply: Reply, *, templates: tuple[str, ...]) -> ReplyClass | None:
 
 def _bounce(dsn: Dsn) -> ReplyClass | None:
     status = _STATUS.match(dsn.status)
-    if _token(dsn.action) != "failed" or status is None:
+    if header_token(dsn.action) != "failed" or status is None:
         return None
     return ReplyClass.BOUNCE_GONE if int(status["subject"]) == 1 else ReplyClass.BOUNCE_OTHER
 
@@ -81,7 +81,7 @@ def _bounce(dsn: Dsn) -> ReplyClass | None:
 _STATUS = re.compile(r"\s*5\.(?P<subject>\d{1,3})\.\d{1,3}\b")
 
 
-def _token(value: str) -> str:
+def header_token(value: str) -> str:
     """The first token of a header value, before any ``;`` parameter, lowercased."""
     return value.partition(";")[0].strip().lower()
 

@@ -700,6 +700,14 @@ class ContinueRoundsTest(ApprovalTestCase):
         ).fetchall()
         self.assertEqual(owner_approved, [(0,)])
 
+    def test_waiting_rounds_count_each_later_round_once(self) -> None:
+        """R15: two brokers in round 2 are one waiting round, as the attention count has it."""
+        for broker in self.brokers(2):
+            self.next_round(broker)
+
+        self.assertEqual(approval.waiting_rounds(self.conn, self.erika), 1)
+        self.assertEqual(approval.waiting_rounds(self.conn, self.max), 0)
+
     def test_continuing_twice_changes_nothing(self) -> None:
         draft = self.next_round(self.brokers(1)[0])
         self.continue_rounds()

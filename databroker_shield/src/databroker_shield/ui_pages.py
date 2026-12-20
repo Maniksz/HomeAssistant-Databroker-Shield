@@ -14,12 +14,12 @@ from datetime import datetime
 
 from databroker_shield import region_names, ui_text
 from databroker_shield.approval import AttentionLetter, LawLetter, Review
-from databroker_shield.deadlines import GRACE, NO_RESULT_AFTER, REBUTTAL_FLOOR
-from databroker_shield.followups import REPEAT_AFTER
+from databroker_shield.deadlines import no_result_due, reminder_due
+from databroker_shield.followups import resend_due
 from databroker_shield.ha_state import SendingWord, sending_word
 from databroker_shield.mailbox_check import COOLDOWN, LastCheck, Ok
 from databroker_shield.metrics import NOTHING, SPECS, Counter, Gauge, Metric, Readings
-from databroker_shield.outcomes import FINAL
+from databroker_shield.outcomes import FINAL, overdue_from
 from databroker_shield.people import (
     Email,
     HaUser,
@@ -55,8 +55,8 @@ class OverviewView:
     """The user's own persons, in the order shown."""
     mailbox_ready: bool
     """Whether the app started with a work mailbox; without one the page points to it."""
-    metrics: Readings | None
-    """The app-wide numbers, as the sensors show them (R21); None while the database is busy."""
+    metrics: Readings
+    """The app-wide numbers, as the sensors show them (R21)."""
     refill: FormErrors | None = None
     """The add-person form as posted, with its errors; empty errors only refill the values."""
     banner: Banner | None = None
@@ -271,7 +271,7 @@ def overview_page(view: OverviewView) -> bytes:
             ),
             class_="card",
         ),
-        None if view.metrics is None else _statistics_section(view.metrics),
+        _statistics_section(view.metrics),
         tab="./",
     )
 
@@ -720,7 +720,8 @@ def _group(letter: LetterOutcome, now: datetime) -> OutcomeGroup:
 
 def _overdue(letter: LetterOutcome, now: datetime) -> bool:
     """Past the deadline and its grace day and not final, as the overdue sensor counts it."""
-    return letter.state not in FINAL and letter.deadline_at + GRACE <= now
+    since = overdue_from(letter.state, letter.deadline_at)
+    return since is not None and since <= now
 
 
 def _outcome_item(letter: LetterOutcome, now: datetime) -> Markup:
@@ -758,17 +759,14 @@ _BADGE_CLASSES: Mapping[Badge, str] = {
 
 
 def _step_at(letter: LetterOutcome, step: NextStep) -> datetime | None:
-    """When a dated step is due, by the follow-up rules (``followups.due``)."""
+    """When a dated step is due."""
     match step:
         case NextStep.REMINDER:
-            at = letter.deadline_at + GRACE
-            if letter.rebutted_at is not None:
-                at = max(at, letter.rebutted_at + REBUTTAL_FLOOR)
-            return at
+            return reminder_due(letter.deadline_at, letter.rebutted_at)
         case NextStep.NO_RESULT if letter.reminded_at is not None:
-            return letter.reminded_at + NO_RESULT_AFTER
+            return no_result_due(letter.reminded_at)
         case NextStep.RESEND if letter.bounced_at is not None:
-            return letter.bounced_at + REPEAT_AFTER
+            return resend_due(letter.bounced_at)
         case _:
             return None
 

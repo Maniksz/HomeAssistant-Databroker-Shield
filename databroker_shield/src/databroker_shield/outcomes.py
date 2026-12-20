@@ -139,6 +139,11 @@ def terms(laws: Iterable[LawPart], start: datetime) -> Terms:
     return Terms(deadline=plain.deadline, extended=moved or plain.deadline)
 
 
+def overdue_from(state: OutcomeState, deadline_at: datetime) -> datetime | None:
+    """When a letter in ``state`` becomes overdue: past its grace day; never once final."""
+    return None if state in FINAL else deadline_at + deadlines.GRACE
+
+
 def waiting(terms: Terms) -> Standing:
     """The standing of a letter just handed over."""
     return Standing(state=OutcomeState.WAITING, deadline_at=terms.deadline)

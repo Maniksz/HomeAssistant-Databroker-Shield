@@ -62,6 +62,8 @@ INTERVAL = timedelta(days=183)
 """How long a letter that may have gone out holds its broker for the person, across laws."""
 
 _HOLDING = frozenset({LetterState.SENDING, LetterState.SENT, LetterState.UNKNOWN})
+HANDED_OVER = frozenset({LetterState.SENT, LetterState.UNKNOWN})
+"""Letters still out with their broker; one the owner queued again waits for nothing."""
 
 
 class CodeState(StrEnum):
@@ -130,6 +132,14 @@ class FollowupState(StrEnum):
     """Handed to the mail server without its confirmation; counts as handed over."""
     REFUSED = "refused"
     """Refused by the mail server after DATA; never retried."""
+
+
+def sql_list(values: Iterable[StrEnum]) -> str:
+    """The values as an SQL list literal, ``('a', 'b')``, in value order for a stable text.
+
+    Only for the enums above: their values are fixed words without quotes.
+    """
+    return "(" + ", ".join(f"'{value.value}'" for value in sorted(values)) + ")"
 
 
 class DraftBasis(StrEnum):

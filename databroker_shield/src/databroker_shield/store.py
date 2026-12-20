@@ -568,6 +568,11 @@ def utc_iso(now: datetime) -> str:
     return now.astimezone(UTC).isoformat()
 
 
+def parse_utc(value: str | None) -> datetime | None:
+    """A time ``utc_iso`` stored, or None for an empty column."""
+    return None if value is None else datetime.fromisoformat(value)
+
+
 def _sha256(body: bytes) -> str:
     return hashlib.sha256(body).hexdigest()
 

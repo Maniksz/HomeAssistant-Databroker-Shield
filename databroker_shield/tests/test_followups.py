@@ -220,6 +220,11 @@ class ResendTest(unittest.TestCase):
                 self.assertEqual(_due(letter), ())
 
 
+class ResendDueTest(unittest.TestCase):
+    def test_a_day_after_the_bounce(self) -> None:
+        self.assertEqual(followups.resend_due(SENT), SENT + timedelta(hours=24))
+
+
 class SettleTest(unittest.TestCase):
     def test_a_refusal_or_undeliverable_raises_its_counter_and_no_result_none(self) -> None:
         waiting = Standing(state=S.WAITING, deadline_at=DEADLINE)
@@ -462,6 +467,14 @@ class FlowTest(SenderTestCase):
             self.conn, A, self.erika, review.digest, now=due_at, work_mailbox=WORK
         )
         self.assertEqual(self.cycle(due_at + timedelta(hours=1)), 1)
+
+    def test_a_person_is_paused_from_the_withdrawal_until_the_next_approval(self) -> None:
+        """R16: the sender asks this for one person instead of reading every letter."""
+        self.assertFalse(followups.person_paused(self.conn, self.erika))
+        approval.withdraw_owned(self.conn, A, self.erika)
+
+        self.assertTrue(followups.person_paused(self.conn, self.erika))
+        self.assertFalse(followups.person_paused(self.conn, self.erika + 1000))
 
     def test_a_follow_up_queued_before_a_withdrawal_never_goes_out(self) -> None:
         due_at = datetime(2027, 2, 2, 10, 0, tzinfo=UTC)

@@ -70,6 +70,8 @@ _NEEDS_ATTENTION = (
     " AND EXISTS (SELECT 1 FROM request r WHERE r.letter_id = l.id)"
 )
 """A letter ``l`` whose delivery is unknown or refused and that still holds requests."""
+_WAITING_ROUND = "status = 'draft' AND round > 1"
+"""A ``request`` of a round past the first that waits for approval (R15)."""
 
 
 class Approval(StrEnum):
@@ -663,11 +665,19 @@ def attention_counts(conn: sqlite3.Connection) -> dict[int, int]:
     counts: collections.Counter[int] = collections.Counter()
     for query in (
         f"SELECT l.person_id, count(*) FROM letter l WHERE {_NEEDS_ATTENTION} GROUP BY 1",
-        "SELECT person_id, count(DISTINCT round) FROM request"
-        " WHERE status = 'draft' AND round > 1 GROUP BY 1",
+        f"SELECT person_id, count(DISTINCT round) FROM request WHERE {_WAITING_ROUND} GROUP BY 1",
     ):
         counts.update(dict(conn.execute(query).fetchall()))
     return dict(counts)
+
+
+def waiting_rounds(conn: sqlite3.Connection, person_id: int) -> int:
+    """The person's later rounds waiting for approval; a round counts once (R15)."""
+    (count,) = conn.execute(
+        f"SELECT count(DISTINCT round) FROM request WHERE person_id = ? AND {_WAITING_ROUND}",
+        (person_id,),
+    ).fetchone()
+    return count
 
 
 def _continuation(conn: sqlite3.Connection, person_id: int) -> bool:

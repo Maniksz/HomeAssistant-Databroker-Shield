@@ -1727,5 +1727,12 @@ class AtomicityTest(StoreTestCase):
         self.assertEqual(self.conn.execute("SELECT count(*) FROM sync_run").fetchone(), (1,))
 
 
+class ParseUtcTest(unittest.TestCase):
+    def test_a_stored_time_reads_back_and_none_stays_none(self) -> None:
+        moment = datetime(2026, 12, 17, 9, 0, tzinfo=UTC)
+        self.assertEqual(store.parse_utc(store.utc_iso(moment)), moment)
+        self.assertIsNone(store.parse_utc(None))
+
+
 if __name__ == "__main__":
     unittest.main()

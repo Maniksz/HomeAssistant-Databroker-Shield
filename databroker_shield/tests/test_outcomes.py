@@ -55,6 +55,14 @@ class TermsTest(unittest.TestCase):
         )
 
 
+class OverdueFromTest(unittest.TestCase):
+    def test_from_the_end_of_the_grace_day_unless_final(self) -> None:
+        for state in S:
+            with self.subTest(state=state):
+                expected = None if state in outcomes.FINAL else TERMS.deadline + timedelta(days=1)
+                self.assertEqual(outcomes.overdue_from(state, TERMS.deadline), expected)
+
+
 class ReplyTest(unittest.TestCase):
     """Covers R9 and KTD4: class to outcome, following the plan's state diagram."""
 

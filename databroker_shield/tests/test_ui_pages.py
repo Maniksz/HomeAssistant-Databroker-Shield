@@ -2116,13 +2116,6 @@ class StatisticsTest(unittest.TestCase):
                 tiles = [s.text for s in Parsed(overview(metrics=shown)).by_class("stat")]
                 self.assertEqual(tiles[:5], lead)
 
-    def test_without_readings_there_is_no_statistics_card(self) -> None:
-        """A busy database leaves the numbers out rather than show them as nothing sent."""
-        parsed = Parsed(overview(persons=(person(),), metrics=None))
-
-        self.assertEqual(texts(overview(metrics=None), "h2"), [])
-        self.assertNotIn(ui_text.NO_LETTERS_SENT, parsed.text)
-
     def test_every_metric_has_a_label(self) -> None:
         for metric in metrics.SPECS:
             with self.subTest(metric=metric):

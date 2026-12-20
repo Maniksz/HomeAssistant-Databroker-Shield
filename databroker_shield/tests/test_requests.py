@@ -31,6 +31,7 @@ from databroker_shield.requests import (
     derive_drafts,
     drafts_for,
     interval_ends,
+    sql_list,
 )
 from databroker_shield.sync import PLATFORM_SOURCE, StoredRecord
 from databroker_shield.upstream import RecordKind
@@ -96,6 +97,12 @@ NO_HISTORY = {"requests": (), "letters": ()}
 def _draft(broker_key: str, law: str, basis: DraftBasis, *codes: str) -> Draft:
     regions = tuple(BY_CODE[code] for code in codes)
     return Draft(broker_key=broker_key, law=law, basis=basis, regions=regions)
+
+
+class SqlListTest(unittest.TestCase):
+    def test_quoted_values_in_value_order(self) -> None:
+        values = {LetterState.UNKNOWN, LetterState.SENT, LetterState.SENDING}
+        self.assertEqual(sql_list(values), "('sending', 'sent', 'unknown')")
 
 
 class DraftsForTest(unittest.TestCase):

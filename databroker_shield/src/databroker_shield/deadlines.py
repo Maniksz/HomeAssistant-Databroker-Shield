@@ -73,15 +73,25 @@ def letter_deadlines(
     extended = None
     if extension_at is not None and extension_at < deadline:
         extended = _past_weekend(max(longer for _, longer in periods))
-    reminder_at = (extended or deadline) + GRACE
-    if rebuttal_at is not None:
-        reminder_at = max(reminder_at, rebuttal_at + REBUTTAL_FLOOR)
     return Deadlines(
         deadline=deadline,
         extended=extended,
-        reminder_at=reminder_at,
-        no_result_at=None if reminded_at is None else reminded_at + NO_RESULT_AFTER,
+        reminder_at=reminder_due(extended or deadline, rebuttal_at),
+        no_result_at=None if reminded_at is None else no_result_due(reminded_at),
     )
+
+
+def reminder_due(deadline_at: datetime, rebutted_at: datetime | None) -> datetime:
+    """One grace day past the deadline in force, and at least 14 days after a rebuttal."""
+    at = deadline_at + GRACE
+    if rebutted_at is not None:
+        at = max(at, rebutted_at + REBUTTAL_FLOOR)
+    return at
+
+
+def no_result_due(reminded_at: datetime) -> datetime:
+    """When a letter reminded at ``reminded_at`` ends "ohne Ergebnis" without success."""
+    return reminded_at + NO_RESULT_AFTER
 
 
 def _periods(part: LawPart, start: datetime) -> tuple[datetime, datetime]:

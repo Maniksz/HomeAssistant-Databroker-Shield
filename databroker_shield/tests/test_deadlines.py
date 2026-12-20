@@ -7,7 +7,7 @@ weekend in an expectation is named as such; every other one is a weekday.
 import unittest
 from datetime import UTC, datetime, timedelta
 
-from databroker_shield.deadlines import Deadlines, letter_deadlines
+from databroker_shield.deadlines import Deadlines, letter_deadlines, no_result_due, reminder_due
 from databroker_shield.letters import LawPart
 from databroker_shield.upstream import Law
 
@@ -210,6 +210,20 @@ class NoResultTest(unittest.TestCase):
         result = letter_deadlines([GDPR], _at(2027, 3, 5), reminded_at=_at(2027, 4, 9))
         self.assertEqual(result.reminder_at, _at(2027, 4, 6))
         self.assertEqual(result.no_result_at, _at(2027, 4, 23))
+
+
+class DueTimesTest(unittest.TestCase):
+    """The rules ``letter_deadlines``, the follow-ups and the person's page share."""
+
+    def test_reminder_due_one_grace_day_after_the_deadline_in_force(self) -> None:
+        self.assertEqual(reminder_due(_at(2027, 4, 5), None), _at(2027, 4, 6))
+
+    def test_reminder_due_at_least_fourteen_days_after_a_rebuttal(self) -> None:
+        self.assertEqual(reminder_due(_at(2027, 4, 5), _at(2027, 4, 2)), _at(2027, 4, 16))
+        self.assertEqual(reminder_due(_at(2027, 4, 5), _at(2027, 3, 10)), _at(2027, 4, 6))
+
+    def test_no_result_due_fourteen_days_after_the_reminder(self) -> None:
+        self.assertEqual(no_result_due(_at(2027, 4, 6, hour=10)), _at(2027, 4, 20, hour=10))
 
 
 class ShapeTest(unittest.TestCase):

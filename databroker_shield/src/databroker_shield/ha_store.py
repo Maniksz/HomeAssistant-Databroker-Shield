@@ -42,18 +42,18 @@ from databroker_shield.ha_state import (
     Snapshot,
     sending_word,
 )
-from databroker_shield.deadlines import GRACE
 from databroker_shield.metrics import LetterCounts, LetterFacts, Readings
-from databroker_shield.outcomes import FINAL, HUMAN
+from databroker_shield.outcomes import HUMAN, overdue_from
 from databroker_shield.requests import (
-    LetterState,
+    HANDED_OVER,
     NothingToDraft,
     OutcomeState,
     RequestStatus,
     applicable_brokers,
+    sql_list,
 )
 from databroker_shield.sending import DAY
-from databroker_shield.store import load_current, reading, transaction, utc_iso
+from databroker_shield.store import load_current, parse_utc, reading, transaction, utc_iso
 
 
 def read_snapshot(
@@ -123,8 +123,6 @@ def _readings(conn: sqlite3.Connection, now: datetime) -> Readings:
     return metrics.readings(_letter_facts(conn), totals, now)
 
 
-_HANDED_OVER = (LetterState.SENT.value, LetterState.UNKNOWN.value)
-"""Letters still out with their broker; one the owner queued again waits for nothing."""
 _HUMAN = tuple(sorted(HUMAN))
 """Replies a person wrote, as the outcome fold counts them (``outcomes.HUMAN``)."""
 
@@ -135,8 +133,8 @@ def _letter_facts(conn: sqlite3.Connection) -> list[LetterFacts]:
         " (SELECT min(r.received_at) FROM reply r WHERE r.letter_id = l.id"
         f"  AND r.class IN ({', '.join('?' * len(_HUMAN))}))"
         " FROM outcome o JOIN letter l ON l.id = o.letter_id"
-        " WHERE l.state IN (?, ?) ORDER BY l.id",
-        [*(reply_class.value for reply_class in _HUMAN), *_HANDED_OVER],
+        f" WHERE l.state IN {sql_list(HANDED_OVER)} ORDER BY l.id",
+        [reply_class.value for reply_class in _HUMAN],
     )
     facts = []
     for person_id, state, deadline_at, handed_over_at, answered_at in rows:
@@ -147,9 +145,9 @@ def _letter_facts(conn: sqlite3.Connection) -> list[LetterFacts]:
                 person_id=person_id,
                 state=outcome,
                 deadline_at=deadline,
-                overdue_from=None if outcome in FINAL else deadline + GRACE,
+                overdue_from=overdue_from(outcome, deadline),
                 handed_over_at=datetime.fromisoformat(handed_over_at),
-                answered_at=None if answered_at is None else datetime.fromisoformat(answered_at),
+                answered_at=parse_utc(answered_at),
             )
         )
     return facts

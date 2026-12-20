@@ -65,7 +65,14 @@ from databroker_shield.imap_wire import (
     text_part,
 )
 from databroker_shield.matching import DomainIndex, FolderRole, Match, build_index
-from databroker_shield.requests import FollowupKind, LetterState, OutcomeState, ReplyClass
+from databroker_shield.requests import (
+    HANDED_OVER,
+    FollowupKind,
+    LetterState,
+    OutcomeState,
+    ReplyClass,
+    sql_list,
+)
 from databroker_shield.settings import MailboxSettings
 from databroker_shield.store import load_current, transaction, utc_iso
 from databroker_shield.sync import EntryRole, StoredRecord, classify_entries
@@ -341,8 +348,8 @@ def _remember(
 
 # Outcomes and the book of open letters ----------------------------------------
 
-_HANDED_OVER = f"('{LetterState.SENT.value}', '{LetterState.UNKNOWN.value}')"
-_SUCCESS = ", ".join(f"'{state.value}'" for state in sorted(outcomes.SUCCESS))
+_HANDED_OVER = sql_list(HANDED_OVER)
+_SUCCESS = sql_list(outcomes.SUCCESS)
 _REFERENCE = re.compile(r"DBS-([A-Z0-9]+)")
 _BULK = frozenset({"bulk", "list"})
 _SEARCH_PROBE = datetime(2000, 1, 1, tzinfo=UTC)
@@ -374,7 +381,7 @@ def _book(conn: sqlite3.Connection, mailbox_address: str) -> _Book:
     open_rows = conn.execute(
         "SELECT l.id, l.broker_key, l.reference, l.message_id, l.created_at, o.state"
         " FROM letter l JOIN outcome o ON o.letter_id = l.id"
-        f" WHERE l.state IN {_HANDED_OVER} AND o.state NOT IN ({_SUCCESS})"
+        f" WHERE l.state IN {_HANDED_OVER} AND o.state NOT IN {_SUCCESS}"
     ).fetchall()
     by_id: dict[str, _Target] = {}
     by_reference: dict[str, int] = {}
@@ -686,8 +693,7 @@ def _classify(head: Head, *, dsn: replies.Dsn | None, text: str) -> ReplyClass |
 
 def _automated(head: Head) -> bool:
     """Whether ``Auto-Submitted`` marks the mail as sent by a machine, whatever its kind."""
-    token = (head.auto_submitted or "no").partition(";")[0].strip().lower()
-    return token != "no"
+    return replies.header_token(head.auto_submitted or "no") != "no"
 
 
 def _bulk(head: Head) -> bool:

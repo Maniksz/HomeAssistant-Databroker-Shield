@@ -58,7 +58,7 @@ from databroker_shield.letters import Letter, PreviousRound, RandomBytes
 from databroker_shield.metrics import Tally
 from databroker_shield.outcomes import FollowupRefused, FollowupSent
 from databroker_shield.pass_thread import PassThread
-from databroker_shield.requests import FollowupKind, LetterState, OutcomeState
+from databroker_shield.requests import HANDED_OVER, FollowupKind, LetterState, OutcomeState
 from databroker_shield.sending import (
     SPACING,
     Ledger,
@@ -104,7 +104,6 @@ _OLDEST_FOLLOWUP = (
     " FROM followup f JOIN letter l ON l.id = f.letter_id WHERE f.state = 'queued'"
     " ORDER BY f.created_at, f.id LIMIT 1"
 )
-_HANDED_OVER = frozenset({LetterState.SENT, LetterState.UNKNOWN})
 _MESSAGES = {
     FollowupKind.REMINDER: letters.reminder_message,
     FollowupKind.REBUTTAL: letters.rebuttal_message,
@@ -319,9 +318,9 @@ class Sender:
         if (
             standing is None
             or person is None
-            or letter_state not in _HANDED_OVER
+            or letter_state not in HANDED_OVER
             or not followups.still_due(kind, standing.state)
-            or letter_id in followups.paused_letters(conn)
+            or followups.person_paused(conn, person_id)
         ):
             return None
         address = self._smtp.address

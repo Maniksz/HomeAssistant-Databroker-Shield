@@ -2,7 +2,7 @@
 
 import unittest
 
-from databroker_shield.replies import Dsn, Reply, ReplyClass, classify
+from databroker_shield.replies import Dsn, Reply, ReplyClass, classify, header_token
 
 RECEIPT = ReplyClass.RECEIPT
 DELETED = ReplyClass.DELETED
@@ -101,6 +101,12 @@ class AutoSubmittedTest(unittest.TestCase):
         for value in ("auto-generated", "auto-notified", "no", "auto-replied-later"):
             with self.subTest(value=value):
                 self.assertEqual(_classify(DELETION, auto_submitted=value), DELETED)
+
+
+class HeaderTokenTest(unittest.TestCase):
+    def test_the_first_token_before_any_parameter_lowercased(self) -> None:
+        self.assertEqual(header_token(" Auto-Replied ; owner-email=x@example.org"), "auto-replied")
+        self.assertEqual(header_token(""), "")
 
 
 class PhraseTest(unittest.TestCase):
