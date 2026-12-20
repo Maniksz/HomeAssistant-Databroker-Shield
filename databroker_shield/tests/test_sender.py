@@ -775,6 +775,62 @@ class LetterTest(SenderTestCase):
         )
         self.assertEqual(self.count("letter"), 0)
 
+    def test_a_letter_withdrawn_in_transit_and_dropped_after_data_is_never_sent_again(
+        self,
+    ) -> None:
+        self.assert_withdrawn_in_transit_is_never_sent_again(Script(drop=Step.CONTENT))
+
+    def test_a_letter_withdrawn_in_transit_and_refused_at_rcpt_is_never_sent_again(self) -> None:
+        self.assert_withdrawn_in_transit_is_never_sent_again(
+            Script(replies={Step.RCPT: "550 5.1.1"})
+        )
+
+    def test_a_letter_withdrawn_in_transit_and_refused_after_data_is_never_sent_again(
+        self,
+    ) -> None:
+        self.assert_withdrawn_in_transit_is_never_sent_again(
+            Script(replies={Step.CONTENT: "550 5.1.1"})
+        )
+
+    def test_a_letter_withdrawn_in_transit_and_called_spam_at_rcpt_is_never_sent_again(
+        self,
+    ) -> None:
+        self.assert_withdrawn_in_transit_is_never_sent_again(
+            Script(replies={Step.RCPT: "550 5.7.1"})
+        )
+
+    def test_a_letter_withdrawn_in_transit_and_called_spam_after_data_is_never_sent_again(
+        self,
+    ) -> None:
+        self.assert_withdrawn_in_transit_is_never_sent_again(
+            Script(replies={Step.CONTENT: "554 5.7.1"})
+        )
+
+    def assert_withdrawn_in_transit_is_never_sent_again(self, script: Script) -> None:
+        """R8, R11: a withdraw during the handover holds after the owner's requeue too."""
+        self.approve()
+        self.server.script = script
+        real = self.real_send()
+
+        def withdraw_then_send(settings, message, *, recipient):
+            approval.withdraw_owned(self.conn, A, self.erika)
+            return real(settings, message, recipient=recipient)
+
+        self.run_pass(self.sender(send=withdraw_then_send))
+        [(letter_id, state)] = self.conn.execute("SELECT id, state FROM letter").fetchall()
+        self.assertIn(state, ("unknown", "refused"))
+        self.server.script = Script()
+
+        approval.requeue_owned(self.conn, A, self.erika, letter_id)
+        sending = self.sender()
+        for _ in range(3):
+            self.run_pass(sending, after=timedelta(hours=25))
+
+        self.assertEqual(self.server.messages, [])
+        self.assertEqual(
+            self.statuses("ca-1000"), {"gdpr": ("draft", None), "ccpa": ("draft", None)}
+        )
+
     def test_a_busy_record_after_sent_is_retried_on_the_next_pass_before_any_new_claim(
         self,
     ) -> None:
