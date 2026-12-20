@@ -20,6 +20,7 @@ from databroker_shield.ha_state import (
     Notices,
     PersonFacts,
     PersonScope,
+    RoundNotice,
     ScanWord,
     SendingWord,
     Snapshot,
@@ -599,3 +600,137 @@ class RecordSentTest(HaStoreTestCase):
         record_sent(self.conn, self.sent, now=NOW)
 
         self.assertEqual([row[:2] for row in self.ledger()], [(None, "ca-1000"), (None, "ca-1001")])
+
+
+class RoundNoticeTest(HaStoreTestCase):
+    """Covers R15 and AE6: a later round that waits needs attention and gets one notice."""
+
+    def round_draft(self, person_id: int, broker_key: str, round: int) -> int:
+        """A draft of ``round`` after sent letters of every round before it; the draft's ID."""
+        previous = None
+        for earlier in range(1, round):
+            letter_id = self.conn.execute(
+                "INSERT INTO letter (person_id, broker_key, recipient, sender, laws, reference,"
+                " message_id, state, created_at, sent_at) VALUES (?, ?,"
+                " 'privacy.sentinel@broker.example', ?, '[\"gdpr\"]', ?, ?, 'sent', ?, ?)",
+                (
+                    person_id,
+                    broker_key,
+                    WORK_ADDRESS,
+                    f"REF-SENTINEL-{person_id}-{broker_key}-{earlier}",
+                    f"<{person_id}.{broker_key}.{earlier}.sentinel@mail.example.org>",
+                    store.utc_iso(NOW),
+                    store.utc_iso(NOW),
+                ),
+            ).lastrowid
+            previous = self.insert_request(person_id, broker_key, earlier, previous, letter_id)
+        return self.insert_request(person_id, broker_key, round, previous, None)
+
+    def insert_request(
+        self,
+        person_id: int,
+        broker_key: str,
+        round: int,
+        previous: int | None,
+        letter_id: int | None,
+    ) -> int:
+        """A sent request of a letter, or a draft without one."""
+        stamp = None if letter_id is None else store.utc_iso(NOW)
+        return self.conn.execute(
+            "INSERT INTO request (person_id, broker_key, law, basis, regions, round,"
+            " previous_id, trigger, status, created_at, approved_at, approved_recipient,"
+            " approved_text_sha, approved_broker_sha, letter_id)"
+            " VALUES (?, ?, 'gdpr', 'statutory', '[\"eu\"]', ?, ?, 'derived', ?, ?, ?, ?, ?, ?, ?)",
+            (
+                person_id,
+                broker_key,
+                round,
+                previous,
+                "draft" if letter_id is None else "sent",
+                store.utc_iso(NOW),
+                stamp,
+                stamp and "privacy.sentinel@broker.example",
+                stamp and "a" * 64,
+                stamp and "b" * 64,
+                letter_id,
+            ),
+        ).lastrowid
+
+    def scope(self) -> PersonScope:
+        return PersonScope(ha_key=self.key(self.erika), name="Erika Muster")
+
+    def notified_at(self, request_id: int) -> str | None:
+        return self.conn.execute(
+            "SELECT notified_at FROM request WHERE id = ?", (request_id,)
+        ).fetchone()[0]
+
+    def test_a_waiting_round_needs_attention_and_gives_one_notice_naming_no_broker(self) -> None:
+        draft = self.round_draft(self.erika, "ca-1000", 2)
+
+        pending = self.pending()
+
+        self.assertEqual(pending, (RoundNotice(scope=self.scope(), request_ids=(draft,)),))
+        self.assertEqual(self.person_facts(self.erika).needs_attention, 1)
+        message = digest(pending).message
+        self.assertEqual(message, "Erika Muster: Eine neue Runde wartet im Panel auf Freigabe.")
+
+    def test_the_rounds_of_two_brokers_wait_as_one_round(self) -> None:
+        drafts = tuple(self.round_draft(self.erika, key, 2) for key in ("ca-1000", "ca-1001"))
+
+        self.assertEqual(self.pending(), (RoundNotice(scope=self.scope(), request_ids=drafts),))
+        self.assertEqual(self.person_facts(self.erika).needs_attention, 1)
+
+    def test_a_person_notified_about_evidence_from_the_broker_still_gets_the_notice(self) -> None:
+        self.confirm(self.erika, ERIKA_ADDRESS)
+        self.observe(ERIKA_ADDRESS, "ca-1000")
+        record_sent(self.conn, digest(self.pending()), now=NOW)
+
+        draft = self.round_draft(self.erika, "ca-1000", 2)
+
+        self.assertEqual(self.pending(), (RoundNotice(scope=self.scope(), request_ids=(draft,)),))
+
+    def test_recording_marks_the_round_notified_and_a_round_three_gets_its_own(self) -> None:
+        second = self.round_draft(self.erika, "ca-1000", 2)
+        record_sent(self.conn, digest(self.pending()), now=NOW)
+        record_sent(
+            self.conn,
+            digest((RoundNotice(scope=self.scope(), request_ids=(second,)),)),
+            now=NOW + timedelta(days=1),
+        )
+
+        third = self.round_draft(self.erika, "ca-1001", 3)
+
+        self.assertEqual(self.notified_at(second), store.utc_iso(NOW))
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM notified_broker").fetchone(), (0,))
+        self.assertEqual(self.pending(), (RoundNotice(scope=self.scope(), request_ids=(third,)),))
+        self.assertEqual(self.person_facts(self.erika).needs_attention, 2)
+
+    def test_round_notices_follow_the_broker_notices_and_persons_in_creation_order(self) -> None:
+        max_id = self.add_person("Max Muster", "max@example.org")
+        max_draft = self.round_draft(max_id, "ca-1000", 2)
+        erika_draft = self.round_draft(self.erika, "ca-1000", 2)
+        self.observe(WORK_ADDRESS, "ca-1000")
+
+        self.assertEqual(
+            self.pending(),
+            (
+                Notices(scope=WORK_MAILBOX, broker_keys=("ca-1000",)),
+                RoundNotice(scope=self.scope(), request_ids=(erika_draft,)),
+                RoundNotice(
+                    scope=PersonScope(ha_key=self.key(max_id), name="Max Muster"),
+                    request_ids=(max_draft,),
+                ),
+            ),
+        )
+
+    def test_a_first_round_or_an_approved_later_round_gives_no_notice(self) -> None:
+        draft = self.round_draft(self.erika, "ca-1000", 2)
+        self.conn.execute(
+            "UPDATE request SET status = 'approved', approved_at = ?, approved_recipient = 'x',"
+            " approved_text_sha = 'y', approved_broker_sha = 'z' WHERE id = ?",
+            (store.utc_iso(NOW), draft),
+        )
+        self.request(self.erika, "ca-1001")
+
+        self.assertEqual(self.pending(), ())
+        self.assertEqual(self.person_facts(self.erika).needs_attention, 0)

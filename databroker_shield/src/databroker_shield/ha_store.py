@@ -1,7 +1,8 @@
 """The database side of Home Assistant: the snapshot, pending notices and the notice ledger.
 
-The snapshot counts each person's requests by status and the letters that need
-attention by ``approval``'s rule, so the sensor and the person's page agree. The
+The snapshot counts each person's requests by status and what needs attention by
+``approval``'s rule: the letters the person's page lists, plus each later round
+that waits for approval, which the page shows among the drafts. The
 sending word comes from the SMTP settings, the in-memory login block and the
 stored pause; the mails of the last 24 hours from the send log.
 
@@ -10,6 +11,11 @@ work mailbox scope through the configured mailbox address. It reaches a
 person's scope only through a confirmed email address of that person, current
 or former, and never through the work mailbox address. A scope's pending
 notices are its brokers with evidence minus the ``notified_broker`` ledger.
+
+A person also gets one notice per later round that waits for approval (R15):
+its drafts past round 1 whose ``request.notified_at`` is empty. The ledger is
+keyed by broker and filled from evidence, so it cannot track rounds; and the
+notice names no broker (KTD9).
 """
 
 import sqlite3
@@ -22,8 +28,10 @@ from databroker_shield.ha_state import (
     CycleOutcome,
     Digest,
     Notices,
+    Pending,
     PersonFacts,
     PersonScope,
+    RoundNotice,
     Snapshot,
     sending_word,
 )
@@ -115,10 +123,11 @@ def _work_mailbox_brokers(conn: sqlite3.Connection, mailbox_address: str | None)
 
 def pending_notices(
     conn: sqlite3.Connection, *, mailbox_address: str | None
-) -> tuple[Notices, ...]:
-    """Per scope, the brokers with evidence never notified for it.
+) -> tuple[Pending, ...]:
+    """Per scope, the brokers with evidence never notified for it; then the waiting rounds.
 
     The work mailbox comes first, then persons in creation order; brokers in key order.
+    The waiting rounds follow, by person in creation order and then by round.
     """
     with transaction(conn):
         notified = {
@@ -139,17 +148,28 @@ def pending_notices(
             " ORDER BY p.id, e.broker_key",
             (mailbox_address,),
         ).fetchall()
-    notices = [Notices(scope=WORK_MAILBOX, broker_keys=tuple(work))] if work else []
+        waiting = conn.execute(
+            "SELECT p.ha_key, p.display_name, r.round, r.id FROM request r"
+            " JOIN person p ON p.id = r.person_id"
+            " WHERE r.status = 'draft' AND r.round > 1 AND r.notified_at IS NULL"
+            " ORDER BY p.id, r.round, r.id"
+        ).fetchall()
+    notices: list[Pending] = [Notices(scope=WORK_MAILBOX, broker_keys=tuple(work))] if work else []
     by_person: dict[int, tuple[PersonScope, list[str]]] = {}
     for person_id, ha_key, name, broker_key in rows:
         scope = PersonScope(ha_key=ha_key, name=name)
         by_person.setdefault(person_id, (scope, []))[1].append(broker_key)
     notices += [Notices(scope=scope, broker_keys=tuple(keys)) for scope, keys in by_person.values()]
+    rounds: dict[tuple[str, int], tuple[PersonScope, list[int]]] = {}
+    for ha_key, name, round, request_id in waiting:
+        scope = PersonScope(ha_key=ha_key, name=name)
+        rounds.setdefault((ha_key, round), (scope, []))[1].append(request_id)
+    notices += [RoundNotice(scope=scope, request_ids=tuple(ids)) for scope, ids in rounds.values()]
     return tuple(notices)
 
 
 def record_sent(conn: sqlite3.Connection, sent: Digest, *, now: datetime) -> None:
-    """Mark every broker of a sent digest as notified for its scope, in one transaction.
+    """Mark every broker and waiting round of a sent digest as notified, in one transaction.
 
     Recording again changes nothing. A person deleted since the digest was read
     is skipped, so the rest is still recorded.
@@ -157,6 +177,12 @@ def record_sent(conn: sqlite3.Connection, sent: Digest, *, now: datetime) -> Non
     notified_at = utc_iso(now)
     with transaction(conn):
         for notices in sent.notices:
+            if isinstance(notices, RoundNotice):
+                conn.executemany(
+                    "UPDATE request SET notified_at = ? WHERE id = ? AND notified_at IS NULL",
+                    [(notified_at, request_id) for request_id in notices.request_ids],
+                )
+                continue
             for broker_key in notices.broker_keys:
                 _record(conn, notices, broker_key, notified_at)
 

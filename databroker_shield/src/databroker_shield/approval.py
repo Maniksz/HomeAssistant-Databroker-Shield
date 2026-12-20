@@ -16,6 +16,13 @@ every approved request that is not being handed to the mail server to draft.
 Queuing again frees the requests of one unknown or refused letter, so the sender
 claims them anew (R11, Q11).
 
+One approval also carries into the person's later rounds (KTD9, R15): after each
+derivation the cycle's ``continue_rounds`` approves a next-round draft whose stamp
+equals the stamp of the sent request it follows, unless the owner withdrew since
+or that letter ended undeliverable. Withdrawing switches this off for the person,
+and the owner's next approval switches it on again (R16). A round-1 draft is only
+ever approved by the owner.
+
 This module and not ``requests`` holds approval, because ``sending`` builds on
 ``requests``. Every function carries the owner inside its SQL, like ``people``'s
 owned functions: a person or letter the owner does not own raises the same
@@ -33,7 +40,7 @@ from enum import StrEnum
 from databroker_shield import contacts, letters, people, requests
 from databroker_shield.applicability import active_fields
 from databroker_shield.people import HaUser, NotFound, Person
-from databroker_shield.requests import LetterState, RequestStatus, StoredRequest
+from databroker_shield.requests import LetterState, OutcomeState, RequestStatus, StoredRequest
 from databroker_shield.sending import (
     Context,
     Held,
@@ -53,7 +60,7 @@ type DigestLine = tuple[str, str | None, str | None, str, str]
 """Broker key, recipient, broker-part hash, law and preview hash of one open request."""
 _TO_DRAFT = (
     "UPDATE request SET status = 'draft', approved_at = NULL, approved_recipient = NULL,"
-    " approved_text_sha = NULL, approved_broker_sha = NULL, letter_id = NULL"
+    " approved_text_sha = NULL, approved_broker_sha = NULL, letter_id = NULL, continued = 0"
 )
 """Returns requests to draft; the caller adds the WHERE clause."""
 _VOIDED = "withdrawn"
@@ -147,6 +154,8 @@ class Review:
     attention: tuple[AttentionLetter, ...]
     """Oldest first."""
     sent_letters: int
+    continuation: bool
+    """Whether the person's approval carries into later rounds; off after a withdrawal."""
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -259,6 +268,7 @@ def review_owned(
         digest=snapshot.digest,
         attention=_attention(conn, person_id, names),
         sent_letters=_sent_letters(conn, person_id),
+        continuation=_continuation(conn, person_id),
     )
 
 
@@ -274,7 +284,8 @@ def approve_owned(
     """Approve what the page with ``page_digest`` showed, if the person's data still match it.
 
     One transaction derives the drafts first and keeps that derivation also when
-    the digest no longer matches.
+    the digest no longer matches. An approval that matched switches the person's
+    continuation on (R16).
     """
     with transaction(conn):
         person = people.owned_person(conn, owner, person_id)
@@ -283,10 +294,11 @@ def approve_owned(
         if snapshot.digest != page_digest:
             return Approval.CHANGED
         stamps = [(line.request.id, stamp) for line in snapshot.lines if (stamp := line.due())]
+        conn.execute("UPDATE person SET continue_approval = 1 WHERE id = ?", (person_id,))
         conn.executemany(
             "UPDATE request SET status = 'approved', approved_at = :at,"
             " approved_recipient = :recipient, approved_text_sha = :text_sha,"
-            " approved_broker_sha = :broker_sha"
+            " approved_broker_sha = :broker_sha, continued = 0"
             " WHERE id = :id AND status IN ('draft', 'approved') AND letter_id IS NULL",
             [
                 {"id": request_id, "at": utc_iso(now)} | dataclasses.asdict(stamp)
@@ -302,11 +314,13 @@ def withdraw_owned(conn: sqlite3.Connection, owner: HaUser, person_id: int) -> W
     A letter keeps its state, so an unknown one still holds its broker (KTD2). The
     requests of a letter being handed over keep their link, but their stamp is voided:
     should the handover fail before DATA, the claim check returns them to draft
-    instead of sending them later (R11).
+    instead of sending them later (R11). Later rounds wait for the owner's next
+    approval (R16).
     """
     params = {"person": person_id, "sending": LetterState.SENDING.value}
     with transaction(conn):
         people.owned_person(conn, owner, person_id)
+        conn.execute("UPDATE person SET continue_approval = 0 WHERE id = ?", (person_id,))
         returned = conn.execute(
             f"{_TO_DRAFT} WHERE person_id = :person AND status = 'approved' AND NOT EXISTS"
             " (SELECT 1 FROM letter l WHERE l.id = request.letter_id AND l.state = :sending)",
@@ -319,6 +333,88 @@ def withdraw_owned(conn: sqlite3.Connection, owner: HaUser, person_id: int) -> W
             params,
         ).rowcount
     return Withdrawn(returned=returned, in_transit=bool(in_transit))
+
+
+def continue_rounds(conn: sqlite3.Connection, now: datetime, work_mailbox: str) -> int:
+    """Approve every next-round draft the person's last approval still covers; how many.
+
+    Each person with such a draft gets one short ``BEGIN IMMEDIATE`` transaction,
+    so the caller must not hold one. A draft continues when the person's
+    continuation is on, its stamp now equals the stamp of the sent request it
+    follows, and that request's letter did not end undeliverable. A broker's
+    drafts continue together or not at all, so no letter goes out with one law
+    while another law's round waits (as ``recheck`` keeps a broker whole).
+    """
+    person_ids = [
+        person_id
+        for (person_id,) in conn.execute(
+            "SELECT DISTINCT person_id FROM request WHERE status = 'draft' AND round > 1 ORDER BY 1"
+        )
+    ]
+    continued = 0
+    for person_id in person_ids:
+        with transaction(conn):
+            continued += _continue_person(conn, person_id, now, work_mailbox)
+    return continued
+
+
+def _continue_person(
+    conn: sqlite3.Connection, person_id: int, now: datetime, work_mailbox: str
+) -> int:
+    covered = _covered_rounds(conn, person_id)
+    person = people.find_person(conn, person_id)
+    if not covered or person is None:
+        return 0
+    snapshot = _snapshot(conn, person, now, work_mailbox)
+    by_broker: dict[str, list[_Line]] = {}
+    for line in snapshot.lines:
+        if line.request.status is RequestStatus.DRAFT and line.request.round > 1:
+            by_broker.setdefault(line.request.broker_key, []).append(line)
+    stamps = [
+        (line.request.id, covered[line.request.id])
+        for lines in by_broker.values()
+        if all(_carries(line, covered) for line in lines)
+        for line in lines
+    ]
+    return conn.executemany(
+        "UPDATE request SET status = 'approved', approved_at = :at,"
+        " approved_recipient = :recipient, approved_text_sha = :text_sha,"
+        " approved_broker_sha = :broker_sha, continued = 1"
+        " WHERE id = :id AND status = 'draft' AND round > 1 AND letter_id IS NULL",
+        [
+            {"id": request_id, "at": utc_iso(now)} | dataclasses.asdict(stamp)
+            for request_id, stamp in stamps
+        ],
+    ).rowcount
+
+
+def _carries(line: _Line, covered: Mapping[int, _Stamp]) -> bool:
+    """Whether the draft may go out now with the stamp of the request it follows."""
+    stamp = line.due()
+    return stamp is not None and stamp == covered.get(line.request.id)
+
+
+def _covered_rounds(conn: sqlite3.Connection, person_id: int) -> dict[int, _Stamp]:
+    """By next-round draft ID, the stamp of the sent request it follows, where one may carry.
+
+    Only while the person's continuation is on, and never after a letter that ended
+    undeliverable.
+    """
+    rows = conn.execute(
+        "SELECT d.id, prev.approved_recipient, prev.approved_text_sha, prev.approved_broker_sha"
+        " FROM request d JOIN person p ON p.id = d.person_id"
+        " JOIN request prev ON prev.id = d.previous_id"
+        " AND prev.person_id = d.person_id AND prev.broker_key = d.broker_key"
+        " WHERE d.person_id = ? AND d.status = 'draft' AND d.round > 1"
+        " AND p.continue_approval = 1 AND prev.status = 'sent'"
+        " AND NOT EXISTS (SELECT 1 FROM outcome o"
+        " WHERE o.letter_id = prev.letter_id AND o.state = ?)",
+        (person_id, OutcomeState.UNDELIVERABLE.value),
+    )
+    return {
+        draft_id: _Stamp(recipient=recipient, text_sha=text, broker_sha=broker)
+        for draft_id, recipient, text, broker in rows
+    }
 
 
 def free_requests(conn: sqlite3.Connection, letter_id: int) -> int:
@@ -559,11 +655,26 @@ def _attention(
 
 
 def attention_counts(conn: sqlite3.Connection) -> dict[int, int]:
-    """Per person ID, how many letters ``Review.attention`` lists; none leaves the person out."""
-    rows = conn.execute(
-        f"SELECT l.person_id, count(*) FROM letter l WHERE {_NEEDS_ATTENTION} GROUP BY 1"
-    )
-    return dict(rows.fetchall())
+    """Per person ID, what needs the owner; none leaves the person out.
+
+    That is the letters ``Review.attention`` lists, plus each round past the first
+    that waits for approval (R15); a round counts once, however many brokers it holds.
+    """
+    counts: collections.Counter[int] = collections.Counter()
+    for query in (
+        f"SELECT l.person_id, count(*) FROM letter l WHERE {_NEEDS_ATTENTION} GROUP BY 1",
+        "SELECT person_id, count(DISTINCT round) FROM request"
+        " WHERE status = 'draft' AND round > 1 GROUP BY 1",
+    ):
+        counts.update(dict(conn.execute(query).fetchall()))
+    return dict(counts)
+
+
+def _continuation(conn: sqlite3.Connection, person_id: int) -> bool:
+    (on,) = conn.execute(
+        "SELECT continue_approval FROM person WHERE id = ?", (person_id,)
+    ).fetchone()
+    return bool(on)
 
 
 def _sent_letters(conn: sqlite3.Connection, person_id: int) -> int:

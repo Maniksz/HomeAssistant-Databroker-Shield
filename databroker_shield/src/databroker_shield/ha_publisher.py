@@ -51,7 +51,7 @@ from databroker_shield.ha_state import (
     CycleOutcome,
     Digest,
     EntityState,
-    Notices,
+    Pending,
     desired_states,
     diff,
     digest,
@@ -162,7 +162,7 @@ class Publisher:
         self._desired: dict[str, EntityState] = {}
         self._sent: dict[str, EntityState | None] = {}
         """What Core may hold: the state it took, or None after a post it did not take."""
-        self._pending: tuple[Notices, ...] = ()
+        self._pending: tuple[Pending, ...] = ()
         self._unrecorded: Digest | None = None
         """A digest Core accepted whose ledger write failed; recorded before the next read."""
         self._listed = False

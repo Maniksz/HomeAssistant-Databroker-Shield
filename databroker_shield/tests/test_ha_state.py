@@ -19,6 +19,7 @@ from databroker_shield.ha_state import (
     Notices,
     PersonFacts,
     PersonScope,
+    RoundNotice,
     ScanWord,
     SendingWord,
     Snapshot,
@@ -474,6 +475,29 @@ class DigestTest(unittest.TestCase):
         message = digest((Notices(scope=scope, broker_keys=("ca-1000",)),)).message
 
         self.assertEqual(message, "E" * 120 + ": 1 neuer Broker")
+
+    def test_a_waiting_round_is_its_own_line_naming_the_person_and_no_broker(self) -> None:
+        """Covers R15 and AE6: one line per waiting round, beside the broker notices."""
+        notices = (
+            Notices(scope=ERIKA_SCOPE, broker_keys=("ca-3000",)),
+            RoundNotice(scope=ERIKA_SCOPE, request_ids=(41, 42)),
+            RoundNotice(scope=dataclasses.replace(ERIKA_SCOPE, name="Eve\nX"), request_ids=(43,)),
+        )
+
+        self.assertEqual(
+            digest(notices),
+            Digest(
+                title="Databroker Shield",
+                message="Erika Muster: 1 neuer Broker\n"
+                "Erika Muster: Eine neue Runde wartet im Panel auf Freigabe.\n"
+                "Eve X: Eine neue Runde wartet im Panel auf Freigabe.",
+                notices=notices,
+            ),
+        )
+
+    def test_a_round_notice_needs_at_least_one_draft(self) -> None:
+        with self.assertRaisesRegex(ValueError, "^a round notice needs at least one draft$"):
+            RoundNotice(scope=ERIKA_SCOPE, request_ids=())
 
     def test_no_notices_give_no_digest(self) -> None:
         self.assertIsNone(digest(()))

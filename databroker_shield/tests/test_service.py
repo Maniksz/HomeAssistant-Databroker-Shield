@@ -14,10 +14,17 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
-from databroker_shield import people, requests, scan, service, store
+from databroker_shield import approval, people, requests, scan, service, store
 from databroker_shield.evidence import Evidence, GradedEvidence, Outcome
 from databroker_shield.matching import FolderRole, MatchKind, Strength
-from databroker_shield.settings import AppOptions, MailboxSettings, Secret, Upstream
+from databroker_shield.settings import (
+    AppOptions,
+    MailboxSettings,
+    Secret,
+    SmtpSecurity,
+    SmtpSettings,
+    Upstream,
+)
 from databroker_shield.sync import Change, ChangeType, Totals
 from databroker_shield.upstream import RecordKind
 from tests.imap_fake import (
@@ -129,13 +136,21 @@ class ServiceTestCase(unittest.TestCase):
         self.addCleanup(server.stop)
         return server
 
-    def options(self, port: int | None = None, *, interval_hours: int = 24) -> AppOptions:
+    def options(
+        self,
+        port: int | None = None,
+        *,
+        interval_hours: int = 24,
+        smtp: SmtpSettings | None = None,
+    ) -> AppOptions:
         mailbox = None
         if port is not None:
             mailbox = MailboxSettings(
                 host="127.0.0.1", port=port, user=USER, password=Secret(SENTINEL), address=MAILBOX
             )
-        return AppOptions(interval_hours=interval_hours, upstream=UPSTREAM, mailbox=mailbox)
+        return AppOptions(
+            interval_hours=interval_hours, upstream=UPSTREAM, mailbox=mailbox, smtp=smtp
+        )
 
     def run_serve(
         self,
@@ -625,6 +640,76 @@ class DraftCycleTest(ServiceTestCase):
             ).fetchall()
         self.assertEqual(bases, [("statutory",)])
         self.assertEqual(approved[0][4], "voluntary")
+
+
+SMTP = SmtpSettings(
+    host="smtp.test",
+    port=465,
+    security=SmtpSecurity.IMPLICIT_TLS,
+    user=USER,
+    password=Secret(SENTINEL),
+    address=MAILBOX,
+    daily_limit=100,
+)
+OWNER = people.parse_ha_user(["sentinel-owner"])
+
+
+class ContinueCycleTest(ServiceTestCase):
+    """KTD9: right after deriving, a cycle continues next rounds the approval still covers."""
+
+    def test_a_cycle_with_smtp_settings_continues_a_round_whose_stamp_holds(self) -> None:
+        """Covers AE6; without SMTP settings there is no work address to stamp with."""
+        self.run_serve(self.options())
+        with contextlib.closing(store.connect(self.db)) as conn:
+            person_id = people.add_owned_person(
+                conn, OWNER, "Erika Muster", people.parse_email("erika@example.org"), now=START
+            )
+            people.add_owned_region(
+                conn, OWNER, person_id, people.parse_region_code("eu"), now=START
+            )
+            conn.execute("UPDATE identity SET verified_at = ?", (store.utc_iso(START),))
+            requests.derive_drafts(conn, now=START, person_id=person_id)
+            review = approval.review_owned(conn, OWNER, person_id, now=START, smtp=SMTP)
+            approval.approve_owned(
+                conn, OWNER, person_id, review.digest, now=START, work_mailbox=MAILBOX
+            )
+            (broker,) = conn.execute(
+                "SELECT broker_key FROM request WHERE status = 'approved' ORDER BY id LIMIT 1"
+            ).fetchone()
+            _send_long_ago(conn, person_id, broker)
+
+        rounds = []
+        for smtp in (None, SMTP):
+            cycle = service.run_cycle(
+                str(self.db),
+                self.options(smtp=smtp),
+                opener=failing_opener(OSError("Network is unreachable")),
+                imap_factory=never_called,
+                clock=lambda: START,
+            )
+            self.assertIsInstance(cycle.drafts, requests.Derived)
+            with contextlib.closing(store.connect(self.db)) as conn:
+                rounds += conn.execute(
+                    "SELECT status, continued FROM request WHERE round = 2"
+                ).fetchall()
+
+        self.assertEqual(rounds, [("draft", 0), ("approved", 1)])
+
+
+def _send_long_ago(conn: sqlite3.Connection, person_id: int, broker_key: str) -> None:
+    """What the sender records for a letter handed over 200 days ago, past the interval."""
+    created_at = store.utc_iso(START - timedelta(days=200))
+    letter_id = conn.execute(
+        "INSERT INTO letter (person_id, broker_key, recipient, sender, laws, reference,"
+        " message_id, state, created_at, sent_at)"
+        " VALUES (?, ?, 'privacy@broker.example', ?, '[\"gdpr\"]', 'REF0000001',"
+        " '<1@mail.example.org>', 'sent', ?, ?)",
+        (person_id, broker_key, MAILBOX, created_at, created_at),
+    ).lastrowid
+    conn.execute(
+        "UPDATE request SET status = 'sent', letter_id = ? WHERE broker_key = ?",
+        (letter_id, broker_key),
+    )
 
 
 def applicable_keys(conn: sqlite3.Connection) -> set[str]:

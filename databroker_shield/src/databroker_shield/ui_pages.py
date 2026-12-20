@@ -445,17 +445,20 @@ def _status_section(view: PersonView) -> Markup:
         else _empty(ui_text.NOTHING_TO_DRAFT[view.nothing_to_draft])
     )
     withdraw = (
-        _el(
-            "div",
-            _form(
-                Form.WITHDRAW_APPROVAL,
-                view.tokens,
-                _button(ui_text.WITHDRAW_BUTTON, "secondary"),
-                person=view.person.id,
+        (
+            _el("p", ui_text.WITHDRAW_TEXT, class_="hint"),
+            _el(
+                "div",
+                _form(
+                    Form.WITHDRAW_APPROVAL,
+                    view.tokens,
+                    _button(ui_text.WITHDRAW_BUTTON, "secondary"),
+                    person=view.person.id,
+                ),
+                class_="card-actions",
             ),
-            class_="card-actions",
         )
-        if review.approved
+        if _withdrawable(review)
         else None
     )
     return _card(
@@ -468,6 +471,11 @@ def _status_section(view: PersonView) -> Markup:
         _attention_list(view),
         withdraw,
     )
+
+
+def _withdrawable(review: Review) -> bool:
+    """While something is approved, or later rounds would continue after a sent letter (R16)."""
+    return bool(review.approved) or (review.continuation and review.sent_letters > 0)
 
 
 def _reasons(review: Review) -> Markup | None:
@@ -565,9 +573,19 @@ def _letters_section(view: PersonView) -> Markup | None:
     return _card(
         ui_text.LETTERS_HEADING,
         _el("p", ui_text.LETTERS_EXPLAINED, class_="hint"),
+        _continuation_line(review.continuation),
         (_law_letter(law) for law in review.laws),
         approve,
     )
+
+
+def _continuation_line(on: bool) -> Markup:
+    """Whether the last approval carries into follow-ups and later rounds (R15, R16)."""
+    if on:
+        label, badge, text = ui_text.CONTINUATION_ON, "badge ok", ui_text.CONTINUATION_ON_TEXT
+    else:
+        label, badge, text = ui_text.CONTINUATION_OFF, "badge", ui_text.CONTINUATION_OFF_TEXT
+    return _el("p", _el("span", label, class_=badge), " ", text, class_="continuation")
 
 
 def _approvable(view: PersonView) -> bool:
@@ -1096,6 +1114,7 @@ def _approve_dialog(view: PersonView) -> Markup | None:
         ui_text.APPROVE_HEADING,
         (
             _el("p", ui_text.APPROVE_TEXT),
+            _el("p", ui_text.APPROVE_COVERS),
             _el("ul", counts, class_="reasons"),
             _reasons(review),
             estimate,

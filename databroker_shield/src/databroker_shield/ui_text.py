@@ -310,12 +310,20 @@ ATTENTION_STATES: Mapping[LetterState, str] = {
 DUPLICATE_HINT = "Erneutes Senden kann einen zweiten Brief bringen."
 REQUEUE_BUTTON = "Erneut senden"
 WITHDRAW_BUTTON = "Freigabe zurücknehmen"
+WITHDRAW_TEXT = "Danach ruhen Erinnerungen, Einwände und spätere Runden bis zur nächsten Freigabe."
 
 LETTERS_HEADING = "Briefe"
 LETTERS_EXPLAINED = (
     "So lautet der Brief je Gesetz an jeden Broker, mit Name und bestätigten Mail-Adressen."
     " Broker-Name und Aktenzeichen setzt die App beim Senden ein."
 )
+CONTINUATION_ON = "Automatische Fortsetzung: an"
+CONTINUATION_ON_TEXT = (
+    "Erinnerungen, Einwände und die nächsten Runden gehen ohne neue Freigabe hinaus,"
+    " solange der Brief gleich bleibt."
+)
+CONTINUATION_OFF = "Automatische Fortsetzung: aus"
+CONTINUATION_OFF_TEXT = "Erinnerungen, Einwände und spätere Runden ruhen bis zur nächsten Freigabe."
 RECIPIENTS = "Broker und ihre Adressen"
 FORM_ONLY = "nur per Formular"
 
@@ -328,7 +336,12 @@ APPROVE_BUTTON = "Freigeben…"
 APPROVE_HEADING = "Anträge freigeben"
 APPROVE_TEXT = (
     "Die App sendet jedem Broker einen Brief vom Arbeits-Postfach, nach und nach unter dem"
-    " Tageslimit. Entwürfe, die später entstehen, warten auf die nächste Freigabe."
+    " Tageslimit. Neue Broker warten auf die nächste Freigabe."
+)
+APPROVE_COVERS = (
+    "Die Freigabe gilt auch für Erinnerungen, Einwände gegen verlangte Formulare oder Ausweise,"
+    " ein erneutes Senden nach einer Unzustellbarkeitsmeldung und die nächsten Runden,"
+    " solange der Brief gleich bleibt."
 )
 APPROVE_CONFIRM = "Ja, diese Anträge im Namen der Person senden"
 APPROVE_NOW = "Jetzt freigeben"

@@ -579,8 +579,9 @@ fieldset.field.choices .field-error {
   padding: 4px 0;
 }
 
-/* Whether mail can go out: a badge, then until when and why it pauses. */
-.sending {
+/* Whether mail can go out, or an approval carries on: a badge, then what it means. */
+.sending,
+.continuation {
   display: flex;
   flex-wrap: wrap;
   align-items: center;

@@ -200,6 +200,7 @@ def review(**changes: object) -> Review:
         "digest": DIGEST,
         "attention": (),
         "sent_letters": 0,
+        "continuation": True,
     }
     fields.update(changes)
     return Review(**fields)  # type: ignore[arg-type]
@@ -1480,6 +1481,48 @@ class LettersCardTest(unittest.TestCase):
         self.assertEqual(cancel_button.text, "Abbrechen")
         self.assertEqual((submit.attrs, submit.text), ({"class": "button"}, "Jetzt freigeben"))
 
+    def test_the_approval_dialog_says_what_an_approval_covers(self) -> None:
+        """Covers R16: one approval also covers follow-ups and later rounds."""
+        (dialog,) = by_id(Parsed(person_page(review=READY, sending=True)), "approve-all")
+
+        self.assertIn(
+            "Die App sendet jedem Broker einen Brief vom Arbeits-Postfach, nach und nach unter"
+            " dem Tageslimit. Neue Broker warten auf die nächste Freigabe.",
+            dialog.text,
+        )
+        self.assertIn(
+            "Die Freigabe gilt auch für Erinnerungen, Einwände gegen verlangte Formulare oder"
+            " Ausweise, ein erneutes Senden nach einer Unzustellbarkeitsmeldung und die nächsten"
+            " Runden, solange der Brief gleich bleibt.",
+            dialog.text,
+        )
+
+    def test_the_letters_card_says_whether_the_approval_continues(self) -> None:
+        """Covers R16: on until the owner withdraws, then off until the next approval."""
+        cases = {
+            True: (
+                "Automatische Fortsetzung: an",
+                "badge ok",
+                "Erinnerungen, Einwände und die nächsten Runden gehen ohne neue Freigabe"
+                " hinaus, solange der Brief gleich bleibt.",
+            ),
+            False: (
+                "Automatische Fortsetzung: aus",
+                "badge",
+                "Erinnerungen, Einwände und spätere Runden ruhen bis zur nächsten Freigabe.",
+            ),
+        }
+        for on, (label, badge, sentence) in cases.items():
+            with self.subTest(on=on):
+                shown = dataclasses.replace(READY, continuation=on)
+                parsed = Parsed(person_page(review=shown, sending=True))
+
+                (line,) = parsed.by_class("continuation")
+                self.assertEqual(line.text, f"{label} {sentence}")
+                self.assertIn(line.text, card(parsed, "Briefe").text)
+                first = parsed.elements[parsed.elements.index(line) + 1]
+                self.assertEqual((first.text, first.attrs["class"]), (label, badge))
+
     def test_an_approval_without_the_tick_shows_its_form_as_a_card_with_the_error(self) -> None:
         refused = FormErrors(
             form=Form.APPROVE_ALL,
@@ -1557,12 +1600,43 @@ class ProgressTest(unittest.TestCase):
                 parsed = Parsed(person_page(review=review(approved=approved)))
                 forms = parsed.forms_to("withdraw-approval")
                 self.assertEqual(len(forms), int(offered))
+                hints = [e for e in parsed.by_class("hint") if "ruhen" in e.text]
+                self.assertEqual(len(hints), int(offered))
         form = Parsed(person_page(review=review(approved=3))).form("withdraw-approval")
         self.assertEqual(form.value("person"), "7")
         (button,) = form.by_tag("button")
         self.assertEqual(
             (button.attrs, button.text), ({"class": "button secondary"}, "Freigabe zurücknehmen")
         )
+
+    def test_withdrawing_says_what_stops_until_the_next_approval(self) -> None:
+        """Covers R16."""
+        parsed = Parsed(person_page(review=review(approved=3)))
+
+        (actions,) = parsed.by_class("card-actions")
+        hint = parsed.elements[parsed.elements.index(actions) - 1]
+        self.assertEqual(
+            (hint.tag, hint.attrs, hint.text),
+            (
+                "p",
+                {"class": "hint"},
+                "Danach ruhen Erinnerungen, Einwände und spätere Runden bis zur nächsten Freigabe.",
+            ),
+        )
+        self.assertIn(hint.text + actions.text, card(parsed, "Stand").text)
+
+    def test_withdrawing_is_offered_after_every_letter_went_out_while_rounds_continue(
+        self,
+    ) -> None:
+        """Covers R16: the owner can stop later rounds also when nothing is approved now."""
+        cases = {"continuing": (True, 1), "already off": (False, 0), "nothing sent": (True, 0)}
+        for name, (on, offered) in cases.items():
+            with self.subTest(name):
+                sent = 0 if name == "nothing sent" else 2
+                shown = review(sent=sent, sent_letters=sent, continuation=on)
+                parsed = Parsed(person_page(review=shown))
+
+                self.assertEqual(len(parsed.forms_to("withdraw-approval")), offered)
 
     def test_the_sending_line_says_off_stopped_ready_or_paused_until_when_and_why(self) -> None:
         until = AT + timedelta(hours=24)

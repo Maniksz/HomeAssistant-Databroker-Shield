@@ -155,9 +155,16 @@ class ApprovalTestCase(unittest.TestCase):
         return keys[:count]
 
     def letter(
-        self, broker_key: str, state: LetterState, *, age=timedelta(days=1), link: bool = True
+        self,
+        broker_key: str,
+        state: LetterState,
+        *,
+        age=timedelta(days=1),
+        link: bool = True,
+        person_id: int | None = None,
     ) -> int:
         """A letter to the broker, ``age`` before NOW; linking moves its approved requests to it."""
+        person_id = self.erika if person_id is None else person_id
         self.letters += 1
         created_at = store.utc_iso(NOW - age)
         letter_id = self.conn.execute(
@@ -165,7 +172,7 @@ class ApprovalTestCase(unittest.TestCase):
             " message_id, state, smtp_code, created_at, sent_at)"
             " VALUES (?, ?, 'privacy@broker.example', ?, '[\"gdpr\"]', ?, ?, ?, ?, ?, ?)",
             (
-                self.erika,
+                person_id,
                 broker_key,
                 WORK,
                 f"REF{self.letters:07d}",
@@ -181,7 +188,7 @@ class ApprovalTestCase(unittest.TestCase):
             self.conn.execute(
                 "UPDATE request SET status = ?, letter_id = ? WHERE person_id = ?"
                 " AND broker_key = ? AND status = 'approved'",
-                (status, letter_id, self.erika, broker_key),
+                (status, letter_id, person_id, broker_key),
             )
         return letter_id
 
@@ -633,6 +640,216 @@ class PauseTest(ApprovalTestCase):
 
     def test_no_pause_row_is_no_pause(self) -> None:
         self.assertIsNone(approval.active_pause(self.conn, NOW))
+
+
+PAST_INTERVAL = timedelta(days=183)
+"""A letter this old no longer holds its broker, so the next round is drafted (AE6)."""
+
+
+class ContinueRoundsTest(ApprovalTestCase):
+    """Covers R15, R16 and AE6: one approval carries into later rounds while the stamp holds."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.confirm(self.erika)
+        self.approve()
+
+    def next_round(self, broker_key: str, person_id: int | None = None) -> int:
+        """Send the broker's open requests long ago and derive the next round; its draft's ID."""
+        person_id = self.erika if person_id is None else person_id
+        self.letter(broker_key, LetterState.SENT, age=PAST_INTERVAL, person_id=person_id)
+        derive_drafts(self.conn, now=NOW, person_id=person_id)
+        (request_id,) = [
+            request_id
+            for (request_id,) in self.conn.execute(
+                "SELECT id FROM request WHERE person_id = ? AND broker_key = ?"
+                " AND status = 'draft' AND round > 1",
+                (person_id, broker_key),
+            )
+        ]
+        return request_id
+
+    def continue_rounds(self) -> int:
+        return approval.continue_rounds(self.conn, NOW, WORK)
+
+    def state(self, request_id: int) -> tuple[str, int, int]:
+        return self.conn.execute(
+            "SELECT status, round, continued FROM request WHERE id = ?", (request_id,)
+        ).fetchone()
+
+    def continuation(self, person_id: int) -> int:
+        return self.conn.execute(
+            "SELECT continue_approval FROM person WHERE id = ?", (person_id,)
+        ).fetchone()[0]
+
+    def test_an_equal_stamp_continues_the_round_and_the_sender_picks_it_up(self) -> None:
+        """Covers AE6: round 2, 183 days after round 1, goes out without the owner."""
+        (broker,) = self.brokers(1)
+        draft = self.next_round(broker)
+
+        continued = self.continue_rounds()
+
+        self.assertEqual(continued, 1)
+        self.assertEqual(self.state(draft), ("approved", 2, 1))
+        self.assertEqual(self.stamps(draft), self.expected_stamps(draft))
+        claimable = approval.recheck(self.conn, self.erika, now=NOW, work_mailbox=WORK)
+        self.assertEqual([r.id for r in claimable.brokers[broker]], [draft])
+        self.assertEqual(claimable.dropped, 0)
+        owner_approved = self.conn.execute(
+            "SELECT DISTINCT continued FROM request WHERE status = 'approved' AND round = 1"
+        ).fetchall()
+        self.assertEqual(owner_approved, [(0,)])
+
+    def test_continuing_twice_changes_nothing(self) -> None:
+        draft = self.next_round(self.brokers(1)[0])
+        self.continue_rounds()
+        before = self.requests()
+
+        self.assertEqual(self.continue_rounds(), 0)
+        self.assertEqual(self.requests(), before)
+        self.assertEqual(self.state(draft), ("approved", 2, 1))
+
+    def test_after_a_rename_the_round_waits_for_the_owner(self) -> None:
+        """Covers AE6: the new name changes the letter text, so the stamp differs."""
+        draft = self.next_round(self.brokers(1)[0])
+        people.rename_owned_person(self.conn, self.a, self.erika, "Erika Beispiel")
+
+        self.assertEqual(self.continue_rounds(), 0)
+        self.assertEqual(self.state(draft), ("draft", 2, 0))
+        self.assertEqual(self.stamps(draft), (None, None, None, None))
+
+    def test_a_changed_upstream_recipient_leaves_the_draft_waiting(self) -> None:
+        (broker,) = self.brokers(1)
+        draft = self.next_round(broker)
+        self.set_broker_field(broker, "email", "new-privacy@example.org")
+
+        self.continue_rounds()
+
+        self.assertEqual(self.state(draft), ("draft", 2, 0))
+
+    def test_after_a_withdrawal_rounds_wait_and_after_the_next_approval_they_continue(
+        self,
+    ) -> None:
+        """Covers R16."""
+        first, second = self.brokers(2)
+        self.letter(first, LetterState.SENT, age=PAST_INTERVAL)
+        approval.withdraw_owned(self.conn, self.a, self.erika)
+        derive_drafts(self.conn, now=NOW, person_id=self.erika)
+        (waiting,) = self.request_ids(first)[1:]
+
+        self.continue_rounds()
+
+        self.assertEqual(self.continuation(self.erika), 0)
+        self.assertEqual(self.state(waiting), ("draft", 2, 0))
+
+        self.approve()
+        self.assertEqual(self.continuation(self.erika), 1)
+        self.assertEqual(self.state(waiting), ("approved", 2, 0))
+        later = self.next_round(second)
+
+        self.continue_rounds()
+
+        self.assertEqual(self.state(later), ("approved", 2, 1))
+
+    def test_a_withdrawal_returns_a_continued_request_to_a_plain_draft(self) -> None:
+        draft = self.next_round(self.brokers(1)[0])
+        self.continue_rounds()
+
+        approval.withdraw_owned(self.conn, self.a, self.erika)
+
+        self.assertEqual(self.state(draft), ("draft", 2, 0))
+
+    def test_an_approval_whose_page_changed_does_not_switch_continuation_on(self) -> None:
+        approval.withdraw_owned(self.conn, self.a, self.erika)
+        digest = self.review().digest
+        self.set_broker_field(self.brokers(1)[0], "email", "new-privacy@example.org")
+
+        self.assertIs(self.approve(digest), Approval.CHANGED)
+        self.assertEqual(self.continuation(self.erika), 0)
+
+    def test_a_new_round_one_broker_always_waits(self) -> None:
+        """Only ``approve_owned`` approves a round-1 draft."""
+        new, sent = self.brokers(2)
+        self.conn.execute(
+            "DELETE FROM request WHERE person_id = ? AND broker_key = ?", (self.erika, new)
+        )
+        derive_drafts(self.conn, now=NOW, person_id=self.erika)
+        draft = self.next_round(sent)
+
+        self.continue_rounds()
+
+        (fresh,) = self.request_ids(new)
+        self.assertEqual(self.state(fresh), ("draft", 1, 0))
+        self.assertEqual(self.state(draft), ("approved", 2, 1))
+
+    def test_a_broker_whose_previous_letter_ended_undeliverable_gets_no_automatic_round(
+        self,
+    ) -> None:
+        cases = dict(zip(("undeliverable", "no_result"), self.brokers(2), strict=True))
+        drafts = {}
+        for state, broker in cases.items():
+            drafts[state] = self.next_round(broker)
+            self.conn.execute(
+                "INSERT INTO outcome (letter_id, state, deadline_at)"
+                " SELECT letter_id, ?, ? FROM request WHERE id ="
+                " (SELECT previous_id FROM request WHERE id = ?)",
+                (state, store.utc_iso(NOW), drafts[state]),
+            )
+
+        self.continue_rounds()
+
+        self.assertEqual(self.state(drafts["undeliverable"]), ("draft", 2, 0))
+        self.assertEqual(self.state(drafts["no_result"]), ("approved", 2, 1))
+
+    def test_a_broker_with_two_laws_continues_both_rounds_or_neither(self) -> None:
+        """A letter never goes out with one law while the other law's round waits."""
+        people.add_owned_region(
+            self.conn, self.a, self.erika, people.parse_region_code("california"), now=NOW
+        )
+        derive_drafts(self.conn, now=NOW, person_id=self.erika)
+        self.approve()
+        (changed, kept, *_) = [
+            key
+            for (key,) in self.conn.execute(
+                "SELECT broker_key FROM request WHERE person_id = ? AND status = 'approved'"
+                " GROUP BY broker_key HAVING count(*) = 2 ORDER BY broker_key",
+                (self.erika,),
+            )
+        ]
+        for broker in (changed, kept):
+            self.letter(broker, LetterState.SENT, age=PAST_INTERVAL)
+        derive_drafts(self.conn, now=NOW, person_id=self.erika)
+        drafts = {broker: self.request_ids(broker)[2:] for broker in (changed, kept)}
+        self.assertEqual([len(ids) for ids in drafts.values()], [2, 2])
+        # One law's text changed since round 1; the other's did not.
+        self.conn.execute(
+            "UPDATE request SET approved_text_sha = ? WHERE id ="
+            " (SELECT previous_id FROM request WHERE id = ?)",
+            ("f" * 64, drafts[changed][0]),
+        )
+
+        self.continue_rounds()
+
+        self.assertEqual([self.state(d) for d in drafts[changed]], [("draft", 2, 0)] * 2)
+        self.assertEqual([self.state(d) for d in drafts[kept]], [("approved", 2, 1)] * 2)
+
+    def test_owner_a_approving_never_continues_a_person_of_owner_b(self) -> None:
+        self.confirm(self.max)
+        approval.approve_owned(
+            self.conn, self.b, self.max, self.review(self.max).digest, now=NOW, work_mailbox=WORK
+        )
+        broker = self.brokers(1)[0]
+        max_draft = self.next_round(broker, self.max)
+        approval.withdraw_owned(self.conn, self.b, self.max)
+        approval.withdraw_owned(self.conn, self.a, self.erika)
+
+        self.approve()
+        erika_draft = self.next_round(broker)
+        self.continue_rounds()
+
+        self.assertEqual(self.continuation(self.max), 0)
+        self.assertEqual(self.state(max_draft), ("draft", 2, 0))
+        self.assertEqual(self.state(erika_draft), ("approved", 2, 1))
 
 
 class CrossOwnerTest(ApprovalTestCase):

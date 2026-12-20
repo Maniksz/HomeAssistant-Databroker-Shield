@@ -15,7 +15,7 @@ regions. Its attributes are counts only:
   delivery is unknown or refused;
 - ``sent``: requests whose letter the mail server took;
 - ``needs_attention``: letters whose delivery is unknown or refused and that
-  still hold requests.
+  still hold requests, plus each later round that waits for approval.
 
 The work mailbox sensor counts the brokers with evidence for the configured
 mailbox address. Its attributes are ``sending``, a ``SendingWord``, and
@@ -152,12 +152,28 @@ class Notices:
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class RoundNotice:
+    """A later round of one person that waits for the owner's approval; it names no broker."""
+
+    scope: PersonScope
+    request_ids: tuple[int, ...]
+    """The round's drafts; recorded as notified once Core accepted the digest."""
+
+    def __post_init__(self) -> None:
+        if not self.request_ids:
+            raise ValueError("a round notice needs at least one draft")
+
+
+type Pending = Notices | RoundNotice
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class Digest:
     """One notification for a whole cycle. Create with ``digest``."""
 
     title: str
     message: str
-    notices: tuple[Notices, ...]
+    notices: tuple[Pending, ...]
     """What the digest announces; recorded in the ledger once Core accepted it."""
 
 
@@ -266,8 +282,11 @@ def diff(desired: Mapping[str, EntityState], sent: Mapping[str, EntityState | No
     )
 
 
-def digest(notices: Sequence[Notices]) -> Digest | None:
-    """One title and one line per scope with its number of new brokers; None without notices."""
+def digest(notices: Sequence[Pending]) -> Digest | None:
+    """One title, one line per scope with its number of new brokers and one per waiting round.
+
+    None without notices.
+    """
     if not notices:
         return None
     return Digest(
@@ -277,8 +296,10 @@ def digest(notices: Sequence[Notices]) -> Digest | None:
     )
 
 
-def _digest_line(notices: Notices) -> str:
+def _digest_line(notices: Pending) -> str:
     scope = notices.scope
+    if isinstance(notices, RoundNotice):
+        return f"{clean_name(scope.name)}: Eine neue Runde wartet im Panel auf Freigabe."
     shown = _WORK_MAILBOX_NAME if isinstance(scope, WorkMailboxScope) else clean_name(scope.name)
     count = len(notices.broker_keys)
     return f"{shown}: 1 neuer Broker" if count == 1 else f"{shown}: {count} neue Broker"

@@ -1,7 +1,8 @@
 """The unattended app: a cycle of broker sync, draft derivation and inbox scan, repeated forever.
 
 A cycle opens the database, syncs the broker list from upstream, derives every
-person's drafts whether the sync worked or not, scans the mailbox when one is
+person's drafts whether the sync worked or not, continues the next rounds an
+approval still covers when sending is set up, scans the mailbox when one is
 configured, and closes the database again, so no WAL file remains during the
 sleep. Each step ends in exactly one outcome, and a
 failed step never stops the loop: an expected error keeps its one-line
@@ -17,9 +18,9 @@ from datetime import UTC, datetime, timedelta
 from enum import Enum
 from typing import NoReturn, TextIO
 
-from databroker_shield import fetch, report, requests, scan, store
+from databroker_shield import approval, fetch, report, requests, scan, store
 from databroker_shield.imap_client import Factory, MailboxError
-from databroker_shield.settings import AppOptions, MailboxSettings, Upstream
+from databroker_shield.settings import AppOptions, MailboxSettings, SmtpSettings, Upstream
 from databroker_shield.upstream import ParseError
 
 MAX_WARNINGS = 20
@@ -102,7 +103,7 @@ def run_cycle(
     with closing(opened) as conn:
         synced = _guarded(lambda: _sync(conn, options.upstream, opener, clock), _SYNC_ERRORS)
         # After the sync whatever its outcome: a date gate or an ended interval counts too.
-        drafted = _guarded(lambda: requests.derive_drafts(conn, now=clock()), _DRAFT_ERRORS)
+        drafted = _guarded(lambda: _derive(conn, options.smtp, clock()), _DRAFT_ERRORS)
         scanned = _scan(conn, options.mailbox, imap_factory)
     return CycleReport(started=started, sync=synced, drafts=drafted, scan=scanned)
 
@@ -113,6 +114,17 @@ def _sync(
     files = fetch.fetch_from_github(upstream.repo, upstream.ref, opener=opener)
     result = store.sync_fetched(conn, files, now=clock())
     return SyncDone(source=files.source, commit_sha=files.commit_sha, result=result)
+
+
+def _derive(conn: sqlite3.Connection, smtp: SmtpSettings | None, now: datetime) -> requests.Derived:
+    """Derive every person's drafts, then continue next rounds; only the derivation is reported.
+
+    The stamp needs the work address, so without SMTP settings nothing continues (KTD9).
+    """
+    derived = requests.derive_drafts(conn, now=now)
+    if smtp is not None:
+        approval.continue_rounds(conn, now, smtp.address)
+    return derived
 
 
 def _scan(
