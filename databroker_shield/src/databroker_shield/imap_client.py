@@ -1,23 +1,44 @@
 """The one IMAP connection: log in, read folders and mails read-only, log out.
 
 A thin adapter over ``imaplib``. It sends only CAPABILITY, LOGIN, LIST,
-EXAMINE, UID SEARCH, UID FETCH and LOGOUT, and fetches only UID, receipt date
-and the ``From`` header with ``BODY.PEEK``, so the mailbox is never changed.
-Every failure becomes a ``MailboxError`` with a fixed one-line message and no
-chained exception, so neither server text nor the password reaches the user.
+EXAMINE, UID SEARCH, UID FETCH and LOGOUT. UID SEARCH asks for all UIDs or for
+mail that refers to the app's letters (HEADER, SUBJECT, FROM, BODY, OR,
+SINCE). UID FETCH asks for UID, receipt date and the ``From`` header; for a
+candidate, the reply headers and ``BODYSTRUCTURE``; and for an attributed
+candidate, parts capped at ``PART_CAP`` octets. Every body fetch uses
+``BODY.PEEK``, so the mailbox is never changed. Every failure becomes a
+``MailboxError`` with a fixed one-line message and no chained exception, so
+neither server text nor the password reaches the user. Reading a candidate's
+answer is left to the caller, so one unreadable mail cannot fail the others.
 """
 
 import contextlib
 import imaplib
 import ssl
 from collections.abc import Callable, Iterator, Sequence
+from datetime import datetime
 from enum import StrEnum
 
-from databroker_shield.imap_wire import FetchBatch, Folder, parse_fetch, parse_list, parse_search
+from databroker_shield.imap_wire import (
+    FetchBatch,
+    Fetched,
+    Folder,
+    candidate_searches,
+    parse_fetch,
+    parse_fetch_items,
+    parse_list,
+    parse_search,
+)
 from databroker_shield.settings import MailboxSettings
 
 TIMEOUT_SECONDS = 30
 FETCH_ITEMS = "(UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM)])"
+HEAD_ITEMS = (
+    "(UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM MESSAGE-ID IN-REPLY-TO REFERENCES SUBJECT"
+    " AUTO-SUBMITTED PRECEDENCE LIST-UNSUBSCRIBE CONTENT-TYPE)] BODYSTRUCTURE)"
+)
+PART_CAP = 16 * 1024
+"""Octets of one part a reply's class is read from; the rest is never fetched."""
 
 type Factory = Callable[[str, int], imaplib.IMAP4]
 
@@ -68,6 +89,33 @@ class Mailbox:
         uid_set = ",".join(map(str, uids))
         with _failures(MailboxFailure.PROTOCOL):
             return parse_fetch(_ok(self._conn.uid("FETCH", uid_set, FETCH_ITEMS)))
+
+    def candidates(
+        self, *, message_ids: Sequence[str], references: Sequence[str], since: datetime
+    ) -> tuple[int, ...]:
+        """The UIDs in the examined folder of mail that refers to one of the app's letters."""
+        searches = candidate_searches(message_ids=message_ids, references=references, since=since)
+        found: set[int] = set()
+        with _failures(MailboxFailure.PROTOCOL):
+            for criteria in searches:
+                found.update(parse_search(_ok(self._conn.uid("SEARCH", criteria))))
+        return tuple(sorted(found))
+
+    def heads(self, uids: Sequence[int]) -> tuple[Fetched, ...]:
+        """Step 1 for candidates; read each answer with ``imap_wire.parse_head``."""
+        return self._fetch_items(uids, HEAD_ITEMS)
+
+    def sections(self, uids: Sequence[int], sections: Sequence[str]) -> tuple[Fetched, ...]:
+        """Step 2: the first ``PART_CAP`` octets of each section, such as ``1`` or ``3.HEADER``."""
+        peeks = " ".join(f"BODY.PEEK[{section}]<0.{PART_CAP}>" for section in sections)
+        return self._fetch_items(uids, f"(UID {peeks})")
+
+    def _fetch_items(self, uids: Sequence[int], items: str) -> tuple[Fetched, ...]:
+        if not uids:
+            return ()
+        uid_set = ",".join(map(str, uids))
+        with _failures(MailboxFailure.PROTOCOL):
+            return parse_fetch_items(_ok(self._conn.uid("FETCH", uid_set, items)))
 
 
 @contextlib.contextmanager

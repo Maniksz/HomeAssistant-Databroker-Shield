@@ -1,5 +1,7 @@
 """End-to-end tests of the read-only scan: real imaplib against a loopback fake server."""
 
+import base64
+import contextlib
 import gc
 import imaplib
 import shutil
@@ -9,16 +11,19 @@ import subprocess
 import tempfile
 import unittest
 import weakref
+from collections.abc import Iterator
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest import mock
 
-from databroker_shield import ha_store, imap_client, people, scan, store
+from databroker_shield import ha_store, imap_client, imap_wire, people, scan, store
 from databroker_shield.evidence import Outcome
 from databroker_shield.ha_state import WORK_MAILBOX, Notices
 from databroker_shield.imap_client import MailboxError
+from databroker_shield.imap_wire import choose_folders
 from databroker_shield.matching import FolderRole, Strength
+from databroker_shield.replies import Dsn
 from databroker_shield.settings import MailboxSettings, Secret
 from tests.imap_fake import (
     BODY_SENTINEL,
@@ -30,6 +35,7 @@ from tests.imap_fake import (
     FakeMail,
     mail,
     plain_imap,
+    raw_mail,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures" / "upstream"
@@ -608,6 +614,219 @@ class SyncThenScanTest(ScanTestCase):
         self.assertEqual(str(caught.exception), "no brokers known yet; run sync first")
         # The command line still reports it through its LookupError catch.
         self.assertIsInstance(caught.exception, LookupError)
+
+
+OWN_ID = "<k5w2original@mail.example.org>"
+FOLLOW_UP_ID = "<p3q7followup@mail.example.org>"
+REFERENCE = "ABCDEFGHJK"
+LETTER_SENT = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
+DELETED = "Ihre Daten wurden gelöscht. "
+
+
+def _raw(*lines: str, body: bytes = b"") -> bytes:
+    return "\r\n".join(lines).encode() + b"\r\n\r\n" + body
+
+
+def _report(returned_id: str, references: str = OWN_ID) -> bytes:
+    """A delivery-status report on the mail ``returned_id``, as a mail system sends it."""
+    return _raw(
+        "From: Mail Delivery Subsystem <mailer-daemon@relay.example.org>",
+        f"To: {MAILBOX}",
+        "Subject: Delivery Status Notification (Failure)",
+        "Message-ID: <report-1@relay.example.org>",
+        'Content-Type: multipart/report; report-type=delivery-status; boundary="r1"',
+        body=_raw(
+            "--r1",
+            'Content-Type: text/plain; charset="UTF-8"',
+            "",
+            "Your message was not delivered.",
+            "--r1",
+            "Content-Type: message/delivery-status",
+            "",
+            "Reporting-MTA: dns; relay.example.org",
+            "",
+            "Final-Recipient: rfc822; privacy@broker.example",
+            "Action: failed",
+            "Status: 5.1.1",
+            "--r1",
+            "Content-Type: text/rfc822-headers",
+            "",
+            f"From: {MAILBOX}",
+            f"Message-ID: {returned_id}",
+            f"References: {references}",
+            "Subject: Reminder [DBS-ABCDEFGHJK]",
+            "",
+            "--r1--",
+        ),
+    )
+
+
+def _candidate_folder() -> list[FakeMail]:
+    text = DELETED.encode() * 2000
+    encoded = base64.encodebytes(text).replace(b"\n", b"\r\n")
+    return [
+        raw_mail(
+            11,
+            _raw(
+                "From: Privacy <privacy@broker.example>",
+                f"In-Reply-To: {OWN_ID}",
+                f"Subject: Re: {SUBJECT_SENTINEL}",
+                'Content-Type: multipart/alternative; boundary="a1"',
+                body=_raw(
+                    "--a1",
+                    'Content-Type: text/plain; charset="UTF-8"',
+                    "Content-Transfer-Encoding: quoted-printable",
+                    "",
+                    "Ihre Daten wurden gel=C3=B6scht.",
+                    "--a1",
+                    'Content-Type: text/html; charset="UTF-8"',
+                    "",
+                    f"<p>{BODY_SENTINEL}</p>",
+                    "--a1--",
+                ),
+            ),
+            day=2,
+        ),
+        raw_mail(
+            12,
+            _raw(
+                "From: Helpdesk <tickets@helpdesk.example>",
+                f"Subject: Ticket 991: [DBS-{REFERENCE}]",
+                body=b"We received your request.\r\n",
+            ),
+            day=3,
+        ),
+        raw_mail(13, _report(FOLLOW_UP_ID), day=4),
+        # Backscatter: a report on a mail the app never sent.
+        raw_mail(14, _report("<forged@mail.example.org>", "<other@mail.example.org>"), day=4),
+        # Quotes the app's Message-ID in its text, but no mail system sent it.
+        raw_mail(
+            15,
+            _raw("From: friend@unrelated.example", "Subject: fwd", body=OWN_ID.encode()),
+            day=4,
+        ),
+        # Threads to the letter, but arrived before it.
+        raw_mail(
+            16, _raw("From: privacy@broker.example", f"In-Reply-To: {OWN_ID}"), day=20, month="Nov"
+        ),
+        raw_mail(
+            17,
+            _raw(
+                "From: privacy@broker.example",
+                f"References: {OWN_ID}",
+                "Content-Type: text/plain; charset=utf-8",
+                "Content-Transfer-Encoding: base64",
+                body=encoded,
+            ),
+            day=5,
+        ),
+    ]
+
+
+class CandidateClientTest(ScanTestCase):
+    """Covers R1 and R3: candidates by server-side search, read in two capped steps."""
+
+    @contextlib.contextmanager
+    def examined(self, server: FakeImapServer) -> Iterator[imap_client.Mailbox]:
+        settings = MailboxSettings(
+            host="127.0.0.1",
+            port=server.port,
+            user=MAILBOX,
+            password=Secret(SENTINEL),
+            address=MAILBOX,
+        )
+        with imap_client.open_mailbox(settings, plain_imap) as mailbox:
+            mailbox.uids(choose_folders(mailbox.folders())[MAIN])
+            yield mailbox
+
+    def candidates(self, mailbox: imap_client.Mailbox) -> tuple[int, ...]:
+        return mailbox.candidates(
+            message_ids=[OWN_ID, FOLLOW_UP_ID], references=[REFERENCE], since=LETTER_SENT
+        )
+
+    def test_search_finds_replies_by_thread_and_reference_and_only_reports_on_own_mail(
+        self,
+    ) -> None:
+        server = self.serve(_gmail(_candidate_folder(), []))
+
+        with self.examined(server) as mailbox:
+            found = self.candidates(mailbox)
+
+        self.assertEqual(found, (11, 12, 13, 17))
+        searches = [line for line in server.log if b" UID SEARCH " in line and b"ALL" not in line]
+        reports = [line for line in searches if b"BODY" in line]
+        self.assertEqual(len(reports), 1)
+        self.assertIn(b'FROM "mailer-daemon" OR BODY "' + OWN_ID.encode(), reports[0])
+        self.assertTrue(all(b" SINCE 30-Nov-2026 " in line for line in searches))
+
+    def test_candidates_are_read_in_two_steps_without_changing_the_mailbox(self) -> None:
+        server = self.serve(_gmail(_candidate_folder(), []))
+
+        with self.examined(server) as mailbox:
+            found = self.candidates(mailbox)
+            heads = {head.uid: head for head in map(imap_wire.parse_head, mailbox.heads(found))}
+            reply = heads[11].structure
+            [text] = mailbox.sections([11], [imap_wire.text_part(reply).section])
+            report_parts = imap_wire.dsn_parts(heads[13].structure)
+            [report] = mailbox.sections([13], report_parts.sections)
+
+        self.assertEqual(sorted(heads), [11, 12, 13, 17])
+        self.assertEqual(heads[11].in_reply_to, (OWN_ID,))
+        self.assertEqual(heads[12].subject, f"Ticket 991: [DBS-{REFERENCE}]")
+        self.assertEqual(
+            imap_wire.read_text(text, imap_wire.text_part(reply)), "Ihre Daten wurden gelöscht."
+        )
+        self.assertEqual(
+            imap_wire.parse_dsn(report, report_parts),
+            imap_wire.DsnReport(
+                recipients=(Dsn(action="failed", status="5.1.1"),),
+                returned_message_id=FOLLOW_UP_ID,
+            ),
+        )
+        self.assertLessEqual(set(server.commands()), ALLOWED)
+        self.assertIn(b"EXAMINE", server.commands())
+        fetches = [line for line in server.log if b" UID FETCH " in line]
+        self.assertEqual([line.split(b" ")[3] for line in fetches], [b"11,12,13,17", b"11", b"13"])
+        for line in fetches:
+            self.assertEqual(line.count(b"BODY["), 0)
+            self.assertGreater(line.count(b"BODY.PEEK["), 0)
+
+    def test_a_part_larger_than_the_cap_is_fetched_only_up_to_the_cap(self) -> None:
+        server = self.serve(_gmail(_candidate_folder(), []))
+
+        with self.examined(server) as mailbox:
+            [head] = map(imap_wire.parse_head, mailbox.heads([17]))
+            part = imap_wire.text_part(head.structure)
+            [fetched] = mailbox.sections([17], [part.section])
+
+        self.assertEqual(len(fetched.items["BODY[1]<0>"]), imap_client.PART_CAP)
+        self.assertIn(b" (UID BODY.PEEK[1]<0.16384>)", server.log[-2])
+        text = imap_wire.read_text(fetched, part)
+        self.assertGreater(len(text), 11000)
+        self.assertTrue((DELETED * 2000).startswith(text))
+
+    def test_twelve_hundred_letters_are_searched_in_commands_the_server_accepts(self) -> None:
+        ids = [f"<{index:026d}@mail.example.org>" for index in range(1200)]
+        folder = [
+            raw_mail(1, _raw("From: privacy@broker.example", f"In-Reply-To: {ids[-1]}"), day=2),
+            raw_mail(2, _raw("From: privacy@broker.example", f"References: {ids[600]}"), day=2),
+        ]
+        server = self.serve(_gmail(folder, []))
+
+        with self.examined(server) as mailbox:
+            found = mailbox.candidates(message_ids=ids, references=[], since=LETTER_SENT)
+
+        self.assertEqual(found, (1, 2))
+        self.assertGreater(sum(b" UID SEARCH " in line for line in server.log), 10)
+
+    def test_no_candidate_sends_no_fetch(self) -> None:
+        server = self.serve(_gmail([], []))
+
+        with self.examined(server) as mailbox:
+            self.assertEqual(mailbox.heads([]), ())
+            self.assertEqual(mailbox.sections([], ["1"]), ())
+
+        self.assertNotIn(b"UID FETCH", server.commands())
 
 
 class ConnectionLifetimeTest(ScanTestCase):
