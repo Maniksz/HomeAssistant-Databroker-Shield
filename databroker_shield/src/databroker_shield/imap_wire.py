@@ -40,6 +40,13 @@ SEARCH_LIMIT = 8000
 RFC 7162 section 4 asks clients to keep a command line to about 8192 octets;
 the rest is room for the tag, ``UID SEARCH`` and CRLF.
 """
+SEARCH_KEYS = 50
+"""Keys joined by ``OR`` per command.
+
+Gmail answered a chain of 100 keys and refused one of 127 with ``BAD Could not
+parse command`` (read-only probe against Gmail, 2026-12-20); half of what it
+accepted leaves room for other servers.
+"""
 
 _LIST_LINE = re.compile(rb'\(([^)]*)\) (?:"(?:[^"\\]|\\.)*"|NIL) (.+)')
 _MESSAGE_START = re.compile(rb"\d+ \(")
@@ -279,7 +286,7 @@ def candidate_searches(
     Replies are found by threading header or by the reference in the subject;
     delivery-status reports only from a mailer daemon that quotes one of the
     app's Message-IDs, so a report on mail the app never sent is not found.
-    Each criteria string stays within ``SEARCH_LIMIT`` and carries ``SINCE``.
+    Each criteria string stays within ``SEARCH_LIMIT`` and ``SEARCH_KEYS`` and carries ``SINCE``.
     ``SINCE`` compares dates in the server's zone, so it starts a day before
     ``since``. A value that is not in the app's own format raises ``ValueError``.
     """
@@ -408,13 +415,13 @@ def _imap_date(day: date) -> str:
 
 
 def _chunks(prefix: str, keys: Sequence[str]) -> Iterator[str]:
-    """``prefix`` and ``OR`` chains of ``keys``, each at most ``SEARCH_LIMIT`` long."""
+    """``prefix`` and ``OR`` chains of ``keys``, within ``SEARCH_KEYS`` and ``SEARCH_LIMIT``."""
     chunk: list[str] = []
     length = len(prefix)
     for key in keys:
         # " key", and "OR " for every key after the first.
         added = len(key) + 1 + (3 if chunk else 0)
-        if chunk and length + added > SEARCH_LIMIT:
+        if chunk and (length + added > SEARCH_LIMIT or len(chunk) == SEARCH_KEYS):
             yield _or_chain(prefix, chunk)
             chunk, length, added = [], len(prefix), len(key) + 1
         chunk.append(key)

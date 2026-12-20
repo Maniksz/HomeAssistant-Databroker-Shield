@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.2
+
+Fixed:
+
+- **Scans no longer fail on Gmail once many letters are open.** The reply search joined up to about 285 search terms with `OR` in one command. A read-only check against Gmail showed that it accepts 100 such terms and refuses 127 with `BAD`, which failed the whole scan and stopped every follow-up from about 40 open letters on. Each search now joins at most 50 terms; more open letters mean more, shorter searches.
+
 ## 0.7.1
 
 Upgrade note:

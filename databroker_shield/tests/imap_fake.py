@@ -4,7 +4,8 @@ It speaks plain IMAP on 127.0.0.1 by default, or IMAP over TLS on any
 address when given a server-side TLS context, and logs every command line. Anything
 outside CAPABILITY, LOGIN, LIST, EXAMINE, UID SEARCH, UID FETCH of the
 reader's fetch items, and LOGOUT gets BAD, and so does a line over 8192 octets.
-UID SEARCH knows ALL, OR, HEADER, SUBJECT, FROM, BODY and SINCE. UID FETCH
+UID SEARCH knows ALL, OR, HEADER, SUBJECT, FROM, BODY and SINCE; like Gmail, it
+answers BAD to more than ``OR_KEYS_ACCEPTED`` keys joined by ``OR``. UID FETCH
 knows exactly the sender fetch, exactly the candidate header fetch, and capped
 ``BODY.PEEK`` sections; a fetch without ``PEEK`` gets BAD. A mail is either a
 sender with a fixed subject and body, so tests can prove that neither reaches
@@ -37,6 +38,8 @@ BROKER_MAIL = "News <news@mail.33mileradius.com>"
 _COMMAND = re.compile(rb"([A-Za-z0-9]+) ((?i:UID )?[A-Za-z]+)(?: (.*))?")
 _PART_ITEMS = re.compile(rb"\(UID((?: BODY\.PEEK\[\d+(?:\.\d+)*(?:\.HEADER)?\]<0\.\d+>)+)\)")
 _PART_ITEM = re.compile(rb"BODY\.PEEK\[([^\]]+)\]<0\.(\d+)>")
+OR_KEYS_ACCEPTED = 100
+"""Gmail answered 100 keys joined by OR and refused 127 with BAD (probe, 2026-12-20)."""
 _SEARCH_TOKEN = re.compile(rb'"((?:[^"\\]|\\.)*)"|([^ "]+)')
 _HEADERS = email.parser.HeaderParser(policy=email.policy.compat32)
 
@@ -405,6 +408,8 @@ def _search(folder: FakeFolder, argument: bytes) -> bytes | None:
         quoted.replace(b'\\"', b'"').replace(b"\\\\", b"\\") if atom == b"" else atom
         for quoted, atom in _SEARCH_TOKEN.findall(argument)
     )
+    if _SEARCH_TOKEN.findall(argument).count((b"", b"OR")) >= OR_KEYS_ACCEPTED:
+        return None
     try:
         keys = [_key(word, tokens) for word in tokens]
     except ValueError, StopIteration:

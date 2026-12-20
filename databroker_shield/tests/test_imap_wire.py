@@ -6,6 +6,7 @@ import unittest
 from datetime import UTC, datetime
 
 from databroker_shield.imap_wire import (
+    SEARCH_KEYS,
     SEARCH_LIMIT,
     CandidateParseError,
     Folder,
@@ -410,7 +411,7 @@ class CandidateSearchTest(unittest.TestCase):
                 [search] = candidate_searches(message_ids=[], references=["ABCDEFGHJK"], since=sent)
                 self.assertTrue(search.startswith(f"SINCE {day} SUBJECT"))
 
-    def test_twelve_hundred_letters_are_split_into_chunks_under_the_line_limit(self) -> None:
+    def test_twelve_hundred_letters_are_split_into_chunks_under_both_limits(self) -> None:
         ids = [f"<{index:026d}@mail.example.org>" for index in range(1200)]
         references = [
             "".join(_BASE32[(index >> (5 * shift)) & 31] for shift in range(10))
@@ -427,6 +428,7 @@ class CandidateSearchTest(unittest.TestCase):
             self.assertLessEqual(len(f"Z9999 UID SEARCH {criteria}\r\n"), 8192)
             self.assertTrue(criteria.startswith("SINCE 30-Nov-2026 "))
             chunk = _keys(criteria)
+            self.assertLessEqual(len(chunk), SEARCH_KEYS)
             self.assertEqual(criteria.split().count("OR"), len(chunk) - 1)
             keys += chunk
         self.assertEqual(len(keys), len(set(keys)))
