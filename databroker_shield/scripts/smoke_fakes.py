@@ -31,6 +31,10 @@ and ``SMOKE_SENTINEL``, takes mail only after that login, and records every
 session: each command line, the ``AUTH`` line included, and each message with
 the reply it got. The control port dumps the sessions and scripts the reply to
 the next message's content, such as ``550 5.4.5``, once.
+
+The control port also appends a raw RFC 822 mail to a folder of the fake IMAP
+server, under the next UID and a given INTERNALDATE (KTD14), so the smoke can
+answer a letter the fake mail server took.
 """
 
 import argparse
@@ -288,13 +292,16 @@ def start_smtp(record: SmtpRecord, context: ssl.SSLContext) -> None:
 class CoreControl(http.server.BaseHTTPRequestHandler):
     """``GET /dump`` and ``POST`` ``/clear``, ``/down?seconds=N``, ``/delete-status?status=N``,
     ``/yaml?on=0|1``, ``/safe?on=0|1`` and ``/seed?res_type=T&url=U``; for the mail server
-    ``GET /smtp`` and ``POST /smtp-reply?reply=R``, without ``reply`` to take mail again.
+    ``GET /smtp`` and ``POST /smtp-reply?reply=R``, without ``reply`` to take mail again;
+    for the IMAP server ``POST /imap-append?folder=F&internaldate=D`` with the raw mail as
+    the body, ``F`` the folder's name without quotes; it answers the new mail's UID.
 
     Never under /core/api.
     """
 
     core: CoreState
     smtp: SmtpRecord
+    folders: list[FakeFolder]
 
     def do_GET(self) -> None:
         if self.path == "/smtp":
@@ -326,6 +333,9 @@ class CoreControl(http.server.BaseHTTPRequestHandler):
             model.add(query["res_type"], query["url"])
             self._send(b"{}")
             return
+        if parts.path == "/imap-append":
+            self._append(query)
+            return
         if parts.path == "/smtp-reply":
             with self.smtp.lock:
                 self.smtp.next_reply = query.get("reply")
@@ -350,6 +360,18 @@ class CoreControl(http.server.BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:
         pass
 
+    def _append(self, query: dict[str, str]) -> None:
+        """Put the body into the named folder as a new mail, after every UID it holds."""
+        raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        found = [folder for folder in self.folders if folder.token.strip('"') == query["folder"]]
+        if len(found) != 1:
+            self.send_error(404)
+            return
+        mails = found[0].mails
+        uid = max((mail.uid for mail in mails), default=0) + 1
+        mails.append(FakeMail(uid=uid, internaldate=query["internaldate"], sender="", raw=raw))
+        self._send(json.dumps({"uid": uid}).encode())
+
     def _send(self, payload: bytes) -> None:
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -358,11 +380,12 @@ class CoreControl(http.server.BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
-def start_core(token: str, smtp: SmtpRecord) -> None:
-    """Serve the fake Core on port 80 and the control of it and the mail server on 8081."""
+def start_core(token: str, smtp: SmtpRecord, folders: list[FakeFolder]) -> None:
+    """Serve the fake Core on port 80 and the control of it and the mail servers on 8081."""
     core = CoreState(token)
     for port, handler in ((CORE_PORT, FakeCore), (CONTROL_PORT, CoreControl)):
-        bound = type(handler.__name__, (handler,), {"core": core, "smtp": smtp})
+        members = {"core": core, "smtp": smtp, "folders": folders}
+        bound = type(handler.__name__, (handler,), members)
         server = http.server.ThreadingHTTPServer(("0.0.0.0", port), bound)
         threading.Thread(target=server.serve_forever, daemon=True).start()
 
@@ -397,7 +420,7 @@ def main() -> None:
     ).start()
     smtp = SmtpRecord(os.environ["SMOKE_USER"], os.environ["SMOKE_SENTINEL"])
     start_smtp(smtp, context)
-    start_core(os.environ["SMOKE_TOKEN"], smtp)
+    start_core(os.environ["SMOKE_TOKEN"], smtp, folders)
     if args.github == "off":
         print("fakes ready: imap, smtp, core", flush=True)
         threading.Event().wait()

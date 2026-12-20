@@ -27,12 +27,20 @@
 # Supervisor gives a local app.
 #
 # The sidecar also answers as smtp.test, a TLS mail server on 465 that takes the
-# sentinel login only and records every session (KTD14). The send section, last,
+# sentinel login only and records every session (KTD14). The send section
 # drives scripts/smoke_send.py: a code confirms a person's address, two letters
 # go out at a daily limit of 3 and a third does not, a 550 5.4.5 pauses sending
 # also across a restart, and the password, the token and the code show only
 # where they belong. Its letters go to broker addresses from the fixture, which
 # only this fake on the internal network ever sees.
+#
+# The replies section, after it, drives scripts/smoke_replies.py on the same fake
+# and data: the control port puts a "we have deleted" reply to the first letter
+# and a 5.2.2 report on the second into the fake IMAP server's main folder, a
+# restart runs a cycle, and the panel and the sensors show the first letter
+# deleted and the second bounced with its resend as the next step (AE1, AE5).
+# The resend itself waits a day on the real clock, so the unit tests prove it.
+# No word of either mail may reach /data or the app log.
 #
 # Usage: scripts/docker_smoke.sh   (exits 0 when every check passed)
 
@@ -220,6 +228,20 @@ send_check() {
         --entrypoint /usr/local/bin/python3 \
         "$IMAGE" /smoke/scripts/smoke_send.py --host "$APP_IP" --control "$CONTROL" \
         --work-address "$ADDRESS" "$@"
+}
+
+# Run scripts/smoke_replies.py like smoke_send.py: at the Supervisor's address,
+# with the send data and the saved app log read-only.
+replies_check() {
+    "$DOCKER" run --rm --name "$CLIENT" --platform "$PLATFORM" --log-opt max-size=1m \
+        --network "$NETWORK" --ip "$INGRESS_IP" \
+        -v "$APP_DIR/scripts:/smoke/scripts:ro" \
+        -v "$SCRATCH/send:/data:ro" \
+        -v "$SCRATCH/send-log:/smoke/log:ro" \
+        -e SMOKE_SENTINEL="$SENTINEL" \
+        -e SMOKE_TOKEN="$TOKEN" \
+        --entrypoint /usr/local/bin/python3 \
+        "$IMAGE" /smoke/scripts/smoke_replies.py --host "$APP_IP" --control "$CONTROL" "$@"
 }
 
 # Run the CLI on a data directory while no app container uses it.
@@ -757,6 +779,20 @@ for file in "$SCRATCH/send"/*; do
     if grep -qaF -- "$SENTINEL" "$file"; then fail "sentinel in $(basename "$file")"; fi
 done
 pass "no token in /data; no sentinel besides options.json"
+
+step "Replies: a deleted answer and a 5.2.2 bounce reach the panel and the sensors (AE1, AE5)"
+# The app is stopped and the fake still holds both letters. The pause holds, so
+# the restart sends nothing; its cycle's scan reads the two mails.
+bounced=$(replies_check inject)
+pass "a reply to the first letter and a report on the second, arrived $bounced"
+"$DOCKER" start "$APP" >/dev/null
+replies_check outcomes --user "$USER_A" --bounced "$bounced"
+
+step "Replies: no word of either mail in /data or the app log (AE1)"
+"$DOCKER" stop -t 10 "$APP" >/dev/null
+"$DOCKER" logs "$APP" >"$SCRATCH/send-log/app.log" 2>&1
+no_sentinel "$(<"$SCRATCH/send-log/app.log")" "app log"
+replies_check stored
 "$DOCKER" rm -f "$APP" >/dev/null
 
 printf '\nSmoke run passed.\n'
