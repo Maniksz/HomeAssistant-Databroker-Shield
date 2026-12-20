@@ -1,0 +1,354 @@
+"""The class of a broker's reply, decided by fixed German and English rules.
+
+Pure module: a reply's relevant header values and decoded text in, one class
+out. No database, no clock, no network, no AI. The text lives only in memory;
+``Reply`` keeps it out of its repr so it cannot leak into a log.
+
+A delivery-status report is decided by its action and status alone, never by
+its text, which quotes the app's own letter. A failed 5.1.x report means the
+address does not exist, any other failed 5.x.x report is another hard bounce,
+and every other report (delayed, delivered, a 4.x.x status) is no reply at all,
+so ``classify`` returns ``None`` for it and the caller ignores the mail.
+
+Every other reply goes through the phrase families in a fixed order, the first
+family that holds wins, and a reply no family holds for is "answered". Unsure
+means answered, because answered keeps the reminder path alive while a false
+"deleted" would end it. Before matching, quoted text and the sentences of the
+app's own letter are cut, so a broker that quotes the request never confirms
+it by accident. Deleted and no data also need a statement that is neither
+negated nor conditional, and an extension must be announced, not merely
+possible: a veto word within five words before the phrase (for deleted and
+extension also inside it) vetoes the whole family for that reply. Demand and
+extension phrases are tied to an asked action or an announced delay, because
+each of them triggers a mail or moves a deadline.
+
+The phrase lists are module data. A later version adds phrases here without
+touching the rules, and each phrase has its own sample in the tests.
+"""
+
+import dataclasses
+import re
+import unicodedata
+from html.parser import HTMLParser
+
+from databroker_shield.requests import ReplyClass
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class Dsn:
+    """The ``Action`` and ``Status`` fields of a delivery-status report, as read."""
+
+    action: str
+    status: str
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class Reply:
+    auto_submitted: str | None
+    """The raw ``Auto-Submitted`` header value, or ``None`` when the mail has none."""
+    bulk: bool
+    """Whether the mail is bulk or list mail. Carried for the caller; no rule reads it."""
+    dsn: Dsn | None
+    """Set for a delivery-status report; its text is then never classified."""
+    text: str = dataclasses.field(repr=False)
+    """The decoded text part, plain or HTML."""
+
+
+def classify(reply: Reply, *, templates: tuple[str, ...]) -> ReplyClass | None:
+    """Return the reply's class, or ``None`` for a report that is no hard bounce.
+
+    ``templates`` are the sentences of the app's own letters, cut from the text
+    before matching.
+    """
+    if reply.dsn is not None:
+        return _bounce(reply.dsn)
+    if _token(reply.auto_submitted or "") == "auto-replied":
+        return ReplyClass.RECEIPT
+    sentences = _sentences(reply.text, templates)
+    for family in _FAMILIES:
+        if _holds(family, sentences):
+            return family.reply_class
+    return ReplyClass.ANSWERED
+
+
+def _bounce(dsn: Dsn) -> ReplyClass | None:
+    status = _STATUS.match(dsn.status)
+    if _token(dsn.action) != "failed" or status is None:
+        return None
+    return ReplyClass.BOUNCE_GONE if int(status["subject"]) == 1 else ReplyClass.BOUNCE_OTHER
+
+
+_STATUS = re.compile(r"\s*5\.(?P<subject>\d{1,3})\.\d{1,3}\b")
+
+
+def _token(value: str) -> str:
+    """The first token of a header value, before any ``;`` parameter, lowercased."""
+    return value.partition(";")[0].strip().lower()
+
+
+# Text preparation ------------------------------------------------------------
+
+
+def _sentences(text: str, templates: tuple[str, ...]) -> tuple[str, ...]:
+    """Strip HTML, cut quotes and the app's own sentences, fold, split into sentences."""
+    lowered = unicodedata.normalize("NFC", _strip_html(text)).lower()
+    folded = _fold(_cut_quotes(lowered))
+    for template in templates:
+        sentence = _fold(unicodedata.normalize("NFC", template).lower())
+        if sentence:
+            folded = folded.replace(sentence, " ")
+    return tuple(part.strip() for part in _SENTENCE_END.split(folded))
+
+
+_SENTENCE_END = re.compile(r"[.!?;]")
+_PUNCTUATION = re.compile(r"[^\w\s'’.!?;-]")
+_WHITESPACE = re.compile(r"\s+")
+
+
+def _fold(text: str) -> str:
+    """Drop punctuation that ends no sentence and collapse whitespace to single spaces."""
+    return _WHITESPACE.sub(" ", _PUNCTUATION.sub(" ", text)).strip()
+
+
+_QUOTED_LINE = re.compile(r"(?m)^[ \t]*>.*$")
+_QUOTE_STARTS = (
+    # "On Mon, 14 Dec 2026 at 10:00, Anna <anna@example.org> wrote:", maybe wrapped once.
+    re.compile(r"(?m)^[ \t]*on\s[^\n]*(?:\n[^\n]*)?\swrote:[ \t]*$"),
+    # "Am 14.12.2026 um 10:00 schrieb Anna <anna@example.org>:", maybe wrapped once.
+    re.compile(r"(?m)^[ \t]*am\s[^\n]*(?:\n[^\n]*)?\sschrieb\s"),
+    re.compile(r"(?m)^[ \t]*-{2,}\s*(?:original message|ursprüngliche nachricht)\s*-{2,}"),
+    # A "From:" or "Von:" line followed within four lines by another header line.
+    re.compile(
+        r"(?m)^[ \t]*(?:from|von):[^\n]*\n(?:[^\n]*\n){0,3}?"
+        r"[ \t]*(?:sent|gesendet|date|datum|to|an|subject|betreff):"
+    ),
+)
+
+
+def _cut_quotes(text: str) -> str:
+    """Drop ``>`` lines, and everything from the first reply header or separator on."""
+    starts = [match.start() for pattern in _QUOTE_STARTS if (match := pattern.search(text))]
+    return _QUOTED_LINE.sub("", text[: min(starts, default=len(text))])
+
+
+_SKIPPED_TAGS = frozenset({"blockquote", "head", "script", "style"})
+_BLOCK_TAGS = frozenset(
+    {"br", "div", "p", "table", "tr", "li", "ul", "ol", "h1", "h2", "h3", "h4", "h5", "h6"}
+)
+_CELL_TAGS = frozenset({"td", "th"})
+
+
+class _TextExtractor(HTMLParser):
+    """Collects the visible text; blocks become lines, cells become words."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: list[str] = []
+        self._skipping = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in _SKIPPED_TAGS:
+            self._skipping += 1
+        elif tag in _BLOCK_TAGS:
+            self.parts.append("\n")
+        elif tag in _CELL_TAGS:
+            self.parts.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in _SKIPPED_TAGS:
+            self._skipping = max(0, self._skipping - 1)
+        elif tag in _BLOCK_TAGS:
+            self.parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if not self._skipping:
+            self.parts.append(data)
+
+
+def _strip_html(text: str) -> str:
+    """The text without markup. Plain text passes through with its lines intact."""
+    extractor = _TextExtractor()
+    extractor.feed(text)
+    extractor.close()
+    return "".join(extractor.parts)
+
+
+# Phrase families -------------------------------------------------------------
+
+_NEGATORS = frozenset(
+    {
+        *("not", "no", "never", "none", "nothing", "neither", "nor", "cannot"),
+        *("nicht", "kein", "keine", "keinen", "keinem", "keiner", "keines", "keineswegs"),
+        *("nie", "niemals", "nichts", "weder"),
+    }
+)
+"""Words that negate a statement; any word ending in ``n't`` negates too."""
+_CONDITIONALS = frozenset(
+    {
+        *("if", "once", "when", "whenever", "unless", "provided", "upon", "until"),
+        *("will", "would", "shall", "should", "could", "may", "might"),
+        *("wenn", "falls", "sofern", "sobald", "nachdem", "bevor"),
+        *("wird", "werden", "würde", "würden", "soll", "sollen", "sollte", "sollten"),
+        *("könnte", "könnten"),
+    }
+)
+"""Words that make a statement conditional or future."""
+_POSSIBILITIES = frozenset(
+    {
+        *("may", "might", "can", "could", "if"),
+        *("kann", "können", "könnte", "könnten", "falls", "wenn", "sofern"),
+    }
+)
+"""Words that make an extension a mere possibility, as in a receipt's legal boilerplate."""
+_VETO_WINDOW = 5
+_WORD = re.compile(r"[\w'’]+")
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class _Veto:
+    """Words that veto a phrase; any word ending in ``n't`` vetoes too."""
+
+    before: frozenset[str]
+    """Vetoes within the five words before the phrase."""
+    inside: frozenset[str] | None
+    """Vetoes inside the phrase; ``None`` for phrases that carry their own negator ("keine
+    Daten"). "to" counts only here, so "further to your request" vetoes nothing."""
+
+
+def _vetoed(veto: _Veto, sentence: str, match: re.Match[str]) -> bool:
+    before = _WORD.findall(sentence[: match.start()])[-_VETO_WINDOW:]
+    if any(_negates(word) or word in veto.before for word in before):
+        return True
+    if veto.inside is None:
+        return False
+    return any(_negates(word) or word in veto.inside for word in _WORD.findall(match[0]))
+
+
+def _negates(word: str) -> bool:
+    return word.endswith(("n't", "n’t"))
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class _Family:
+    reply_class: ReplyClass
+    patterns: tuple[re.Pattern[str], ...]
+    veto: _Veto | None = None
+
+
+def _holds(family: _Family, sentences: tuple[str, ...]) -> bool:
+    """A family holds when a phrase matches and no match of it is vetoed."""
+    matches = [
+        (sentence, match)
+        for sentence in sentences
+        for pattern in family.patterns
+        for match in pattern.finditer(sentence)
+    ]
+    veto = family.veto
+    if veto is None:
+        return bool(matches)
+    return bool(matches) and not any(_vetoed(veto, sentence, m) for sentence, m in matches)
+
+
+def _phrases(*patterns: str) -> tuple[re.Pattern[str], ...]:
+    return tuple(re.compile(pattern) for pattern in patterns)
+
+
+_GAP = r"(?:[\w'’-]+\s+)"
+"""One word and the space after it, for "up to n words between" in a phrase."""
+_ABOUT_YOU = (
+    r"(?:about|on|of|for|regarding|concerning|matching|relating to|related to"
+    r"|associated with|linked to)\s+(?:you|your)\b"
+)
+"""The person as the object, so "no information about the source" is no "no data"."""
+
+_FAMILIES = (
+    _Family(
+        reply_class=ReplyClass.REFUSED,
+        patterns=_phrases(
+            r"\bunable to (?:comply|fulfil|fulfill|honour|honor|grant)\b",
+            r"\b(?:decline|reject|refuse|deny) your request\b",
+            r"\byour request (?:has been|was|is) (?:declined|rejected|refused|denied)\b",
+            r"\bnicht\s+(?:nachkommen|entsprechen|stattgeben)\b",
+            rf"\b(?:antrag|anfrage|ersuchen)\w*\s+{_GAP}{{0,3}}?abgelehnt\b",
+            rf"\blehnen wir\s+{_GAP}{{0,3}}?ab\b",
+        ),
+    ),
+    # Each demand phrase asks for an action, because a demand sends a rebuttal mail.
+    _Family(
+        reply_class=ReplyClass.DEMAND,
+        patterns=_phrases(
+            rf"\b(?:use|submit|fill in|fill out|complete)\s+{_GAP}{{0,3}}?"
+            r"(?:(?:web|online|request|privacy|deletion) ?form|portal)\b",
+            rf"\bcopy of (?:your|a|an)\s+{_GAP}{{0,2}}?(?:id|identification|identity|passport)\b",
+            r"\b(?:verify|confirm) your identity\b",
+            rf"\bclick\s+{_GAP}{{0,8}}?(?:confirm|verify)\b",
+            rf"\b(?:nutzen|verwenden|benutzen|füllen|stellen)\s+{_GAP}{{0,5}}?[\w-]*formular",
+            r"\b\w*ausweis(?:kopie|es|e)?\b",
+            rf"\bidentität\s+{_GAP}{{0,2}}?(?:bestätigen|verifizieren|nachweisen)\b",
+            rf"\bklicken\s+{_GAP}{{0,8}}?(?:bestätigen|verifizieren)\b",
+        ),
+    ),
+    # Each extension phrase announces one, because an extension moves the deadline.
+    _Family(
+        reply_class=ReplyClass.EXTENSION,
+        patterns=_phrases(
+            rf"\b(?:need|require|take)\s+{_GAP}{{0,2}}?(?:further|additional|another)\s+"
+            r"(?:\w+\s+)?(?:days|weeks|months?)\b",
+            rf"\bextend\w*\s+{_GAP}{{0,2}}?(?:deadline|period|time limit|response time)\b",
+            rf"\b(?:deadline|period|time limit)\s+{_GAP}{{0,3}}?"
+            r"(?:is|has been|will be)\s+extended\b",
+            rf"\bverlänger\w*\s+{_GAP}{{0,3}}?\w*frist\b",
+            rf"\b(?:nehmen|machen)\s+{_GAP}{{0,3}}?fristverlängerung\b",
+            rf"\b(?:benötigen|brauchen)\s+{_GAP}{{0,2}}?weitere\w*\s+(?:\w+\s+)?"
+            r"(?:tage|wochen|monate)\b",
+            rf"\bfrist\w*\s+{_GAP}{{0,5}}?verlängert\b",
+        ),
+        veto=_Veto(before=_NEGATORS | _POSSIBILITIES, inside=_NEGATORS | _POSSIBILITIES),
+    ),
+    _Family(
+        reply_class=ReplyClass.NO_DATA,
+        patterns=_phrases(
+            r"(?:\bnot|n['’]t)\s+(?:hold|have|store|keep|possess)\s+(?:any\s+)?(?:of\s+)?"
+            r"your\s+(?:personal\s+)?(?:data|information)\b",
+            r"(?:\bnot|n['’]t)\s+(?:hold|have|store|keep|possess)\s+(?:any\s+)?"
+            rf"(?:personal\s+)?(?:data|information|records?)\s+{_ABOUT_YOU}",
+            rf"\bno\s+(?:personal\s+)?(?:data|information|records?)\s+{_ABOUT_YOU}",
+            # The auxiliary belongs to the phrase, so "could" is no conditional before it.
+            r"\b(?:could|ca|did|do|were|was)(?:\s+not|n['’]t)\s+(?:find|locate|identify)\s+"
+            rf"(?:any\s+)?(?:personal\s+)?(?:data|information|records?|accounts?)\s+{_ABOUT_YOU}",
+            r"\bkeine\s+(?:personenbezogenen\s+)?(?:daten|informationen)\s+"
+            r"(?:zu ihrer person|über sie|zu ihnen|von ihnen)\b",
+            rf"\b(?:zu ihrer person|über sie)\s+{_GAP}{{0,3}}?keine\s+(?:personenbezogenen\s+)?"
+            r"(?:daten|informationen)\b",
+        ),
+        veto=_Veto(before=_NEGATORS | _CONDITIONALS, inside=None),
+    ),
+    # Deleted needs a past or perfect form; "to have ... deleted" and "gelöscht werden"
+    # are requests or plans, never a confirmation.
+    _Family(
+        reply_class=ReplyClass.DELETED,
+        patterns=_phrases(
+            rf"(?<!\bto )\b(?:have|has|had|was|were|been)\s+{_GAP}{{0,4}}?(?:deleted|erased)\b",
+            rf"\bwe\s+{_GAP}{{0,2}}?(?:deleted|erased)\b",
+            rf"\b(?:wurden|wurde|sind|ist|haben|hat)\s+{_GAP}{{0,4}}?gelöscht\b"
+            r"(?!\s+(?:werden|wird|würden|würde))",
+            r"\bgelöscht\s+(?:wurden|wurde|worden|sind|ist|haben|hat)\b",
+        ),
+        veto=_Veto(before=_NEGATORS | _CONDITIONALS, inside=_NEGATORS | _CONDITIONALS | {"to"}),
+    ),
+    _Family(
+        reply_class=ReplyClass.RECEIPT,
+        patterns=_phrases(
+            r"\b(?:received|receipt of)\s+(?:\w+\s+)?"
+            r"(?:request|email|e-mail|message|letter|inquiry|enquiry)\b",
+            rf"\bwill\s+{_GAP}{{0,3}}?"
+            r"(?:process|review|respond|handle|delete|erase|processed|reviewed|deleted|erased)\b",
+            rf"\b(?:anfrage|antrag|nachricht|e-mail|schreiben)\w*\s+{_GAP}{{0,3}}?"
+            r"(?:erhalten|eingegangen)\b",
+            r"\beingang ihre[rs]\b",
+            rf"\b(?:werden|wird)\s+{_GAP}{{0,4}}?"
+            r"(?:bearbeitet|bearbeiten|geprüft|prüfen|gelöscht|löschen|beantwortet|melden)\b",
+        ),
+    ),
+)
+"""The families in priority order; refusal comes first, receipt last."""
