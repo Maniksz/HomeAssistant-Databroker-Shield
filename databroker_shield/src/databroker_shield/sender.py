@@ -3,12 +3,17 @@
 One ``Sender.run_pass`` per wake. A pass first records an outcome an earlier
 pass could not record, and then claims nothing new. Otherwise it reads its plan
 in one short transaction: the pause, the 24-hour budget and the next item. A
-queued code goes first; else the person and broker of the oldest approval, with
-every approved, unclaimed request of that person and broker, checked again as the
-person's page would show them now (``approval.recheck``). The claim stores the
+queued code goes first, then the oldest queued follow-up its letter still needs
+(``followups``), under the letters' budget; else the person and broker of the
+oldest approval, with every approved, unclaimed request of that person and
+broker, checked again as the person's page would show them now
+(``approval.recheck``). The claim stores the
 letter in state ``sending`` with reference, Message-ID and recipient, adds a send
 log row, and commits before any network traffic. The mail goes out with no
-transaction open; a second short transaction records the outcome.
+transaction open; a second short transaction records the outcome. A follow-up
+is claimed the same way, as ``sending`` with a send log row; recording it folds
+it into its letter's outcome, and a handed-over letter gets its waiting outcome
+and closes the outcomes of the person's earlier letters to that broker (KTD13).
 
 An outcome before DATA frees the requests and deletes the letter and its log
 row, so the budget counts only mail handed over. A quota, rate or spam answer
@@ -36,12 +41,13 @@ from email.message import EmailMessage
 from email.utils import format_datetime
 from typing import Protocol, TextIO
 
-from databroker_shield import approval, confirmation, contacts, letters
+from databroker_shield import approval, confirmation, contacts, followups, letters, people
 from databroker_shield.approval import Claimable
 from databroker_shield.confirmation import Code, CodeMail, random_code
 from databroker_shield.letters import Letter, PreviousRound, RandomBytes
+from databroker_shield.outcomes import FollowupRefused, FollowupSent
 from databroker_shield.pass_thread import PassThread
-from databroker_shield.requests import LetterState, StoredRequest
+from databroker_shield.requests import FollowupKind, LetterState, OutcomeState
 from databroker_shield.sending import (
     SPACING,
     Ledger,
@@ -64,7 +70,9 @@ from databroker_shield.smtp_client import (
     UnexpectedError,
     Unknown,
 )
-from databroker_shield.store import canonical_json, transaction, utc_iso
+from databroker_shield.store import canonical_json, load_current, transaction, utc_iso
+from databroker_shield.sync import StoredRecord
+from databroker_shield.upstream import RecordKey
 
 TICK_SECONDS = 60.0
 """The longest wait between two passes."""
@@ -79,6 +87,18 @@ _PAUSES: Mapping[type, tuple[PauseReason, timedelta]] = {
     RateLimited: (PauseReason.RATE_LIMITED, timedelta(hours=2)),
 }
 _BUSY = (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+_OLDEST_FOLLOWUP = (
+    "SELECT f.id, f.kind, f.message_id, l.id, l.person_id, l.broker_key, l.recipient, l.laws,"
+    " l.reference, l.message_id, l.state"
+    " FROM followup f JOIN letter l ON l.id = f.letter_id WHERE f.state = 'queued'"
+    " ORDER BY f.created_at, f.id LIMIT 1"
+)
+_HANDED_OVER = frozenset({LetterState.SENT, LetterState.UNKNOWN})
+_MESSAGES = {
+    FollowupKind.REMINDER: letters.reminder_message,
+    FollowupKind.REBUTTAL: letters.rebuttal_message,
+    FollowupKind.RESEND: letters.resend_message,
+}
 _OLDEST_APPROVAL = (
     "SELECT person_id, broker_key FROM request WHERE status = 'approved' AND letter_id IS NULL"
     " ORDER BY approved_at, id LIMIT 1"
@@ -115,7 +135,19 @@ class _LetterClaim:
     message: EmailMessage
 
 
-type _Claim = _CodeClaim | _LetterClaim
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class _FollowupClaim:
+    """A claimed follow-up of a handed-over letter."""
+
+    id: int
+    letter_id: int
+    kind: FollowupKind
+    recipient: str
+    log_id: int
+    message: EmailMessage
+
+
+type _Claim = _CodeClaim | _LetterClaim | _FollowupClaim
 
 
 class Topic(enum.Enum):
@@ -220,7 +252,7 @@ class Sender:
                 if mail is not None:
                     return _CodeClaim(mail=mail, message=self._code_message(mail))
             if allowed.letter:
-                return self._claim_letter(conn, now)
+                return self._claim_followup(conn, now) or self._claim_letter(conn, now)
         return None
 
     def _code_message(self, mail: CodeMail) -> EmailMessage:
@@ -231,6 +263,83 @@ class Sender:
             work_address=address,
             message_id=letters.new_message_id(address, self._randbytes),
         )
+
+    def _claim_followup(self, conn: sqlite3.Connection, now: datetime) -> _FollowupClaim | None:
+        """Claim the oldest queued follow-up its letter still needs; drop the others on the way.
+
+        A follow-up is dropped when its letter's outcome no longer asks for it, when
+        its person's approval was withdrawn (R16), when
+        its letter can no longer be written, or, for a resend, when the letter's
+        approval stamp changed; the last ends the letter undeliverable (R13).
+        """
+        records: Mapping[RecordKey, StoredRecord] | None = None
+        while (row := conn.execute(_OLDEST_FOLLOWUP).fetchone()) is not None:
+            followup_id, kind, message_id, letter_id, *_ = row
+            kind = FollowupKind(kind)
+            records = load_current(conn) if records is None else records
+            message = self._followup_message(conn, row, records)
+            if message is None:
+                conn.execute("DELETE FROM followup WHERE id = ?", (followup_id,))
+                continue
+            conn.execute("UPDATE followup SET state = 'sending' WHERE id = ?", (followup_id,))
+            log_id = conn.execute(
+                "INSERT INTO send_log (kind, sent_at) VALUES (?, ?)",
+                (MailKind.LETTER, utc_iso(now)),
+            ).lastrowid
+            return _FollowupClaim(
+                id=followup_id,
+                letter_id=letter_id,
+                kind=kind,
+                recipient=row[6],
+                log_id=log_id,
+                message=message,
+            )
+        return None
+
+    def _followup_message(
+        self, conn: sqlite3.Connection, row: tuple, records: Mapping[RecordKey, StoredRecord]
+    ) -> EmailMessage | None:
+        """The follow-up's mail, or None when it may not go out any more."""
+        _, kind, message_id, letter_id, person_id, broker_key, recipient, laws, *rest = row
+        reference, original_id, letter_state = rest
+        kind = FollowupKind(kind)
+        standing = followups.load_standing(conn, letter_id)
+        person = people.find_person(conn, person_id)
+        if (
+            standing is None
+            or person is None
+            or letter_state not in _HANDED_OVER
+            or not followups.still_due(kind, standing.state)
+            or letter_id in followups.paused_letters(conn)
+        ):
+            return None
+        address = self._smtp.address
+        if kind is FollowupKind.RESEND and not followups.stamp_holds(
+            conn, letter_id, person, records, address
+        ):
+            undeliverable = followups.settle(standing, OutcomeState.UNDELIVERABLE)
+            followups.save_standing(conn, letter_id, standing, undeliverable)
+            return None
+        previous = [
+            previous_id
+            for (previous_id,) in conn.execute(
+                "SELECT previous_id FROM request WHERE letter_id = ? AND previous_id IS NOT NULL",
+                (letter_id,),
+            )
+        ]
+        try:
+            letter = Letter(
+                person=letters.data_subject(person),
+                recipient=contacts.recipient(records, broker_key, recipient),
+                laws=tuple(letters.law_part(records, law) for law in json.loads(laws)),
+                reference=reference,
+                previous=_previous_round(conn, previous),
+                work_address=address,
+                message_id=original_id,
+            )
+        except ValueError:  # such as no confirmed address left: it can no longer be written
+            return None
+        return _MESSAGES[kind](letter, message_id=message_id)
 
     def _claim_letter(self, conn: sqlite3.Connection, now: datetime) -> _LetterClaim | None:
         """Claim the letter of the oldest approval whose requests may still go out.
@@ -262,7 +371,9 @@ class Sender:
             recipient=contacts.recipient(records, broker_key, recipient),
             laws=tuple(letters.law_part(records, law) for law in laws),
             reference=letters.new_reference(self._randbytes),
-            previous=_previous_round(conn, covered),
+            previous=_previous_round(
+                conn, [r.previous_id for r in covered if r.previous_id is not None]
+            ),
             work_address=address,
             message_id=letters.new_message_id(address, self._randbytes),
         )
@@ -343,10 +454,13 @@ class Sender:
         now: datetime,
     ) -> bool:
         with transaction(conn):
-            if isinstance(claim, _CodeClaim):
-                self._write_code(conn, claim.mail, outcome, now)
-            else:
-                _write_letter(conn, claim, outcome, now)
+            match claim:
+                case _CodeClaim():
+                    self._write_code(conn, claim.mail, outcome, now)
+                case _LetterClaim():
+                    _write_letter(conn, claim, outcome, now)
+                case _FollowupClaim():
+                    _write_followup(conn, claim, outcome, now)
             if pause is not None:
                 conn.execute(
                     "INSERT INTO send_pause (id, until, reason) VALUES (1, ?, ?) ON CONFLICT (id)"
@@ -398,11 +512,8 @@ def _send_log(conn: sqlite3.Connection) -> tuple[SentMail, ...]:
     )
 
 
-def _previous_round(
-    conn: sqlite3.Connection, covered: tuple[StoredRequest, ...]
-) -> PreviousRound | None:
-    """The latest letter of the round before, which the requests' previous requests went in."""
-    previous = [request.previous_id for request in covered if request.previous_id is not None]
+def _previous_round(conn: sqlite3.Connection, previous: list[int]) -> PreviousRound | None:
+    """The latest letter of the round before, which the ``previous`` requests went in."""
     if not previous:
         return None
     reference, sent_at = conn.execute(
@@ -425,11 +536,13 @@ def _write_letter(
             )
             conn.execute("UPDATE request SET status = 'sent' WHERE letter_id = ?", (claim.id,))
             _contacted(conn, claim.broker_key, claim.created_at)
+            followups.handed_over(conn, claim.id, load_current(conn))
         case Unknown():
             conn.execute(
                 "UPDATE letter SET state = ? WHERE id = ?", (LetterState.UNKNOWN, claim.id)
             )
             _contacted(conn, claim.broker_key, claim.created_at)
+            followups.handed_over(conn, claim.id, load_current(conn))
         case Refused(code=code) | Spam(code=int(code)):
             # A spam verdict about this mail refuses it, so it waits for the owner instead
             # of being claimed again first after every pause.
@@ -441,6 +554,34 @@ def _write_letter(
             approval.free_requests(conn, claim.id)
             conn.execute("DELETE FROM letter WHERE id = ?", (claim.id,))
             conn.execute("DELETE FROM send_log WHERE id = ?", (claim.log_id,))
+
+
+def _write_followup(
+    conn: sqlite3.Connection, claim: _FollowupClaim, outcome: SendOutcome, now: datetime
+) -> None:
+    """Record a follow-up's outcome and fold it into its letter's outcome.
+
+    Handed over, confirmed or not, it never goes again; refused after DATA it never
+    goes again either. Before DATA it waits in the queue for a later pass.
+    """
+    match outcome:
+        case Sent():
+            conn.execute(
+                "UPDATE followup SET state = 'sent', sent_at = ? WHERE id = ?",
+                (utc_iso(now), claim.id),
+            )
+            event = FollowupSent(at=now, kind=claim.kind)
+        case Unknown():
+            conn.execute("UPDATE followup SET state = 'unknown' WHERE id = ?", (claim.id,))
+            event = FollowupSent(at=now, kind=claim.kind)
+        case Refused() | Spam(code=int()):
+            conn.execute("UPDATE followup SET state = 'refused' WHERE id = ?", (claim.id,))
+            event = FollowupRefused(at=now, kind=claim.kind)
+        case _:  # before DATA: nothing was handed over
+            conn.execute("UPDATE followup SET state = 'queued' WHERE id = ?", (claim.id,))
+            conn.execute("DELETE FROM send_log WHERE id = ?", (claim.log_id,))
+            return
+    followups.apply(conn, claim.letter_id, [event], load_current(conn))
 
 
 def _contacted(conn: sqlite3.Connection, broker_key: str, created_at: str) -> None:
@@ -457,8 +598,9 @@ def recover(conn: sqlite3.Connection) -> int:
     """At start, before the panel and the sender: every letter left sending becomes unknown.
 
     Each such letter notes its broker as written to, because its mail may have gone
-    out. Every confirmation code dies, because its MAC's key lived in the process
-    before. Returns how many letters became unknown.
+    out, and waits for its deadline. A follow-up left sending becomes unknown too and
+    counts as handed over. Every confirmation code dies, because its MAC's key lived
+    in the process before. Returns how many letters became unknown.
     """
     with transaction(conn):
         rows = conn.execute(
@@ -466,10 +608,17 @@ def recover(conn: sqlite3.Connection) -> int:
         ).fetchall()
         for broker_key, created_at in rows:
             _contacted(conn, broker_key, created_at)
-        conn.execute(
-            "UPDATE letter SET state = ? WHERE state = ?",
-            (LetterState.UNKNOWN, LetterState.SENDING),
-        )
+        letter_ids = [
+            letter_id
+            for (letter_id,) in conn.execute(
+                "UPDATE letter SET state = ? WHERE state = ? RETURNING id",
+                (LetterState.UNKNOWN, LetterState.SENDING),
+            ).fetchall()
+        ]
+        records = load_current(conn) if letter_ids else None
+        for letter_id in letter_ids:
+            followups.handed_over(conn, letter_id, records)
+        followups.recovered(conn, records)
         confirmation.drop_every_code(conn)
     return len(rows)
 

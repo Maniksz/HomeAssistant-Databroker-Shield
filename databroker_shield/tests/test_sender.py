@@ -280,6 +280,16 @@ class SenderTestCase(unittest.TestCase):
         (count,) = self.conn.execute(f"SELECT count(*) FROM {table}").fetchone()
         return count
 
+    def assert_waits_from_its_creation(self) -> None:
+        """An unknown letter waits for its deadline, counted from its creation (KTD6)."""
+        [(created_at, state, deadline_at)] = self.conn.execute(
+            "SELECT l.created_at, o.state, o.deadline_at FROM letter l"
+            " JOIN outcome o ON o.letter_id = l.id"
+        ).fetchall()
+        # GDPR and CCPA: the 45 CCPA days end on Sunday 31 January, so Monday 1 February.
+        expected = datetime.fromisoformat(created_at).replace(year=2027, month=2, day=1)
+        self.assertEqual((state, deadline_at), ("waiting", store.utc_iso(expected)))
+
     def contacted(self) -> dict[str, str]:
         return dict(self.conn.execute("SELECT broker_key, first_sent_at FROM contacted_broker"))
 
@@ -546,6 +556,7 @@ class LetterTest(SenderTestCase):
         self.assertEqual(self.letters(), [("ca-1000", "unknown", '["ccpa","gdpr"]')])
         self.assertEqual(list(self.contacted()), ["ca-1000"])
         self.assertEqual(self.count("send_log"), 1)
+        self.assert_waits_from_its_creation()
         self.server.script = Script()
         for _ in range(4):
             self.run_pass(sending)
@@ -665,6 +676,7 @@ class LetterTest(SenderTestCase):
         self.assertEqual(self.letters(), [("ca-1000", "unknown", '["ccpa","gdpr"]')])
         self.assertEqual(list(self.contacted()), ["ca-1000"])
         self.assertEqual(self.count("email_code"), 0)
+        self.assert_waits_from_its_creation()
         for _ in range(3):
             self.run_pass(self.sender())
         self.assertEqual(self.mailed_to(), [self.addresses["ca-1002"], self.addresses["ca-1003"]])
@@ -1150,6 +1162,341 @@ class RecoveryTest(SenderTestCase):
     def test_recovery_without_letters_or_codes_changes_nothing(self) -> None:
         self.assertEqual(sender.recover(self.conn), 0)
         self.assertEqual(self.contacted(), {})
+
+
+class FollowupSendTest(SenderTestCase):
+    """Covers R11-R14 and KTD7: queued follow-ups go out once each, before new letters.
+
+    Erika's three letters are handed over first. A test then queues a follow-up the
+    way a cycle would, as a ``queued`` row next to the outcome that asks for it.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.approve()
+        sending = self.sender()
+        for _ in range(3):
+            self.run_pass(sending)
+        self.server.messages.clear()
+        (self.letter_id,) = self.conn.execute(
+            "SELECT id FROM letter WHERE broker_key = 'ca-1000'"
+        ).fetchone()
+
+    def queue(self, kind: str, *, outcome: str | None = None, letter_id: int | None = None) -> int:
+        letter_id = self.letter_id if letter_id is None else letter_id
+        with store.transaction(self.conn):
+            if outcome is not None:
+                self.conn.execute(
+                    "UPDATE outcome SET state = ? WHERE letter_id = ?", (outcome, letter_id)
+                )
+            return self.conn.execute(
+                "INSERT INTO followup (letter_id, kind, state, message_id, created_at)"
+                " VALUES (?, ?, 'queued', ?, ?)",
+                (letter_id, kind, f"<{kind}{letter_id}@mail.example.org>", store.utc_iso(NOW)),
+            ).lastrowid
+
+    def followups(self) -> list[tuple]:
+        return self.conn.execute(
+            "SELECT letter_id, kind, state, sent_at IS NOT NULL FROM followup ORDER BY id"
+        ).fetchall()
+
+    def outcome(self, letter_id: int | None = None) -> tuple:
+        return self.conn.execute(
+            "SELECT state, rebutted_at, reminded_at FROM outcome WHERE letter_id = ?",
+            (self.letter_id if letter_id is None else letter_id,),
+        ).fetchone()
+
+    def totals(self) -> dict[str, int]:
+        return dict(self.conn.execute("SELECT name, value FROM metric_total"))
+
+    def original(self) -> tuple[str, str]:
+        return self.conn.execute(
+            "SELECT message_id, recipient FROM letter WHERE id = ?", (self.letter_id,)
+        ).fetchone()
+
+    def test_a_handed_over_letter_waits_for_its_deadline_at_once(self) -> None:
+        """GDPR and CCPA: the CCPA 45 days end on Sunday 31 January, so Monday 1 February."""
+        rows = self.conn.execute(
+            "SELECT l.broker_key, o.state, o.deadline_at FROM letter l"
+            " JOIN outcome o ON o.letter_id = l.id ORDER BY l.id"
+        ).fetchall()
+
+        self.assertEqual(
+            [row[:2] for row in rows], [(key, "waiting") for key in BROKERS if key != "ca-1001"]
+        )
+        self.assertTrue(all(row[2].startswith("2027-02-01T09:") for row in rows))
+
+    def test_a_reminder_goes_out_threaded_to_its_letter_and_the_outcome_is_reminded(self) -> None:
+        self.queue("reminder")
+
+        self.run_pass(self.sender())
+
+        [mail] = self.mails()
+        message_id, recipient = self.original()
+        self.assertEqual((mail["To"], mail["From"]), (recipient, WORK))
+        self.assertEqual((mail["In-Reply-To"], mail["References"]), (message_id, message_id))
+        self.assertEqual(mail["Message-ID"], f"<reminder{self.letter_id}@mail.example.org>")
+        self.assertTrue(mail["Subject"].startswith("Re: "))
+        self.assertEqual(self.followups(), [(self.letter_id, "reminder", "sent", 1)])
+        self.assertEqual(self.outcome(), ("reminded", None, store.utc_iso(self.clock())))
+        self.assertEqual(self.count("send_log"), 4)
+
+    def test_a_rebuttal_goes_out_and_the_outcome_is_rebutted(self) -> None:
+        self.queue("rebuttal", outcome="demand")
+
+        self.run_pass(self.sender())
+
+        self.assertEqual(len(self.mails()), 1)
+        self.assertEqual(self.outcome(), ("rebutted", store.utc_iso(self.clock()), None))
+
+    def test_a_resend_repeats_the_letter_under_its_own_message_id(self) -> None:
+        """Covers AE5: the resend waits for the broker again."""
+        self.queue("resend", outcome="bounced")
+
+        self.run_pass(self.sender())
+
+        [mail] = self.mails()
+        message_id, recipient = self.original()
+        self.assertEqual(mail["To"], recipient)
+        self.assertEqual(mail["Message-ID"], f"<resend{self.letter_id}@mail.example.org>")
+        self.assertEqual(mail["In-Reply-To"], message_id)
+        for text in (GDPR_HEADING, CCPA_HEADING, "Erika Muster", ERIKA, ERIKA_FORMER):
+            self.assertIn(text, mail.get_content())
+        self.assertEqual(self.outcome()[0], "waiting")
+
+    def test_follow_ups_go_before_approved_letters_and_count_for_the_daily_limit(self) -> None:
+        """A limit of 10 keeps 5 for codes: 3 letters, the reminder and one more letter."""
+        self.queue("reminder")
+        self.approve(self.max)
+        sending = self.sender(limit=10)
+
+        for _ in range(3):
+            self.run_pass(sending)
+
+        message_id, recipient = self.original()
+        mails = self.mails()
+        self.assertEqual([mail["In-Reply-To"] for mail in mails], [message_id, None])
+        self.assertEqual([mail["To"] for mail in mails], [recipient, self.addresses["ca-1000"]])
+        self.assertEqual(
+            self.conn.execute("SELECT kind, count(*) FROM send_log GROUP BY kind").fetchall(),
+            [("letter", 5)],
+        )
+
+    def test_no_follow_up_goes_out_while_a_database_transaction_is_open(self) -> None:
+        self.queue("reminder")
+        locks: list[str] = []
+
+        def take_write_lock() -> None:
+            conn = sqlite3.connect(self.path, timeout=0, autocommit=True)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("ROLLBACK")
+                locks.append("free")
+            except sqlite3.OperationalError as error:
+                locks.append(str(error))
+            finally:
+                conn.close()
+
+        self.server.script = Script(on_data=take_write_lock)
+
+        self.run_pass(self.sender())
+
+        self.assertEqual(locks, ["free"])
+        self.assertEqual(len(self.mails()), 1)
+
+    def test_a_follow_up_is_claimed_with_its_send_log_row_before_any_network(self) -> None:
+        self.queue("reminder")
+        seen: list[tuple] = []
+
+        def look(settings, message, *, recipient):
+            with contextlib.closing(store.connect(self.path)) as conn:
+                seen.append(
+                    (
+                        conn.execute("SELECT state FROM followup").fetchone(),
+                        conn.execute("SELECT count(*) FROM send_log").fetchone(),
+                    )
+                )
+            return Sent()
+
+        self.run_pass(self.sender(send=look))
+
+        self.assertEqual(seen, [(("sending",), (4,))])
+
+    def test_a_reminder_refused_by_the_mail_server_is_never_sent_again(self) -> None:
+        self.queue("reminder")
+        self.server.script = Script(replies={Step.CONTENT: "550 5.1.1"})
+        sending = self.sender()
+
+        self.run_pass(sending)
+        self.server.script = Script()
+        for _ in range(3):
+            self.run_pass(sending)
+
+        self.assertEqual(len(self.server.messages), 0)
+        self.assertEqual(self.followups(), [(self.letter_id, "reminder", "refused", 0)])
+        self.assertEqual(self.outcome(), ("waiting", None, None))
+        self.assertEqual(self.count("send_log"), 4)
+
+    def test_a_resend_refused_by_the_mail_server_makes_the_letter_undeliverable(self) -> None:
+        self.queue("resend", outcome="bounced")
+        self.server.script = Script(replies={Step.RCPT: "550 5.1.1"})
+
+        self.run_pass(self.sender())
+
+        self.assertEqual(self.followups(), [(self.letter_id, "resend", "refused", 0)])
+        self.assertEqual(self.outcome()[0], "undeliverable")
+        self.assertEqual(self.totals(), {"undeliverable": 1})
+
+    def test_a_follow_up_dropped_after_data_is_unknown_handed_over_and_never_retried(self) -> None:
+        self.queue("reminder")
+        self.server.script = Script(drop=Step.CONTENT)
+        sending = self.sender()
+
+        self.run_pass(sending)
+        dropped_at = store.utc_iso(self.clock())
+        self.server.script = Script()
+        for _ in range(3):
+            self.run_pass(sending)
+
+        self.assertEqual(self.server.messages, [])
+        self.assertEqual(self.followups(), [(self.letter_id, "reminder", "unknown", 0)])
+        self.assertEqual(self.outcome(), ("reminded", None, dropped_at))
+
+    def test_a_follow_up_that_fails_before_data_stays_queued_and_goes_later(self) -> None:
+        self.queue("reminder")
+        self.server.script = Script(replies={Step.MAIL: "451 4.3.0"})
+        sending = self.sender()
+
+        self.run_pass(sending)
+
+        self.assertEqual(self.followups(), [(self.letter_id, "reminder", "queued", 0)])
+        self.assertEqual(self.count("send_log"), 3)
+        self.server.script = Script()
+        self.run_pass(sending)
+        self.assertEqual(self.followups(), [(self.letter_id, "reminder", "sent", 1)])
+
+    def test_a_crash_between_hand_over_and_record_leaves_the_reminder_unknown(self) -> None:
+        """No second reminder follows after the restart."""
+        self.queue("reminder")
+
+        def crash(settings, message, *, recipient):
+            raise Crash
+
+        with self.assertRaises(Crash):
+            self.run_pass(self.sender(send=crash))
+        self.assertEqual(self.followups(), [(self.letter_id, "reminder", "sending", 0)])
+
+        self.assertEqual(sender.recover(self.conn), 0)
+
+        self.assertEqual(self.followups(), [(self.letter_id, "reminder", "unknown", 0)])
+        self.assertEqual(self.outcome(), ("reminded", None, store.utc_iso(NOW)))
+        sending = self.sender()
+        for _ in range(3):
+            self.run_pass(sending)
+        self.assertEqual(self.server.messages, [])
+
+    def test_a_success_between_queue_and_claim_cancels_the_follow_up(self) -> None:
+        self.queue("reminder", outcome="deleted")
+        self.approve(self.max)
+
+        self.run_pass(self.sender())
+
+        self.assertEqual(self.followups(), [])
+        self.assertEqual(self.mailed_to(), [self.addresses["ca-1000"]])
+
+    def test_a_follow_up_that_cannot_be_written_is_dropped_and_letters_go_on(self) -> None:
+        self.queue("reminder")
+        self.conn.execute(
+            "UPDATE identity SET verified_at = NULL WHERE person_id = ?", (self.erika,)
+        )
+        self.approve(self.max)
+
+        self.run_pass(self.sender())
+
+        self.assertEqual(self.followups(), [])
+        self.assertEqual(self.mailed_to(), [self.addresses["ca-1000"]])
+
+    def test_a_resend_after_a_rename_is_not_sent_and_the_letter_is_undeliverable(self) -> None:
+        """Covers R13: the resend needs the approval stamp unchanged."""
+        self.assert_resend_dropped_after(
+            lambda: people.rename_owned_person(self.conn, A, self.erika, "Erika Beispiel")
+        )
+
+    def test_a_resend_after_a_newly_confirmed_address_is_not_sent(self) -> None:
+        self.assert_resend_dropped_after(
+            lambda: self.conn.execute(
+                "UPDATE identity SET verified_at = ? WHERE id = ?",
+                (store.utc_iso(NOW), self.erika_new),
+            )
+        )
+
+    def test_a_resend_after_the_brokers_address_changed_is_not_sent(self) -> None:
+        self.assert_resend_dropped_after(
+            lambda: self.conn.execute(
+                "UPDATE upstream_record SET fields = json_set(fields, '$.email', ?)"
+                " WHERE kind = 'broker' AND key = 'ca-1000'",
+                ("privacy@new-broker.example.org",),
+            )
+        )
+
+    def test_a_resend_of_a_letter_withdrawn_in_transit_is_not_sent(self) -> None:
+        self.assert_resend_dropped_after(
+            lambda: self.conn.execute(
+                "UPDATE request SET approved_text_sha = 'withdrawn' WHERE letter_id = ?",
+                (self.letter_id,),
+            )
+        )
+
+    def assert_resend_dropped_after(self, change) -> None:
+        self.queue("resend", outcome="bounced")
+        change()
+
+        self.run_pass(self.sender())
+
+        self.assertEqual(self.server.messages, [])
+        self.assertEqual(self.followups(), [])
+        self.assertEqual(self.outcome()[0], "undeliverable")
+        self.assertEqual(self.totals(), {"undeliverable": 1})
+
+    def test_handing_over_round_two_closes_round_one_and_deletes_its_queued_follow_up(
+        self,
+    ) -> None:
+        """Covers KTD13: a success of round one stays, every other outcome closes."""
+        others = dict(
+            self.conn.execute("SELECT broker_key, id FROM letter WHERE broker_key <> 'ca-1000'")
+        )
+        self.conn.execute(
+            "UPDATE outcome SET state = 'reminded' WHERE letter_id = ?", (self.letter_id,)
+        )
+        self.conn.execute(
+            "UPDATE outcome SET state = 'deleted' WHERE letter_id = ?", (others["ca-1002"],)
+        )
+        self.clock.advance(timedelta(days=184))
+        requests.derive_drafts(self.conn, now=self.clock(), person_id=self.erika)
+        self.approve()
+        queued: list[int] = []
+
+        def queue_meanwhile(settings, message, *, recipient):
+            if not queued:
+                queued.append(self.queue("rebuttal"))
+            return Sent()
+
+        self.run_pass(self.sender(send=queue_meanwhile))
+
+        self.assertEqual(self.followups(), [])
+        self.assertEqual(
+            [
+                self.outcome(letter_id)[0]
+                for letter_id in (self.letter_id, others["ca-1002"], others["ca-1003"])
+            ],
+            ["closed", "deleted", "waiting"],
+        )
+        (round_two,) = self.conn.execute(
+            "SELECT o.state FROM letter l JOIN outcome o ON o.letter_id = l.id"
+            " WHERE l.broker_key = 'ca-1000' AND l.id <> ?",
+            (self.letter_id,),
+        ).fetchone()
+        self.assertEqual(round_two, "waiting")
 
 
 class _Passes:

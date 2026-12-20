@@ -12,7 +12,10 @@ reading, the scan gives each handed-over letter without an outcome a waiting
 one, so letters from before outcomes existed are read too. A candidate is a mail
 the server finds by one of the app's Message-IDs or references, and, in the main
 folder only, a mail whose sender points to the one broker with exactly one
-unanswered letter (R5). The app's own mails are never candidates (R2).
+unanswered letter (R5). A mail that only the sender could attribute, while
+several letters to its broker are open, is noted in ``skipped_mail`` and never
+attributed later, when one letter is left. The app's own mails are never
+candidates (R2).
 
 A candidate is read in two steps (KTD2). Its headers and structure come first;
 a mail already in the reply ledger stops there. It then belongs to a letter by
@@ -34,6 +37,7 @@ and its requests too, so the next round can follow (KTD12).
 """
 
 import dataclasses
+import enum
 import hashlib
 import itertools
 import json
@@ -42,7 +46,7 @@ import sqlite3
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 
-from databroker_shield import evidence, letters, metrics, outcomes, replies
+from databroker_shield import evidence, followups, letters, outcomes, replies
 from databroker_shield.evidence import Evidence, GradedEvidence, Observation, Outcome, RowKey
 from databroker_shield.imap_client import Factory, Mailbox, open_mailbox, tls_connection
 from databroker_shield.imap_wire import (
@@ -61,7 +65,6 @@ from databroker_shield.imap_wire import (
     text_part,
 )
 from databroker_shield.matching import DomainIndex, FolderRole, Match, build_index
-from databroker_shield.metrics import Counter
 from databroker_shield.requests import FollowupKind, LetterState, OutcomeState, ReplyClass
 from databroker_shield.settings import MailboxSettings
 from databroker_shield.store import load_current, transaction, utc_iso
@@ -119,6 +122,12 @@ class _Unanswered:
     created_at: datetime
 
 
+class Ambiguous(enum.Enum):
+    """A broker mail the sender-only rule cannot give to one letter."""
+
+    SENDER = enum.auto()
+
+
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class _Book:
     """The app's own mail, against which replies are found and attributed."""
@@ -142,11 +151,18 @@ class _Book:
     since: datetime | None
     """The creation of the oldest letter searched for; ``None`` searches nothing."""
 
-    def sender_letter(self, found: Iterable[Match], received: datetime) -> int | None:
-        """The letter a mail from these brokers belongs to by sender alone (R5), if any."""
+    def sender_letter(self, found: Iterable[Match], received: datetime) -> int | Ambiguous | None:
+        """The letter a mail from these brokers belongs to by sender alone (R5), if any.
+
+        With two or more such letters, of which the mail arrived after at least one,
+        the mail is ambiguous: a later scan, once one letter is left, could otherwise
+        give it to a letter it is not about.
+        """
         candidates = {
             letter for match in found for letter in self.unanswered.get(match.broker_key, ())
         }
+        if len(candidates) > 1 and any(received >= c.created_at for c in candidates):
+            return Ambiguous.SENDER
         if len(candidates) != 1:
             return None
         (letter,) = candidates
@@ -191,7 +207,7 @@ class _Candidate:
     """Whether the structure could be read; without it no part is fetched."""
     searched: bool
     """Found by the server-side search, not only by its sender."""
-    sender_letter: int | None
+    sender_letter: int | Ambiguous | None
     """The letter the sender-only rule gives it, before the bulk check."""
 
 
@@ -262,7 +278,7 @@ def _scan_folder(
     changed: dict[RowKey, tuple[Evidence, Outcome]],
 ) -> RoleCounts:
     read = matched = skipped = 0
-    by_sender: dict[int, int] = {}
+    by_sender: dict[int, int | Ambiguous] = {}
     own: set[int] = set()
     for uids in itertools.batched(mailbox.uids(folder), BATCH_SIZE, strict=False):
         batch = mailbox.fetch(uids)
@@ -327,8 +343,6 @@ def _remember(
 
 _HANDED_OVER = f"('{LetterState.SENT.value}', '{LetterState.UNKNOWN.value}')"
 _SUCCESS = ", ".join(f"'{state.value}'" for state in sorted(outcomes.SUCCESS))
-_FOLLOWUP_OUT = "('sending', 'sent', 'unknown')"
-"""Follow-up states that may have reached the broker."""
 _REFERENCE = re.compile(r"DBS-([A-Z0-9]+)")
 _BULK = frozenset({"bulk", "list"})
 _SEARCH_PROBE = datetime(2000, 1, 1, tzinfo=UTC)
@@ -348,16 +362,12 @@ def _backfill(conn: sqlite3.Connection, records: Mapping[RecordKey, StoredRecord
                 (
                     letter_id,
                     OutcomeState.WAITING.value,
-                    utc_iso(_terms(records, laws, sent_at or created_at).deadline),
+                    utc_iso(followups.letter_terms(records, laws, sent_at or created_at).deadline),
                 )
                 for letter_id, laws, created_at, sent_at in rows
+                if followups.laws_stored(records, laws)
             ],
         )
-
-
-def _terms(records: Mapping[RecordKey, StoredRecord], laws: str, start: str) -> outcomes.Terms:
-    parts = [letters.law_part(records, key) for key in json.loads(laws)]
-    return outcomes.terms(parts, datetime.fromisoformat(start))
 
 
 def _book(conn: sqlite3.Connection, mailbox_address: str) -> _Book:
@@ -378,8 +388,9 @@ def _book(conn: sqlite3.Connection, mailbox_address: str) -> _Book:
             unanswered.setdefault(broker_key, []).append(
                 _Unanswered(id=letter_id, created_at=created[letter_id])
             )
+    out = followups.FOLLOWUP_OUT
     for followup_id, letter_id, kind, message_id in conn.execute(
-        f"SELECT id, letter_id, kind, message_id FROM followup WHERE state IN {_FOLLOWUP_OUT}"
+        f"SELECT id, letter_id, kind, message_id FROM followup WHERE state IN {out}"
     ):
         if letter_id in created:
             by_id[message_id] = _Target(
@@ -439,7 +450,7 @@ def _read_replies(
     mailbox: Mailbox,
     role: FolderRole,
     context: _Context,
-    by_sender: Mapping[int, int],
+    by_sender: Mapping[int, int | Ambiguous],
     own: frozenset[int],
 ) -> int:
     """Find, read and store the folder's replies; returns how many candidates were skipped.
@@ -460,8 +471,9 @@ def _read_replies(
     skipped = 0
     for uids in itertools.batched(sorted(searched | by_sender.keys()), BATCH_SIZE, strict=False):
         candidates, unread = _heads(conn, mailbox, uids, searched, by_sender, book)
-        found, unattributed = _replies(mailbox, candidates, role, book)
+        found, unattributed, ambiguous = _replies(mailbox, candidates, role, book)
         skipped += unread + unattributed
+        _skip(conn, ambiguous)
         # Within one batch the replies fold in arrival order.
         for reply in sorted(found, key=lambda reply: reply.received):
             _store(conn, reply, context.records)
@@ -473,7 +485,7 @@ def _heads(
     mailbox: Mailbox,
     uids: Sequence[int],
     searched: frozenset[int],
-    by_sender: Mapping[int, int],
+    by_sender: Mapping[int, int | Ambiguous],
     book: _Book,
 ) -> tuple[list[_Candidate], int]:
     """Step 1: the candidates not yet ledgered, and how many could not be read or ledgered.
@@ -525,11 +537,24 @@ _PLAIN_STRUCTURE = (b"TEXT", b"PLAIN", None, None, None, b"7BIT", b"0")
 
 
 def _ledgered(conn: sqlite3.Connection, id_shas: Sequence[str]) -> frozenset[str]:
+    """The mails already stored as replies, or once found ambiguous by sender alone."""
     rows = conn.execute(
-        "SELECT id_sha FROM reply WHERE id_sha IN (SELECT value FROM json_each(?))",
+        "SELECT id_sha FROM reply WHERE id_sha IN (SELECT value FROM json_each(?1))"
+        " UNION SELECT id_sha FROM skipped_mail WHERE id_sha IN (SELECT value FROM json_each(?1))",
         (json.dumps(id_shas),),
     )
     return frozenset(id_sha for (id_sha,) in rows)
+
+
+def _skip(conn: sqlite3.Connection, ambiguous: Sequence[_Candidate]) -> None:
+    """Note ambiguous mail for good, with its arrival time; no subject, text or sender."""
+    if not ambiguous:
+        return
+    with transaction(conn):
+        conn.executemany(
+            "INSERT INTO skipped_mail (id_sha, seen_at) VALUES (?, ?) ON CONFLICT DO NOTHING",
+            [(_id_sha(c.head), utc_iso(c.head.received)) for c in ambiguous],
+        )
 
 
 def _id_sha(head: Head) -> str:
@@ -538,8 +563,12 @@ def _id_sha(head: Head) -> str:
 
 def _replies(
     mailbox: Mailbox, candidates: Sequence[_Candidate], role: FolderRole, book: _Book
-) -> tuple[list[_Found], int]:
-    """Step 2 and the classes: the replies found, and how many unreadable ones belong nowhere."""
+) -> tuple[list[_Found], int, list[_Candidate]]:
+    """Step 2 and the classes.
+
+    Returns the replies found, how many unreadable ones belong nowhere, and the
+    mails only the sender-only rule could have taken but for several open letters.
+    """
     reports = {
         c.head.uid: parts
         for c in candidates
@@ -548,6 +577,7 @@ def _replies(
     report_items = _sections(mailbox, {uid: parts.sections for uid, parts in reports.items()})
     found: list[_Found] = []
     texts: list[tuple[_Candidate, _Target]] = []
+    ambiguous: list[_Candidate] = []
     unattributed = 0
     for candidate in candidates:
         uid = candidate.head.uid
@@ -555,7 +585,9 @@ def _replies(
             reply, unread = _report(candidate, reports[uid], report_items.get(uid), role, book)
             found += reply
             unattributed += unread
-        elif (target := _target(candidate, book)) is not None:
+        elif (target := _target(candidate, book)) is Ambiguous.SENDER:
+            ambiguous.append(candidate)
+        elif target is not None:
             texts.append((candidate, target))
         else:
             unattributed += not candidate.readable
@@ -567,10 +599,10 @@ def _replies(
         uid = candidate.head.uid
         reply_class = _text_class(candidate, parts.get(uid), text_items.get(uid))
         found.append(_found(candidate, target, reply_class, role))
-    return found, unattributed
+    return found, unattributed, ambiguous
 
 
-def _target(candidate: _Candidate, book: _Book) -> _Target | None:
+def _target(candidate: _Candidate, book: _Book) -> _Target | Ambiguous | None:
     """Threading, then reference, then the sender-only rule of R5.
 
     The sender alone counts only for mail that is not bulk and refers to no letter
@@ -580,9 +612,10 @@ def _target(candidate: _Candidate, book: _Book) -> _Target | None:
     target = book.attribute(head)
     if target is not None:
         return target
-    if candidate.sender_letter is None or _bulk(head) or book.refers(head):
+    letter = candidate.sender_letter
+    if letter is None or _bulk(head) or book.refers(head):
         return None
-    return _Target(letter_id=candidate.sender_letter)
+    return letter if letter is Ambiguous.SENDER else _Target(letter_id=letter)
 
 
 def _report(
@@ -688,9 +721,6 @@ def _sections(mailbox: Mailbox, wanted: Mapping[int, tuple[str, ...]]) -> dict[i
 
 # Storing a reply --------------------------------------------------------------
 
-_COUNTED = ", ".join(f"o.{counter.flag}" for counter in Counter)
-_UPDATE_COUNTED = ", ".join(f"{counter.flag} = ?" for counter in Counter)
-
 
 def _store(
     conn: sqlite3.Connection, found: _Found, records: Mapping[RecordKey, StoredRecord]
@@ -699,11 +729,8 @@ def _store(
     letter_id = found.target.letter_id
     with transaction(conn):
         row = conn.execute(
-            "SELECT l.state, l.laws, l.created_at, l.sent_at, o.state, o.deadline_at,"
-            f" o.extended, o.rebutted_at, o.reminded_at, {_COUNTED},"
-            " EXISTS (SELECT 1 FROM followup f WHERE f.letter_id = l.id"
-            f" AND f.kind = '{FollowupKind.RESEND.value}' AND f.state IN {_FOLLOWUP_OUT})"
-            " FROM letter l JOIN outcome o ON o.letter_id = l.id WHERE l.id = ?",
+            "SELECT l.state, l.created_at FROM letter l JOIN outcome o ON o.letter_id = l.id"
+            " WHERE l.id = ?",
             (letter_id,),
         ).fetchone()
         if row is None:
@@ -722,51 +749,13 @@ def _store(
         ).rowcount
         if not inserted:
             return
-        letter_state, laws, created_at, sent_at, *stored = row
-        standing = _standing(stored)
         answer = outcomes.Answer(
             at=found.received, reply_class=found.reply_class, followup=found.target.followup_kind
         )
-        terms = _terms(records, laws, sent_at or created_at)
-        folded = outcomes.fold(standing, [answer], terms=terms)
-        _write_outcome(conn, letter_id, folded)
-        for counter in sorted(folded.counted - standing.counted):
-            metrics.bump(conn, counter)
+        followups.apply(conn, letter_id, [answer], records)
+        letter_state, created_at = row
         if letter_state == LetterState.UNKNOWN:
             _settle(conn, letter_id, created_at)
-
-
-def _standing(stored: Sequence) -> outcomes.Standing:
-    state, deadline_at, extended, rebutted_at, reminded_at, *flags, resent = stored
-    return outcomes.Standing(
-        state=OutcomeState(state),
-        deadline_at=datetime.fromisoformat(deadline_at),
-        extended=bool(extended),
-        rebutted_at=_time(rebutted_at),
-        reminded_at=_time(reminded_at),
-        resent=bool(resent),
-        counted=frozenset(counter for counter, flag in zip(Counter, flags, strict=True) if flag),
-    )
-
-
-def _time(value: str | None) -> datetime | None:
-    return None if value is None else datetime.fromisoformat(value)
-
-
-def _write_outcome(conn: sqlite3.Connection, letter_id: int, standing: outcomes.Standing) -> None:
-    conn.execute(
-        "UPDATE outcome SET state = ?, deadline_at = ?, extended = ?, rebutted_at = ?,"
-        f" reminded_at = ?, {_UPDATE_COUNTED} WHERE letter_id = ?",
-        (
-            standing.state.value,
-            utc_iso(standing.deadline_at),
-            int(standing.extended),
-            None if standing.rebutted_at is None else utc_iso(standing.rebutted_at),
-            None if standing.reminded_at is None else utc_iso(standing.reminded_at),
-            *(int(counter in standing.counted) for counter in Counter),
-            letter_id,
-        ),
-    )
 
 
 def _settle(conn: sqlite3.Connection, letter_id: int, created_at: str) -> None:

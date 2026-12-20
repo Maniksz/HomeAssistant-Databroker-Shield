@@ -1052,6 +1052,24 @@ class ReplyLedgerTest(ScanTestCase):
         self.assertEqual(self.replies(), [])
         self.assertEqual(self.totals(), {})
 
+    def test_an_ambiguous_sender_only_mail_stays_ignored_once_one_letter_is_left(self) -> None:
+        """Covers AE8 and R5: the decision is made once, not again when a letter ends."""
+        other = people.add_person(self.conn, "Max Example", now=NOW)
+        first = self.letter()
+        second = self.letter(person_id=other, reference=OTHER_REFERENCE, message_id=OTHER_ID)
+        server = self.serve(_gmail([_mail(33, f"From: {NEWS}", text=DELETED_EN, day=3)], []))
+        self.scan(server)
+        self.set_outcome(first, "refused")
+
+        self.scan(server)
+
+        self.assertEqual((self.outcome(first), self.outcome(second)), ("refused", "waiting"))
+        self.assertEqual(self.replies(), [])
+        self.assertEqual(self.body_fetches(server), [])
+        self.assertEqual(
+            self.conn.execute("SELECT id_sha FROM skipped_mail").fetchall(), [(_id_sha(33),)]
+        )
+
     def test_a_sender_only_mail_with_one_open_letter_counts(self) -> None:
         letter_id = self.letter()
         server = self.serve(_gmail([_mail(32, f"From: {NEWS}", text=DELETED_EN, day=3)], []))

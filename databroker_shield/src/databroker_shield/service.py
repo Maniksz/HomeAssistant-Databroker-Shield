@@ -3,11 +3,15 @@
 A cycle opens the database, syncs the broker list from upstream, derives every
 person's drafts whether the sync worked or not, continues the next rounds an
 approval still covers when sending is set up, scans the mailbox when one is
-configured, and closes the database again, so no WAL file remains during the
-sleep. Each step ends in exactly one outcome, and a
-failed step never stops the loop: an expected error keeps its one-line
-message, any other error is named by its class only, because its text could
-carry a secret. ``status_text`` turns a cycle's report into the status block.
+configured, queues the follow-ups due when that scan succeeded, and closes the
+database again, so no WAL file remains during the sleep. The follow-ups are
+decided against the time the scan started, so a reminder never goes out for a
+deadline the scan did not see pass (KTD7); queueing is part of the scan step,
+so a failed scan queues nothing and a failed queueing fails the step. Each
+step ends in exactly one outcome, and a failed step never stops the loop: an
+expected error keeps its one-line message, any other error is named by its
+class only, because its text could carry a secret. ``status_text`` turns a
+cycle's report into the status block.
 """
 
 import dataclasses
@@ -18,7 +22,7 @@ from datetime import UTC, datetime, timedelta
 from enum import Enum
 from typing import NoReturn, TextIO
 
-from databroker_shield import approval, fetch, report, requests, scan, store
+from databroker_shield import approval, fetch, followups, report, requests, scan, store
 from databroker_shield.imap_client import Factory, MailboxError
 from databroker_shield.settings import AppOptions, MailboxSettings, SmtpSettings, Upstream
 from databroker_shield.upstream import ParseError
@@ -104,7 +108,7 @@ def run_cycle(
         synced = _guarded(lambda: _sync(conn, options.upstream, opener, clock), _SYNC_ERRORS)
         # After the sync whatever its outcome: a date gate or an ended interval counts too.
         drafted = _guarded(lambda: _derive(conn, options.smtp, clock()), _DRAFT_ERRORS)
-        scanned = _scan(conn, options.mailbox, imap_factory)
+        scanned = _scan(conn, options.mailbox, imap_factory, clock())
     return CycleReport(started=started, sync=synced, drafts=drafted, scan=scanned)
 
 
@@ -128,21 +132,27 @@ def _derive(conn: sqlite3.Connection, smtp: SmtpSettings | None, now: datetime) 
 
 
 def _scan(
-    conn: sqlite3.Connection, mailbox: MailboxSettings | None, imap_factory: Factory
+    conn: sqlite3.Connection,
+    mailbox: MailboxSettings | None,
+    imap_factory: Factory,
+    started: datetime,
 ) -> ScanOutcome:
     # Checked first, so the scan only ever receives real settings.
     if mailbox is None:
         return ScanNotRun.NO_MAILBOX
-    return _guarded(lambda: _scan_or_wait(conn, mailbox, imap_factory), _SCAN_ERRORS)
+    return _guarded(lambda: _scan_or_wait(conn, mailbox, imap_factory, started), _SCAN_ERRORS)
 
 
 def _scan_or_wait(
-    conn: sqlite3.Connection, mailbox: MailboxSettings, imap_factory: Factory
+    conn: sqlite3.Connection, mailbox: MailboxSettings, imap_factory: Factory, started: datetime
 ) -> scan.ScanResult | ScanNotRun:
+    """Scan, then queue the follow-ups due at ``started``, the scan's start."""
     try:
-        return scan.run(conn, lambda: mailbox, factory=imap_factory)
+        result = scan.run(conn, lambda: mailbox, factory=imap_factory)
     except scan.NoBrokersError:
         return ScanNotRun.NO_SYNC
+    followups.queue(conn, scan_started=started)
+    return result
 
 
 def _guarded[T](action: Callable[[], T], expected: tuple[type[Exception], ...]) -> T | StepFailed:

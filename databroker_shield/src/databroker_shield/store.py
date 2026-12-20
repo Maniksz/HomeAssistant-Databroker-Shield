@@ -351,6 +351,15 @@ _MIGRATIONS = (
     ) STRICT;
     CREATE INDEX reply_letter ON reply (letter_id);
 
+    -- Broker mail the sender-only rule could not attribute because two or more letters to
+    -- that broker were open. It stays ignored, so it never lands on whichever letter is
+    -- left once the others ended. Keyed like reply; no letter, no person.
+    CREATE TABLE skipped_mail (
+        id_sha TEXT NOT NULL PRIMARY KEY
+            CHECK (length(id_sha) = 64 AND id_sha NOT GLOB '*[^0-9a-f]*'),
+        seen_at TEXT NOT NULL
+    ) STRICT;
+
     -- One per handed-over letter, beside its delivery state. The counted_ flags mark that
     -- the letter already raised that metric_total counter, so no counter rises twice.
     CREATE TABLE outcome (

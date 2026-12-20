@@ -48,6 +48,7 @@ TABLES = (
     "reply",
     "outcome",
     "metric_total",
+    "skipped_mail",
 )
 
 # Every request column of schema version 6 but the trigger, which migration 7 rewrites.
@@ -951,6 +952,26 @@ class MetricTotalTableTest(StoreTestCase):
         self.assertEqual(
             self.conn.execute("SELECT * FROM metric_total").fetchall(), [("letters_sent", 1)]
         )
+
+
+class SkippedMailTableTest(StoreTestCase):
+    """An ambiguous broker mail is a hashed key and a time, once each (AE8)."""
+
+    def insert(self, id_sha: str) -> None:
+        _insert(self.conn, "skipped_mail", {"id_sha": id_sha, "seen_at": "2026-12-18T09:00:00"})
+
+    def test_a_key_of_another_shape_fails_and_a_key_is_stored_once(self) -> None:
+        for bad in ("<mail-1@broker.example>", "E" * 64, "e" * 63):
+            with (
+                self.subTest(bad),
+                self.assertRaisesRegex(sqlite3.IntegrityError, "^CHECK constraint failed"),
+            ):
+                self.insert(bad)
+        self.insert("e" * 64)
+
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "^UNIQUE constraint failed"):
+            self.insert("e" * 64)
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM skipped_mail").fetchone(), (1,))
 
 
 class EnumMatchesCheckTest(StoreTestCase):

@@ -696,6 +696,66 @@ class ContinueCycleTest(ServiceTestCase):
         self.assertEqual(rounds, [("draft", 0), ("approved", 1)])
 
 
+AUGUST_31 = datetime(2026, 8, 31, 10, 0, tzinfo=UTC)
+OCTOBER_2 = datetime(2026, 10, 2, 9, 0, tzinfo=UTC)
+
+
+class FollowupCycleTest(ServiceTestCase):
+    """Covers AE4 and KTD7: only a cycle whose scan succeeded queues follow-ups."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.run_serve(self.options())
+        with contextlib.closing(store.connect(self.db)) as conn:
+            person_id = people.add_person(conn, "Erika Muster", now=START)
+            created_at = store.utc_iso(AUGUST_31)
+            conn.execute(
+                "INSERT INTO letter (person_id, broker_key, recipient, sender, laws, reference,"
+                " message_id, state, created_at, sent_at)"
+                " VALUES (?, 'ca-1461', 'privacy@broker.example', ?, '[\"gdpr\"]',"
+                " 'ABCDEFGHJK', '<1@mail.example.org>', 'sent', ?, ?)",
+                (person_id, MAILBOX, created_at, created_at),
+            )
+
+    def cycle(self, server, at: datetime = OCTOBER_2) -> service.CycleReport:
+        return service.run_cycle(
+            str(self.db),
+            self.options(server.port),
+            opener=failing_opener(OSError("Network is unreachable")),
+            imap_factory=plain_imap,
+            clock=lambda: at,
+        )
+
+    def followups(self) -> list[tuple]:
+        with contextlib.closing(store.connect(self.db)) as conn:
+            return conn.execute("SELECT kind, state, created_at FROM followup").fetchall()
+
+    def test_a_gdpr_letter_of_31_august_gets_one_reminder_in_the_cycle_of_2_october(self) -> None:
+        server = self.serve_imap(gmail([], []))
+
+        first = self.cycle(server)
+        second = self.cycle(server)
+
+        self.assertIsInstance(first.scan, scan.ScanResult)
+        self.assertIsInstance(second.scan, scan.ScanResult)
+        self.assertEqual(self.followups(), [("reminder", "queued", store.utc_iso(OCTOBER_2))])
+
+    def test_the_cycle_before_the_grace_day_ends_queues_nothing(self) -> None:
+        server = self.serve_imap(gmail([], []))
+
+        self.cycle(server, datetime(2026, 10, 1, 9, 59, tzinfo=UTC))
+
+        self.assertEqual(self.followups(), [])
+
+    def test_a_cycle_whose_scan_fails_queues_nothing(self) -> None:
+        server = self.serve_imap(gmail([], []), refuse_login=True)
+
+        cycle = self.cycle(server)
+
+        self.assertEqual(cycle.scan, service.StepFailed("login refused by the mail server"))
+        self.assertEqual(self.followups(), [])
+
+
 def _send_long_ago(conn: sqlite3.Connection, person_id: int, broker_key: str) -> None:
     """What the sender records for a letter handed over 200 days ago, past the interval."""
     created_at = store.utc_iso(START - timedelta(days=200))
