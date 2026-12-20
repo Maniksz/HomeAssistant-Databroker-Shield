@@ -299,6 +299,83 @@ _MIGRATIONS = (
         WHERE status IN ('draft', 'approved');
     CREATE INDEX request_letter ON request (letter_id);
     """,
+    # Broker replies, outcomes, follow-ups and metric counters, in tables keyed by
+    # letter.id. letter is left alone: its 'refused' means the mail server refused and
+    # frees the 183-day hold, so a broker's refusal must not reuse it, and rebuilding
+    # letter would mean rebuilding request, which references it. person and request
+    # are altered, never rebuilt. Nothing is backfilled here; outcome rows come from
+    # the cycle.
+    """
+    ALTER TABLE person ADD COLUMN continue_approval INTEGER NOT NULL DEFAULT 1
+        CHECK (continue_approval IN (0, 1));
+    -- 1 marks a request approved by continuing the round before it, not by the owner.
+    ALTER TABLE request ADD COLUMN continued INTEGER NOT NULL DEFAULT 0
+        CHECK (continued IN (0, 1));
+    -- When the owner was told a next round waits for approval.
+    ALTER TABLE request ADD COLUMN notified_at TEXT;
+
+    CREATE TABLE followup (
+        id INTEGER PRIMARY KEY,
+        letter_id INTEGER NOT NULL REFERENCES letter (id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK (kind IN ('reminder', 'rebuttal', 'resend')),
+        state TEXT NOT NULL
+            CHECK (state IN ('queued', 'sending', 'sent', 'unknown', 'refused')),
+        message_id TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL,
+        sent_at TEXT,
+        CHECK ((state = 'sent') = (sent_at IS NOT NULL)),
+        -- Each kind goes out at most once per letter.
+        UNIQUE (letter_id, kind),
+        -- The target of reply's composite key: a reply names only its own letter's follow-up.
+        UNIQUE (id, letter_id)
+    ) STRICT;
+
+    CREATE INDEX followup_queued ON followup (created_at) WHERE state = 'queued';
+    -- The sender hands one follow-up at a time to the mail server, as for letters.
+    CREATE UNIQUE INDEX followup_one_sending ON followup (state) WHERE state = 'sending';
+
+    -- The key is the SHA-256 of the Message-ID, or of folder role, UIDVALIDITY and UID
+    -- when there is none; no subject, text or sender is stored. followup_id is set when
+    -- the mail threads to or a DSN names a follow-up.
+    CREATE TABLE reply (
+        id_sha TEXT NOT NULL PRIMARY KEY
+            CHECK (length(id_sha) = 64 AND id_sha NOT GLOB '*[^0-9a-f]*'),
+        letter_id INTEGER NOT NULL REFERENCES letter (id) ON DELETE CASCADE,
+        followup_id INTEGER,
+        class TEXT NOT NULL CHECK (class IN ('receipt', 'deleted', 'no_data', 'demand',
+            'extension', 'refused', 'bounce_gone', 'bounce_other', 'answered')),
+        folder_role TEXT NOT NULL CHECK (folder_role IN ('main', 'junk')),
+        received_at TEXT NOT NULL,
+        FOREIGN KEY (followup_id, letter_id)
+            REFERENCES followup (id, letter_id) ON DELETE CASCADE
+    ) STRICT;
+    CREATE INDEX reply_letter ON reply (letter_id);
+
+    -- One per handed-over letter, beside its delivery state. The counted_ flags mark that
+    -- the letter already raised that metric_total counter, so no counter rises twice.
+    CREATE TABLE outcome (
+        letter_id INTEGER NOT NULL PRIMARY KEY REFERENCES letter (id) ON DELETE CASCADE,
+        state TEXT NOT NULL CHECK (state IN ('waiting', 'receipt', 'answered', 'extended',
+            'demand', 'rebutted', 'reminded', 'bounced', 'deleted', 'no_data', 'refused',
+            'no_result', 'undeliverable', 'closed')),
+        deadline_at TEXT NOT NULL,
+        extended INTEGER NOT NULL DEFAULT 0 CHECK (extended IN (0, 1)),
+        rebutted_at TEXT,
+        reminded_at TEXT,
+        counted_answered INTEGER NOT NULL DEFAULT 0 CHECK (counted_answered IN (0, 1)),
+        counted_deleted INTEGER NOT NULL DEFAULT 0 CHECK (counted_deleted IN (0, 1)),
+        counted_no_data INTEGER NOT NULL DEFAULT 0 CHECK (counted_no_data IN (0, 1)),
+        counted_refused INTEGER NOT NULL DEFAULT 0 CHECK (counted_refused IN (0, 1)),
+        counted_undeliverable INTEGER NOT NULL DEFAULT 0
+            CHECK (counted_undeliverable IN (0, 1))
+    ) STRICT;
+
+    -- App-wide counters; no person and no letter, so a person delete keeps them.
+    CREATE TABLE metric_total (
+        name TEXT NOT NULL PRIMARY KEY,
+        value INTEGER NOT NULL CHECK (value >= 0)
+    ) STRICT;
+    """,
 )
 
 # Tables a migration rebuilds, by the version it raises the schema to. Each must

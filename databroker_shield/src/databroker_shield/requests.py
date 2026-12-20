@@ -71,6 +71,67 @@ class CodeState(StrEnum):
     SENT = "sent"
 
 
+class ReplyClass(StrEnum):
+    """What a broker's reply or a bounce says; ``reply.class`` holds the same list."""
+
+    RECEIPT = "receipt"
+    DELETED = "deleted"
+    NO_DATA = "no_data"
+    DEMAND = "demand"
+    """A form or an ID asked for; both get the same rebuttal."""
+    EXTENSION = "extension"
+    REFUSED = "refused"
+    """Refused by the broker, unlike ``LetterState.REFUSED``, which the mail server sets."""
+    BOUNCE_GONE = "bounce_gone"
+    """A hard bounce with DSN status 5.1.x: the address does not exist, so no resend."""
+    BOUNCE_OTHER = "bounce_other"
+    """Any other hard bounce; it may pass on one resend."""
+    ANSWERED = "answered"
+    """A human answer that fits no other class, including one that hands out data."""
+
+
+class OutcomeState(StrEnum):
+    """Where a handed-over letter stands with its broker; ``outcome.state`` holds the same list."""
+
+    WAITING = "waiting"
+    RECEIPT = "receipt"
+    ANSWERED = "answered"
+    EXTENDED = "extended"
+    DEMAND = "demand"
+    REBUTTED = "rebutted"
+    REMINDED = "reminded"
+    BOUNCED = "bounced"
+    """A hard bounce came back; the resend is pending."""
+    DELETED = "deleted"
+    NO_DATA = "no_data"
+    REFUSED = "refused"
+    NO_RESULT = "no_result"
+    UNDELIVERABLE = "undeliverable"
+    CLOSED = "closed"
+    """The next round was handed over."""
+
+
+class FollowupKind(StrEnum):
+    """What a follow-up mail does; ``followup.kind`` holds the same list."""
+
+    REMINDER = "reminder"
+    REBUTTAL = "rebuttal"
+    RESEND = "resend"
+
+
+class FollowupState(StrEnum):
+    """Where one follow-up mail stands; ``followup.state`` holds the same list."""
+
+    QUEUED = "queued"
+    SENDING = "sending"
+    """Claimed by the sender; at most one follow-up is in this state."""
+    SENT = "sent"
+    UNKNOWN = "unknown"
+    """Handed to the mail server without its confirmation; counts as handed over."""
+    REFUSED = "refused"
+    """Refused by the mail server after DATA; never retried."""
+
+
 class DraftBasis(StrEnum):
     """Whether the cited law binds the broker or the request asks under its own policy."""
 

@@ -430,7 +430,7 @@ if grep -qaF "qzxv" "$SCRATCH/ae3-password"/*.sqlite3 2>/dev/null; then fail "pa
     --entrypoint /usr/local/bin/python3 "$IMAGE" -c \
     'import sqlite3; sqlite3.connect("/data/databroker-shield.sqlite3").execute("PRAGMA user_version = 99")'
 expect_stop ae3-schema \
-    "database schema version 99 is newer than this app supports (7); update the app"
+    "database schema version 99 is newer than this app supports (8); update the app"
 
 step "Panel: answers within 10 s of the start while the fake GitHub holds the sync"
 start_fakes slow

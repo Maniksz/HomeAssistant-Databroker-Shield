@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import sqlite3
 import tempfile
 import unittest
@@ -12,7 +13,17 @@ from unittest import mock
 
 from databroker_shield import ha_store, people, store
 from databroker_shield.ha_state import Notices, PersonScope
-from databroker_shield.requests import CodeState, LetterState, RequestStatus, Trigger
+from databroker_shield.matching import FolderRole
+from databroker_shield.requests import (
+    CodeState,
+    FollowupKind,
+    FollowupState,
+    LetterState,
+    OutcomeState,
+    ReplyClass,
+    RequestStatus,
+    Trigger,
+)
 from databroker_shield.sync import ChangeType, Totals
 from databroker_shield.upstream import ParseError, RecordKind
 
@@ -33,6 +44,10 @@ TABLES = (
     "email_code",
     "send_log",
     "send_pause",
+    "followup",
+    "reply",
+    "outcome",
+    "metric_total",
 )
 
 # Every request column of schema version 6 but the trigger, which migration 7 rewrites.
@@ -86,8 +101,8 @@ class StoreTestCase(unittest.TestCase):
 
 
 class SchemaTest(StoreTestCase):
-    def test_fresh_database_has_version_seven_and_foreign_keys(self) -> None:
-        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone(), (7,))
+    def test_fresh_database_has_version_eight_and_foreign_keys(self) -> None:
+        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone(), (8,))
         self.assertEqual(self.conn.execute("PRAGMA foreign_keys").fetchone(), (1,))
         self.assertEqual(self.conn.execute("PRAGMA journal_mode").fetchone(), ("wal",))
 
@@ -97,7 +112,7 @@ class SchemaTest(StoreTestCase):
         self.assertEqual(self.conn.execute("PRAGMA temp_store").fetchone(), (2,))
 
     def test_database_from_newer_code_is_refused_and_untouched(self) -> None:
-        self.conn.execute("PRAGMA user_version = 8")
+        self.conn.execute("PRAGMA user_version = 9")
         self.conn.close()
         before = self.path.read_bytes()
 
@@ -111,7 +126,7 @@ class SchemaTest(StoreTestCase):
         self.conn.close()
 
         with closing(store.connect(self.path)) as reopened:
-            self.assertEqual(reopened.execute("PRAGMA user_version").fetchone(), (7,))
+            self.assertEqual(reopened.execute("PRAGMA user_version").fetchone(), (8,))
             self.assertEqual(reopened.execute("SELECT count(*) FROM sync_run").fetchone(), (1,))
 
 
@@ -145,18 +160,19 @@ class UpgradeTest(unittest.TestCase):
 
     def test_slice_one_database_is_migrated_and_keeps_its_rows(self) -> None:
         with closing(store.connect(self.path)) as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (7,))
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (8,))
             self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
             rows = {
                 table: conn.execute(f"SELECT * FROM {table}").fetchall() for table in TABLES[:5]
             }
             # The added sync_run and person columns are NULL on rows from before the upgrade,
-            # except the person's ha_key, which migration 6 fills.
+            # except the person's ha_key, which migration 6 fills, and continue_approval,
+            # which migration 8 sets to 1.
             self.assertEqual([row[-1] for row in rows["sync_run"]], [None])
-            self.assertEqual([row[-2] for row in rows["person"]], [None])
-            self.assertRegex(rows["person"][0][-1], "^[0-9a-f]{12}$")
+            self.assertEqual([(row[-3], row[-1]) for row in rows["person"]], [(None, 1)])
+            self.assertRegex(rows["person"][0][-2], "^[0-9a-f]{12}$")
             rows["sync_run"] = [row[:-1] for row in rows["sync_run"]]
-            rows["person"] = [row[:-2] for row in rows["person"]]
+            rows["person"] = [row[:-3] for row in rows["person"]]
             self.assertEqual(rows, self.v1_rows)
             self.assertEqual(conn.execute("SELECT laws_sha256 FROM sync_run").fetchall(), [(None,)])
             self.assertEqual(conn.execute("SELECT * FROM person_region").fetchall(), [])
@@ -197,11 +213,11 @@ class UpgradeFromTwoTest(unittest.TestCase):
                 }
 
             with closing(store.connect(path)) as conn:
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (7,))
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (8,))
                 after = {
                     table: conn.execute(f"SELECT * FROM {table}").fetchall() for table in TABLES[:6]
                 }
-                after["person"] = [row[:-2] for row in after["person"]]
+                after["person"] = [row[:-3] for row in after["person"]]
                 self.assertEqual(after, before)
                 self.assertEqual(conn.execute("SELECT * FROM evidence").fetchall(), [])
 
@@ -220,7 +236,7 @@ class UpgradeFromThreeTest(unittest.TestCase):
 
     def test_person_keeps_its_row_and_has_no_owner(self) -> None:
         with closing(store.connect(self.path)) as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (7,))
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (8,))
             self.assertEqual(
                 conn.execute(
                     "SELECT id, display_name, created_at, owner_user_id FROM person"
@@ -261,12 +277,12 @@ class UpgradeFromFourTest(unittest.TestCase):
                 }
 
             with closing(store.connect(path)) as conn:
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (7,))
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (8,))
                 after = {
                     table: conn.execute(f"SELECT * FROM {table}").fetchall()
                     for table in ("person", "identity", "person_region")
                 }
-                after["person"] = [row[:-1] for row in after["person"]]
+                after["person"] = [row[:-2] for row in after["person"]]
                 self.assertEqual(after, before)
                 self.assertEqual(conn.execute("SELECT * FROM request").fetchall(), [])
 
@@ -710,6 +726,385 @@ class DeletePersonTest(LedgerTestCase):
                 self.assertEqual(self.conn.execute(f"SELECT * FROM {table}").fetchall(), rows)
 
 
+FOLLOWUP = {
+    "kind": "reminder",
+    "state": "queued",
+    "message_id": "<f0001@example.org>",
+    "created_at": "2027-01-20T09:00:00+00:00",
+    "sent_at": None,
+}
+REPLY = {
+    "id_sha": "e" * 64,
+    "followup_id": None,
+    "class": "receipt",
+    "folder_role": "main",
+    "received_at": "2026-12-18T09:00:00+00:00",
+}
+OUTCOME = {"state": "waiting", "deadline_at": "2027-01-18T00:00:00+00:00"}
+
+
+class ReplyLedgerTestCase(LedgerTestCase):
+    """Erika with one sent letter, for the reply, outcome and follow-up tables (KTD3)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.letter_id = self.letter()
+
+    def followup(self, letter_id: int | None = None, **changes) -> int:
+        row = {"letter_id": letter_id or self.letter_id} | FOLLOWUP | changes
+        return _insert(self.conn, "followup", row)
+
+    def reply(self, letter_id: int | None = None, **changes) -> None:
+        _insert(self.conn, "reply", {"letter_id": letter_id or self.letter_id} | REPLY | changes)
+
+    def outcome(self, letter_id: int | None = None, **changes) -> None:
+        row = {"letter_id": letter_id or self.letter_id} | OUTCOME | changes
+        _insert(self.conn, "outcome", row)
+
+    def other_letter(self) -> int:
+        return self.letter(
+            broker_key="ca-1001", reference="DBS-0002", message_id="<0002@example.org>"
+        )
+
+
+class FollowupTableTest(ReplyLedgerTestCase):
+    """Each follow-up kind exists at most once per letter, and one is sent at a time (R14)."""
+
+    def test_every_kind_and_state_is_stored(self) -> None:
+        for kind in FollowupKind:
+            self.followup(kind=kind, message_id=f"<{kind}@example.org>")
+        self.assertEqual(self.count("followup"), len(FollowupKind))
+        for state in FollowupState:
+            with self.subTest(state):
+                self.conn.execute("DELETE FROM followup")
+                sent_at = "2027-01-20T09:05:00+00:00" if state is FollowupState.SENT else None
+                self.followup(state=state, sent_at=sent_at)
+
+                self.assertEqual(self.count("followup"), 1)
+
+    def test_a_kind_or_state_outside_the_lists_fails(self) -> None:
+        cases = {
+            "kind letter": {"kind": "letter"},
+            "kind notice": {"kind": "notice"},
+            "state superseded": {"state": "superseded"},
+            "state bounced": {"state": "bounced"},
+        }
+        for name, changes in cases.items():
+            with (
+                self.subTest(name),
+                self.assertRaisesRegex(sqlite3.IntegrityError, "^CHECK constraint failed"),
+            ):
+                self.followup(**changes)
+
+        self.assertEqual(self.count("followup"), 0)
+
+    def test_sent_at_is_set_exactly_for_a_sent_followup(self) -> None:
+        cases = {"sent without sent_at": {"state": "sent"}} | {
+            f"{state} with sent_at": {"state": state, "sent_at": "2027-01-20T09:05:00+00:00"}
+            for state in FollowupState
+            if state is not FollowupState.SENT
+        }
+        for name, changes in cases.items():
+            with (
+                self.subTest(name),
+                self.assertRaisesRegex(sqlite3.IntegrityError, "^CHECK constraint failed"),
+            ):
+                self.followup(**changes)
+
+        self.assertEqual(self.count("followup"), 0)
+
+    def test_a_second_followup_of_the_same_kind_for_one_letter_fails(self) -> None:
+        self.followup(state="refused")
+
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "^UNIQUE constraint failed"):
+            self.followup(message_id="<f0002@example.org>")
+        self.followup(kind="rebuttal", message_id="<f0002@example.org>")
+        self.followup(self.other_letter(), message_id="<f0003@example.org>")
+
+        self.assertEqual(self.count("followup"), 3)
+
+    def test_two_followups_with_the_same_message_id_fail(self) -> None:
+        self.followup()
+
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "^UNIQUE constraint failed"):
+            self.followup(kind="rebuttal")
+
+    def test_a_second_followup_in_sending_fails(self) -> None:
+        self.followup(state="sending")
+
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "^UNIQUE constraint failed"):
+            self.followup(self.other_letter(), state="sending", message_id="<f0002@example.org>")
+
+    def test_queued_followups_have_an_index(self) -> None:
+        plan = self.conn.execute(
+            "EXPLAIN QUERY PLAN SELECT id FROM followup WHERE state = 'queued'"
+        ).fetchall()
+
+        self.assertIn("INDEX followup_queued", " ".join(row[-1] for row in plan))
+
+
+class ReplyTableTest(ReplyLedgerTestCase):
+    """A reply is a hashed key, its letter, class, folder and time, and nothing else (R4, R6)."""
+
+    def test_every_class_and_folder_role_is_stored(self) -> None:
+        for number, reply_class in enumerate(ReplyClass):
+            self.reply(id_sha=f"{number:064x}", **{"class": reply_class})
+        self.reply(id_sha="f" * 64, folder_role=FolderRole.JUNK)
+
+        self.assertEqual(
+            self.conn.execute("SELECT class FROM reply ORDER BY id_sha").fetchall(),
+            [(reply_class.value,) for reply_class in ReplyClass] + [("receipt",)],
+        )
+
+    def test_a_class_folder_or_key_outside_the_rules_fails(self) -> None:
+        cases = {
+            "class bounce": {"class": "bounce"},
+            "class auto_reply": {"class": "auto_reply"},
+            "folder sent": {"folder_role": "sent"},
+            "raw message id as key": {"id_sha": "<reply-1@broker.example.org>"},
+            "upper-case hash": {"id_sha": "E" * 64},
+            "short hash": {"id_sha": "e" * 63},
+        }
+        for name, changes in cases.items():
+            with (
+                self.subTest(name),
+                self.assertRaisesRegex(sqlite3.IntegrityError, "^CHECK constraint failed"),
+            ):
+                self.reply(**changes)
+
+        self.assertEqual(self.count("reply"), 0)
+
+    def test_the_same_mail_is_ledgered_once(self) -> None:
+        self.reply()
+
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "^UNIQUE constraint failed"):
+            self.reply(**{"class": "deleted"})
+
+    def test_a_reply_names_only_a_followup_of_its_own_letter(self) -> None:
+        own = self.followup(kind="resend")
+        foreign = self.followup(self.other_letter(), kind="resend", message_id="<f2@example.org>")
+
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "^FOREIGN KEY constraint failed"):
+            self.reply(followup_id=foreign, **{"class": "bounce_gone"})
+        self.reply(followup_id=own, **{"class": "bounce_gone"})
+
+        self.assertEqual(self.conn.execute("SELECT followup_id FROM reply").fetchall(), [(own,)])
+
+
+class OutcomeTableTest(ReplyLedgerTestCase):
+    """One outcome per letter, with its deadline and 0/1 flags (R9, R20)."""
+
+    FLAGS = (
+        "extended",
+        "counted_answered",
+        "counted_deleted",
+        "counted_no_data",
+        "counted_refused",
+        "counted_undeliverable",
+    )
+
+    def test_every_state_is_stored_and_flags_start_at_zero(self) -> None:
+        for state in OutcomeState:
+            with self.subTest(state):
+                self.conn.execute("DELETE FROM outcome")
+                self.outcome(state=state)
+
+                row = self.conn.execute(
+                    f"SELECT state, rebutted_at, reminded_at, {', '.join(self.FLAGS)} FROM outcome"
+                ).fetchone()
+                self.assertEqual(row, (state.value, None, None, *[0] * len(self.FLAGS)))
+
+    def test_rows_outside_the_rules_fail(self) -> None:
+        cases = {"state success": {"state": "success"}, "state sent": {"state": "sent"}} | {
+            f"{flag} 2": {flag: 2} for flag in self.FLAGS
+        }
+        for name, changes in cases.items():
+            with (
+                self.subTest(name),
+                self.assertRaisesRegex(sqlite3.IntegrityError, "^CHECK constraint failed"),
+            ):
+                self.outcome(**changes)
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "^NOT NULL constraint failed"):
+            self.outcome(deadline_at=None)
+
+        self.assertEqual(self.count("outcome"), 0)
+
+    def test_one_outcome_per_letter(self) -> None:
+        self.outcome()
+
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "^UNIQUE constraint failed"):
+            self.outcome(state="receipt")
+
+
+class MetricTotalTableTest(StoreTestCase):
+    """A counter is one row per name and never below zero (R20)."""
+
+    def test_one_row_per_name_and_never_negative(self) -> None:
+        _insert(self.conn, "metric_total", {"name": "letters_sent", "value": 0})
+
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "^UNIQUE constraint failed"):
+            _insert(self.conn, "metric_total", {"name": "letters_sent", "value": 1})
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "^CHECK constraint failed"):
+            self.conn.execute("UPDATE metric_total SET value = value - 1")
+        self.conn.execute("UPDATE metric_total SET value = value + 1")
+
+        self.assertEqual(
+            self.conn.execute("SELECT * FROM metric_total").fetchall(), [("letters_sent", 1)]
+        )
+
+
+class EnumMatchesCheckTest(StoreTestCase):
+    """Each StrEnum of migration 8 lists exactly what its column's CHECK allows."""
+
+    def check_list(self, table: str, column: str) -> set[str]:
+        (sql,) = self.conn.execute(
+            "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?", (table,)
+        ).fetchone()
+        match = re.search(rf"\b{column} TEXT NOT NULL\s+CHECK \({column} IN \(([^)]*)\)\)", sql)
+        assert match is not None, f"no CHECK list for {table}.{column}"
+        return {item.strip().strip("'") for item in match.group(1).split(",")}
+
+    def test_every_enum_equals_its_check_list(self) -> None:
+        cases = {
+            ("reply", "class"): ReplyClass,
+            ("reply", "folder_role"): FolderRole,
+            ("outcome", "state"): OutcomeState,
+            ("followup", "kind"): FollowupKind,
+            ("followup", "state"): FollowupState,
+        }
+        for (table, column), enum in cases.items():
+            with self.subTest(f"{table}.{column}"):
+                self.assertEqual(self.check_list(table, column), {member.value for member in enum})
+
+
+class DeletePersonRepliesTest(ReplyLedgerTestCase):
+    """Covers R20: a person's replies, outcomes and follow-ups go, the counters stay."""
+
+    def test_deleting_a_person_removes_their_reply_rows_and_keeps_metric_totals(self) -> None:
+        max_id = people.add_person(self.conn, "Max Muster", now=NOW)
+        max_letter = self.letter(
+            max_id, broker_key="ca-1001", reference="DBS-0002", message_id="<0002@example.org>"
+        )
+        for letter_id, number in ((self.letter_id, 1), (max_letter, 2)):
+            resend = self.followup(letter_id, kind="resend", message_id=f"<f{number}@example.org>")
+            self.reply(letter_id, id_sha=f"{number:064x}")
+            self.reply(letter_id, id_sha=f"{number + 10:064x}", followup_id=resend)
+            self.outcome(letter_id)
+        _insert(self.conn, "metric_total", {"name": "letters_sent", "value": 2})
+        _insert(self.conn, "metric_total", {"name": "letters_answered", "value": 2})
+        totals = self.conn.execute("SELECT * FROM metric_total ORDER BY name").fetchall()
+
+        people.delete_person(self.conn, self.person_id)
+
+        for table, expected in (("followup", 1), ("reply", 2), ("outcome", 1)):
+            with self.subTest(table):
+                self.assertEqual(
+                    self.conn.execute(f"SELECT DISTINCT letter_id FROM {table}").fetchall(),
+                    [(max_letter,)],
+                )
+                self.assertEqual(self.count(table), expected)
+        self.assertEqual(
+            self.conn.execute("SELECT * FROM metric_total ORDER BY name").fetchall(), totals
+        )
+        self.assertEqual(self.conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+
+class UpgradeFromSevenTest(unittest.TestCase):
+    """A database written by Slice 6a (schema version 7) gains replies, outcomes and follow-ups."""
+
+    SENT = "'2026-12-10T09:01:00+00:00'"
+    APPROVED = "'2026-12-09T09:00:00+00:00', 'privacy@a.example.org', 'aa', 'bb'"
+    ROWS = f"""
+        INSERT INTO person VALUES (1, 'Erika Muster', '2026-12-01T09:00:00+00:00', 'a',
+            '0123456789ab');
+        INSERT INTO person VALUES (2, 'Max Muster', '2026-12-01T09:00:00+00:00', NULL,
+            'abcdef012345');
+        INSERT INTO letter VALUES (1, 1, 'ca-1000', 'privacy@a.example.org', 'work@example.org',
+            '["gdpr"]', 'DBS-0001', '<0001@example.org>', 'sent', NULL,
+            '2026-12-10T09:00:00+00:00', {SENT});
+        INSERT INTO letter VALUES (2, 1, 'ca-1001', 'privacy@b.example.org', 'work@example.org',
+            '["gdpr"]', 'DBS-0002', '<0002@example.org>', 'sending', NULL,
+            '2026-12-10T09:00:00+00:00', NULL);
+        INSERT INTO letter VALUES (3, 1, 'ca-1002', 'privacy@c.example.org', 'work@example.org',
+            '["gdpr"]', 'DBS-0003', '<0003@example.org>', 'unknown', NULL,
+            '2026-12-10T09:00:00+00:00', NULL);
+        INSERT INTO letter VALUES (4, 2, 'ca-1000', 'privacy@a.example.org', 'work@example.org',
+            '["ccpa"]', 'DBS-0004', '<0004@example.org>', 'refused', '550',
+            '2026-12-10T09:00:00+00:00', NULL);
+        INSERT INTO letter VALUES (5, 2, 'ca-1001', 'privacy@b.example.org', 'work@example.org',
+            '["ccpa"]', 'DBS-0005', '<0005@example.org>', 'superseded', NULL,
+            '2026-12-10T09:00:00+00:00', NULL);
+        INSERT INTO request VALUES (1, 1, 'ca-1000', 'gdpr', 'statutory', '["eu"]', 1, NULL,
+            'derived', 'sent', '2026-12-08T09:00:00+00:00', {APPROVED}, 1);
+        INSERT INTO request VALUES (2, 1, 'ca-1000', 'gdpr', 'statutory', '["eu"]', 2, 1,
+            'derived', 'draft', '2026-12-11T09:00:00+00:00', NULL, NULL, NULL, NULL, NULL);
+        INSERT INTO request VALUES (3, 1, 'ca-1001', 'gdpr', 'statutory', '["eu"]', 1, NULL,
+            'derived', 'approved', '2026-12-08T09:00:00+00:00', {APPROVED}, 2);
+        INSERT INTO request VALUES (4, 1, 'ca-1002', 'gdpr', 'statutory', '["eu"]', 1, NULL,
+            'derived', 'approved', '2026-12-08T09:00:00+00:00', {APPROVED}, 3);
+        INSERT INTO request VALUES (5, 2, 'ca-1000', 'ccpa', 'voluntary', '["california"]', 1,
+            NULL, 'derived', 'approved', '2026-12-08T09:00:00+00:00', {APPROVED}, NULL);
+        INSERT INTO send_log VALUES (1, 'letter', {SENT}, NULL, NULL);
+        INSERT INTO contacted_broker VALUES ('ca-1000', {SENT});
+    """
+    KEPT = ("letter", "send_log", "contacted_broker")
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "slice6a.sqlite3"
+        with closing(sqlite3.connect(path, autocommit=True)) as v7:
+            v7.executescript("".join(store._MIGRATIONS[:7]))
+            v7.execute("PRAGMA user_version = 7")
+            v7.executescript(self.ROWS)
+            self.before = {
+                table: v7.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
+                for table in (*self.KEPT, "person", "request")
+            }
+        self.conn = store.connect(path)
+        self.addCleanup(self.conn.close)
+
+    def rows(self, table: str) -> list[tuple]:
+        return self.conn.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
+
+    def test_every_row_survives_and_references_stay_intact(self) -> None:
+        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone(), (8,))
+        self.assertEqual(self.conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+        self.assertEqual(
+            {state for (state,) in self.conn.execute("SELECT state FROM letter")}, set(LetterState)
+        )
+        for table in self.KEPT:
+            with self.subTest(table):
+                self.assertEqual(self.rows(table), self.before[table])
+
+    def test_people_continue_and_no_request_counts_as_continued_or_notified(self) -> None:
+        person = self.rows("person")
+        request = self.rows("request")
+
+        self.assertEqual([row[:-1] for row in person], self.before["person"])
+        self.assertEqual({row[-1] for row in person}, {1})
+        self.assertEqual([row[:-2] for row in request], self.before["request"])
+        self.assertEqual({row[-2:] for row in request}, {(0, None)})
+
+    def test_the_new_tables_start_empty(self) -> None:
+        for table in ("reply", "outcome", "followup", "metric_total"):
+            with self.subTest(table):
+                self.assertEqual(self.rows(table), [])
+
+    def test_the_new_flags_accept_only_zero_and_one(self) -> None:
+        for statement in (
+            "UPDATE person SET continue_approval = 2",
+            "UPDATE request SET continued = -1",
+        ):
+            with (
+                self.subTest(statement),
+                self.assertRaisesRegex(sqlite3.IntegrityError, "^CHECK constraint failed"),
+            ):
+                self.conn.execute(statement)
+        self.conn.execute("UPDATE person SET continue_approval = 0 WHERE id = 2")
+        self.conn.execute("UPDATE request SET continued = 1 WHERE id = 5")
+
+
 class UpgradeFromFiveTest(unittest.TestCase):
     """A database written by Slice 5's first units (schema version 5) gains keys and a ledger."""
 
@@ -753,10 +1148,10 @@ class UpgradeFromFiveTest(unittest.TestCase):
 
     def test_rows_survive_and_each_person_gets_a_distinct_key(self) -> None:
         with closing(store.connect(self.path)) as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (7,))
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (8,))
             after = {table: conn.execute(query).fetchall() for table, query in self.QUERIES}
-            keys = [row[-1] for row in after["person"]]
-            after["person"] = [row[:-1] for row in after["person"]]
+            keys = [row[-2] for row in after["person"]]
+            after["person"] = [row[:-2] for row in after["person"]]
 
             self.assertEqual(after, self.before)
             self.assertEqual(len(set(keys)), 3)
@@ -850,11 +1245,11 @@ class UpgradeFromSixTest(unittest.TestCase):
     def test_every_draft_survives_as_a_derived_draft(self) -> None:
         conn = self.upgraded()
 
-        self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (7,))
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (8,))
         self.assertEqual(
             conn.execute("SELECT * FROM request ORDER BY id").fetchall(),
             [
-                (*row[:8], Trigger.DERIVED, RequestStatus.DRAFT, row[10], *[None] * 5)
+                (*row[:8], Trigger.DERIVED, RequestStatus.DRAFT, row[10], *[None] * 5, 0, None)
                 for row in self.before["request"]
             ],
         )
@@ -864,10 +1259,12 @@ class UpgradeFromSixTest(unittest.TestCase):
 
         for table in self.KEPT:
             with self.subTest(table):
-                self.assertEqual(
-                    conn.execute(f"SELECT * FROM {table} ORDER BY 1, 2").fetchall(),
-                    self.before[table],
-                )
+                after = conn.execute(f"SELECT * FROM {table} ORDER BY 1, 2").fetchall()
+                if table == "person":
+                    # Migration 8 adds continue_approval, on for every person.
+                    self.assertEqual({row[-1] for row in after}, {1})
+                    after = [row[:-1] for row in after]
+                self.assertEqual(after, self.before[table])
         for table in ("letter", "contacted_broker", "email_code", "send_log", "send_pause"):
             with self.subTest(table):
                 self.assertEqual(conn.execute(f"SELECT count(*) FROM {table}").fetchone(), (0,))
