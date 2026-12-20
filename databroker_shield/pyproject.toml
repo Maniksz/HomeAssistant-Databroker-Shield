@@ -1,6 +1,6 @@
 [project]
 name = "databroker-shield"
-version = "0.6.2"
+version = "0.6.3"
 description = "Manages GDPR access and deletion requests to data brokers."
 requires-python = ">=3.14,<3.15"
 dependencies = []

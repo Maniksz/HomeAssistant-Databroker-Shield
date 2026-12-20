@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.3
+
+Changed:
+
+- The code step of a mail address is one row: the field **Code aus der Mail** (code from the mail), **Bestätigen** (confirm) and **Neuen Code senden** (send a new code) side by side. The field fits six digits.
+- A text field with focus looks as in Home Assistant: its bottom line and label turn blue, with no ring around the field.
+
 ## 0.6.2
 
 Fixed:
