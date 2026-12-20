@@ -16,7 +16,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from databroker_shield import approval, contacts, letters, people, store
-from databroker_shield.approval import Approval, AttentionLetter, Withdrawn
+from databroker_shield.approval import Approval, AttentionLetter, Requeued, Withdrawn
 from databroker_shield.people import IdentityStatus, NotFound
 from databroker_shield.requests import LetterState, derive_drafts
 from databroker_shield.sending import Hold, Pause, PauseReason
@@ -570,8 +570,9 @@ class RequeueTest(ApprovalTestCase):
             with self.subTest(state):
                 letter_id = self.letter(broker, state)
 
-                approval.requeue_owned(self.conn, self.a, self.erika, letter_id)
+                requeued = approval.requeue_owned(self.conn, self.a, self.erika, letter_id)
 
+                self.assertIs(requeued, Requeued.QUEUED)
                 self.assertEqual(self.letter_state(letter_id), "superseded")
                 rows = self.conn.execute(
                     "SELECT status, letter_id FROM request WHERE person_id = ? AND broker_key = ?",
@@ -579,6 +580,24 @@ class RequeueTest(ApprovalTestCase):
                 ).fetchall()
                 self.assertEqual(rows, [("approved", None)])
         self.assertEqual(self.review().attention, ())
+
+    def test_a_letter_withdrawn_in_transit_returns_to_draft_and_needs_a_new_approval(
+        self,
+    ) -> None:
+        """R8, R11: the requeue says what the claim check would do later."""
+        (broker,) = self.brokers(1)
+        letter_id = self.letter(broker, LetterState.SENDING)
+        approval.withdraw_owned(self.conn, self.a, self.erika)
+        # What the sender records for an Unknown outcome.
+        self.conn.execute("UPDATE letter SET state = 'unknown' WHERE id = ?", (letter_id,))
+
+        requeued = approval.requeue_owned(self.conn, self.a, self.erika, letter_id)
+
+        self.assertIs(requeued, Requeued.NEEDS_APPROVAL)
+        self.assertEqual(self.letter_state(letter_id), "superseded")
+        self.assertEqual(self.statuses(), {"draft": EU_BROKERS})
+        (request_id,) = self.request_ids(broker)
+        self.assertEqual(self.stamps(request_id), (None, None, None, None))
 
     def test_a_sent_sending_superseded_or_withdrawn_letter_reads_like_a_missing_one(self) -> None:
         brokers = self.brokers(4)

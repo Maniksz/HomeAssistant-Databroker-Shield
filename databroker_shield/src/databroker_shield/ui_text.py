@@ -38,6 +38,7 @@ class Notice(StrEnum):
     WITHDRAWN = "withdrawn"
     WITHDRAWN_IN_TRANSIT = "withdrawn-in-transit"
     REQUEUED = "requeued"
+    REQUEUE_NEEDS_APPROVAL = "requeue-needs-approval"
 
 
 class Banner(StrEnum):
@@ -123,6 +124,10 @@ NOTICES: Mapping[Notice, str] = {
         " kommt die Übergabe nicht zustande, werden seine Anträge wieder Entwürfe."
     ),
     Notice.REQUEUED: "Der Brief wird erneut gesendet.",
+    Notice.REQUEUE_NEEDS_APPROVAL: (
+        "Die Freigabe für diesen Brief wurde zurückgenommen; seine Anträge sind wieder"
+        " Entwürfe. Er geht erst nach einer neuen Freigabe hinaus."
+    ),
 }
 
 BANNERS: Mapping[Banner, str] = {

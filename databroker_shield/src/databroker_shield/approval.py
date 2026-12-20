@@ -76,6 +76,15 @@ class Approval(StrEnum):
     """The page no longer matches; nothing was approved, the derivation was kept."""
 
 
+class Requeued(StrEnum):
+    """What sending one letter again did."""
+
+    QUEUED = "queued"
+    """Its requests are claimed anew under their approval."""
+    NEEDS_APPROVAL = "needs-approval"
+    """Its approval was withdrawn during the handover; its requests are drafts again."""
+
+
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class Withdrawn:
     returned: int
@@ -312,22 +321,27 @@ def withdraw_owned(conn: sqlite3.Connection, owner: HaUser, person_id: int) -> W
     return Withdrawn(returned=returned, in_transit=bool(in_transit))
 
 
-def free_requests(conn: sqlite3.Connection, letter_id: int) -> None:
-    """Unlink a letter's requests after its handover failed before DATA.
+def free_requests(conn: sqlite3.Connection, letter_id: int) -> int:
+    """Unlink a letter's requests; returns how many became drafts.
 
     They are approved and claimable again, except those withdrawn while in transit,
     which become drafts. Runs inside the caller's transaction.
     """
-    conn.execute(
+    drafted = conn.execute(
         f"{_TO_DRAFT} WHERE letter_id = ? AND approved_text_sha = '{_VOIDED}'", (letter_id,)
-    )
+    ).rowcount
     conn.execute("UPDATE request SET letter_id = NULL WHERE letter_id = ?", (letter_id,))
+    return drafted
 
 
-def requeue_owned(conn: sqlite3.Connection, owner: HaUser, person_id: int, letter_id: int) -> None:
+def requeue_owned(
+    conn: sqlite3.Connection, owner: HaUser, person_id: int, letter_id: int
+) -> Requeued:
     """Supersede one unknown or refused letter of the person; its requests are claimed anew.
 
-    Only a letter that still holds requests can be queued again.
+    Only a letter that still holds requests can be queued again. Requests withdrawn
+    while the letter was handed over become drafts here, so nothing goes out
+    without a new approval and the owner learns it now, not at the claim check.
     """
     with transaction(conn):
         row = conn.execute(
@@ -344,11 +358,12 @@ def requeue_owned(conn: sqlite3.Connection, owner: HaUser, person_id: int, lette
         ).fetchone()
         if row is None:
             raise NotFound()
-        conn.execute("UPDATE request SET letter_id = NULL WHERE letter_id = ?", (letter_id,))
+        drafted = free_requests(conn, letter_id)
         conn.execute(
             "UPDATE letter SET state = ? WHERE id = ?",
             (LetterState.SUPERSEDED.value, letter_id),
         )
+    return Requeued.NEEDS_APPROVAL if drafted else Requeued.QUEUED
 
 
 def recheck(

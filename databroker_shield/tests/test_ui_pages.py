@@ -366,6 +366,7 @@ class ParseNoticeTest(unittest.TestCase):
                 "withdrawn",
                 "withdrawn-in-transit",
                 "requeued",
+                "requeue-needs-approval",
             ],
         )
 

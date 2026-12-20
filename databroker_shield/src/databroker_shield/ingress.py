@@ -30,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import BinaryIO, TextIO
 
 from databroker_shield import approval, confirmation, people, requests, ui_pages
-from databroker_shield.approval import Approval
+from databroker_shield.approval import Approval, Requeued
 from databroker_shield.confirmation import CodeRefused, Entry, Refusal
 from databroker_shield.imap_client import Factory
 from databroker_shield.mailbox_check import (
@@ -493,8 +493,11 @@ def _execute_approval(
             return _person_url(person_id, notice), person_id
         case Requeue(person_id=person_id, letter_id=letter_id):
             _smtp(panel)
-            approval.requeue_owned(conn, user, person_id, letter_id)
-            return _person_url(person_id, Notice.REQUEUED), person_id
+            requeued = approval.requeue_owned(conn, user, person_id, letter_id)
+            notice = (
+                Notice.REQUEUED if requeued is Requeued.QUEUED else Notice.REQUEUE_NEEDS_APPROVAL
+            )
+            return _person_url(person_id, notice), person_id
 
 
 def _smtp(panel: Panel) -> SmtpSettings:

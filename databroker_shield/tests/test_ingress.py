@@ -1553,6 +1553,22 @@ class ApprovalTest(PanelTestCase):
         )
         self.assertEqual(self.page().by_class("letter-row"), [])
 
+    def test_a_letter_withdrawn_in_transit_is_not_sent_again_and_the_page_says_so(self) -> None:
+        """R8, R11: no notice claims a resend that waits for a new approval."""
+        self.assertEqual(self.approve().status, 303)
+        letter = add_letter(self.db, int(self.person), "sending")
+        self.post(Form.WITHDRAW_APPROVAL, {"person": self.person})
+        # What the sender records for an Unknown outcome.
+        self.query_write("UPDATE letter SET state = 'unknown' WHERE id = ?", (letter,))
+
+        reply = self.post(Form.REQUEUE, {"person": self.person, "letter": str(letter)})
+
+        self.assertEqual(self.statuses(), {"draft": EU_BROKERS})
+        self.assertEqual(
+            reply.header("Location"),
+            f"person?id={self.person}&done={Notice.REQUEUE_NEEDS_APPROVAL}",
+        )
+
     def test_without_smtp_settings_nothing_is_approved_or_requeued(self) -> None:
         """Covers R21."""
         digest = self.page().form("approve-all").value("digest")
