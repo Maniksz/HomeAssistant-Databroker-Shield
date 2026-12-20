@@ -242,7 +242,7 @@ The user accepted the default of every question on 2026-12-18 ("Ja, 6a bauen"). 
   - `Transient(code)`: any other 4xx
   - `Quota`: 5.4.5
   - `RateLimited`: 421 4.7.x or 454
-  - `Spam`: 5.7.1
+  - `Spam`: 5.7.1. A 550 5.7.1 at RCPT or after DATA is about that one mail and carries its code; a 5.7.1 before RCPT carries none and is about the account (decided 2026-12-20 after review, commit 59663f3)
   - `LoginRefused`: 535 or 534
   - `ConnectFailed`
   - `TlsFailed`
@@ -257,7 +257,8 @@ The user accepted the default of every question on 2026-12-18 ("Ja, 6a bauen"). 
      - `Sent`: the letter and its requests become sent.
      - `Unknown`: the letter becomes unknown.
      - `Refused`: the letter becomes refused.
-     - Every outcome before DATA (`Transient`, `Quota`, `RateLimited`, `Spam`, `LoginRefused`, `ConnectFailed`, `TlsFailed`): the requests' `letter_id` is cleared, then the letter row and its `send_log` row are deleted, so the requests are free and the budget counts only mail handed over. `Quota`, `RateLimited` and `Spam` also write the pause row. `LoginRefused` also sets an in-memory block until restart, shared with the panel's connection test. For a code, the same outcomes delete only its `send_log` row and leave the code `queued`, so a later pass sends it after the pause; `Refused` deletes the code row and keeps the `send_log` row, so the identity shows "Code senden" again; `Unknown` counts as sent.
+     - `Spam` with a code, a 550 5.7.1 at RCPT or after DATA: the letter becomes refused and waits for the owner's requeue, and all sending pauses for 24 hours like any `Spam`. A code mail with that answer is dropped like a refused one. Decided 2026-12-20 after review (commit 59663f3): counting it among the outcomes before DATA freed the letter, so the same letter was claimed first after every pause, got the same answer and paused all sending again each day.
+     - Every outcome before DATA (`Transient`, `Quota`, `RateLimited`, `Spam` without a code, a 5.7.1 before RCPT that stays a 24-hour pause, `LoginRefused`, `ConnectFailed`, `TlsFailed`): the requests' `letter_id` is cleared, then the letter row and its `send_log` row are deleted, so the requests are free and the budget counts only mail handed over. `Quota`, `RateLimited` and `Spam` also write the pause row. `LoginRefused` also sets an in-memory block until restart, shared with the panel's connection test. For a code, the same outcomes delete only its `send_log` row and leave the code `queued`, so a later pass sends it after the pause; `Refused` deletes the code row and keeps the `send_log` row, so the identity shows "Code senden" again; `Unknown` counts as sent.
 
      For `Sent` and `Unknown`, the same transaction upserts `contacted_broker` from values held in memory, keeping the earlier `first_sent_at`, which is the letter's `created_at`. An update that finds no letter, because the person was deleted meanwhile, changes nothing and raises nothing, and `contacted_broker` is still written.
 
@@ -782,7 +783,7 @@ U1 first. U2 and U3 need U1. U12 needs U2 and comes right after it, so the draft
 - Port 587 against a fake that offers STARTTLS sends; against one that does not, the result is `TlsFailed` and no login is attempted.
 - A certificate from an unknown CA gives `TlsFailed`.
 - A refused login (535) gives `LoginRefused`.
-- 550 5.4.5 gives `Quota`, 421 4.7.0 and 454 give `RateLimited`, and 550 5.7.1 gives `Spam`.
+- 550 5.4.5 gives `Quota`, 421 4.7.0 and 454 give `RateLimited`, and 550 5.7.1 to MAIL gives `Spam`; 550 5.7.1 to RCPT and 554 5.7.1 after the content give `Spam` with the code (decided 2026-12-20 after review).
 - 550 5.1.1 to RCPT gives `Refused(550)`, and 451 to MAIL gives `Transient(451)`.
 - A dropped connection before DATA gives a transient or connect outcome, never `Unknown`.
 - A dropped connection after the message content was sent gives `Unknown`.
