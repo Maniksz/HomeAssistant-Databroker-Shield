@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.5
+
+Fixed:
+
+- **0.7.4 did not reach the outcome.** The scan still turned every demand in automated mail into an answer, so an auto-reply that sends the request to a form ended as `geantwortet` without the rebuttal. Now only bulk mail and machine notices other than an auto-reply (`Auto-Submitted` values such as `auto-generated`) stay answers; an auto-reply that sends the request to a form is a demand and gets the one rebuttal. Every follow-up still goes out at most once per letter, so this cannot start a mail loop.
+
 ## 0.7.4
 
 Fixed:

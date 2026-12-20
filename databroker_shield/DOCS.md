@@ -408,7 +408,7 @@ The text is matched sentence by sentence after quoted text (`>` lines, "On … w
 | Receipt | The broker confirms that the request arrived or says it will process it. |
 | Answered | Everything else, including a reply that hands out data. |
 
-When the rules are not sure, the class is "answered": that keeps the reminder path alive, while a wrong "deleted" would end it. A demand in automated mail (any `Auto-Submitted` value other than `no`) or in bulk mail counts only as an answer, so the app never writes back to a machine. Replies in other languages count as answers. A stored class is final; a later version with more phrases does not change it.
+When the rules are not sure, the class is "answered": that keeps the reminder path alive, while a wrong "deleted" would end it. A demand in bulk mail, or in machine mail other than an auto-reply (any `Auto-Submitted` value other than `no` and `auto-replied`), counts only as an answer, so the app never writes back to a newsletter or a system notice. An auto-reply that sends the request to a form is a demand and gets the one rebuttal; since every follow-up goes out at most once per letter, this cannot start a mail loop. Replies in other languages count as answers. A stored class is final; a later version with more phrases does not change it.
 
 ### Outcomes
 

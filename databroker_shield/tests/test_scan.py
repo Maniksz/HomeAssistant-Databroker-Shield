@@ -1471,6 +1471,24 @@ class ReplyLedgerTest(ScanTestCase):
         self.scan(self.serve(_gmail([human], [])))
         self.assertEqual(self.outcome(letter_id), "demand")
 
+    def test_an_auto_reply_that_sends_the_request_to_a_form_is_a_demand(self) -> None:
+        """A broker's auto-reply refusing mail requests gets the one rebuttal; once per letter
+        is the loop guard, so answering it cannot start a mail loop."""
+        letter_id = self.letter()
+        auto = _mail(
+            161,
+            "From: privacy@broker.example",
+            f"In-Reply-To: {OWN_ID}",
+            "Auto-Submitted: auto-replied",
+            text="Thank you for your email. We do not accept privacy requests received via"
+            " email. Please submit your request via this form (https://forms.example.org/r/a).",
+        )
+
+        self.scan(self.serve(_gmail([auto], [])))
+
+        self.assertEqual(self.outcome(letter_id), "demand")
+        self.assertEqual([row[3] for row in self.replies()], ["demand"])
+
     def test_a_deletion_then_an_automatic_receipt_stays_deleted(self) -> None:
         letter_id = self.letter()
         answers = [

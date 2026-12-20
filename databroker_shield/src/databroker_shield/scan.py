@@ -666,23 +666,25 @@ def _text_class(candidate: _Candidate, part: Part | None, fetched: Fetched | Non
 
 
 def _classify(head: Head, *, dsn: replies.Dsn | None, text: str) -> ReplyClass | None:
-    """The reply's class; a demand in automated or bulk mail is only an answer.
+    """The reply's class; a demand in bulk or machine-notice mail is only an answer.
 
     A demand is the one class that makes the app write back (the rebuttal), and
-    nothing answers automated or bulk mail (R14). The ledger keeps no such flag, so
-    the cap happens here, before the class is stored for good.
+    nothing answers bulk mail or other machine notices (R14). An auto-reply is the
+    exception: ``replies.classify`` reads one for a demand only when it sends the
+    request to a form, and the one rebuttal per letter keeps that from looping. The
+    ledger keeps no such flag, so the cap happens here, before the class is stored.
     """
     bulk = _bulk(head)
     reply = replies.Reply(auto_submitted=head.auto_submitted, bulk=bulk, dsn=dsn, text=text)
     reply_class = replies.classify(reply, templates=letters.TEMPLATE_SENTENCES)
-    if reply_class is ReplyClass.DEMAND and (bulk or _automated(head)):
+    if reply_class is ReplyClass.DEMAND and (bulk or _machine_notice(head)):
         return ReplyClass.ANSWERED
     return reply_class
 
 
-def _automated(head: Head) -> bool:
-    """Whether ``Auto-Submitted`` marks the mail as sent by a machine, whatever its kind."""
-    return replies.header_token(head.auto_submitted or "no") != "no"
+def _machine_notice(head: Head) -> bool:
+    """Whether ``Auto-Submitted`` marks the mail as sent by a machine, other than an auto-reply."""
+    return replies.header_token(head.auto_submitted or "no") not in {"no", "auto-replied"}
 
 
 def _bulk(head: Head) -> bool:
