@@ -2,7 +2,10 @@
 
 Thin I/O around the pure core: ``ui_forms`` parses a submission, the owned
 functions of ``people``, ``confirmation`` and ``approval`` read and write,
-``ui_pages`` renders.
+``ui_pages`` renders. The overview's numbers come from ``ha_store.read_metrics``,
+as the sensors' do. A person's sent letters are read here with their outcome,
+deadline and follow-up times only: no reference, Message-ID or reply reaches
+the page.
 After each person-scoped write the person's drafts are derived again. Each
 submission carried out calls ``on_change`` once. A connection
 from any peer but the trusted one is closed before a handler thread starts
@@ -29,7 +32,8 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import BinaryIO, TextIO
 
-from databroker_shield import approval, confirmation, people, requests, ui_pages
+from databroker_shield import approval, confirmation, ha_store, people, requests, ui_pages
+from databroker_shield.applicability import active_fields
 from databroker_shield.approval import Approval, Requeued
 from databroker_shield.confirmation import CodeRefused, Entry, Refusal
 from databroker_shield.imap_client import Factory
@@ -42,10 +46,11 @@ from databroker_shield.mailbox_check import (
     NotConfigured,
 )
 from databroker_shield.people import HaUser
-from databroker_shield.requests import NothingToDraft
+from databroker_shield.requests import LetterState, NothingToDraft, OutcomeState, ReplyClass
 from databroker_shield.settings import MailboxSettings, SmtpSettings
 from databroker_shield.smtp_client import LoginOutcome
 from databroker_shield.store import load_current
+from databroker_shield.sync import StoredRecord
 from databroker_shield.ui_forms import (
     MAX_BODY_BYTES,
     AddIdentity,
@@ -75,8 +80,15 @@ from databroker_shield.ui_forms import (
     parse_row_id,
     posted_values,
 )
-from databroker_shield.ui_pages import MailboxView, OverviewView, PersonView, form_tokens
+from databroker_shield.ui_pages import (
+    LetterOutcome,
+    MailboxView,
+    OverviewView,
+    PersonView,
+    form_tokens,
+)
 from databroker_shield.ui_text import Banner, FixedPage, Notice
+from databroker_shield.upstream import RecordKey, RecordKind
 
 _HTML = "text/html; charset=utf-8"
 _CSS = "text/css; charset=utf-8"
@@ -561,6 +573,7 @@ def _form_page(
             tokens=tokens,
             persons=persons,
             mailbox_ready=panel.mailbox is not None,
+            metrics=ha_store.read_metrics(conn, panel.clock()),
             refill=refill,
             banner=banner,
             notice=notice,
@@ -569,7 +582,8 @@ def _form_page(
     person = people.owned_person(conn, user, person_id)
     places = people.listed_places(conn)
     now = panel.clock()
-    applicable = requests.applicable_brokers(person.regions, load_current(conn), now)
+    records = load_current(conn)
+    applicable = requests.applicable_brokers(person.regions, records, now)
     return ui_pages.person_page(
         PersonView(
             tokens=tokens,
@@ -582,11 +596,66 @@ def _form_page(
             pause=approval.active_pause(conn, now),
             blocked=panel.login_refused.is_set(),
             codes=confirmation.live_codes(conn, user, person_id, now=now),
+            outcomes=_letter_outcomes(conn, person_id, records),
+            waiting_rounds=_waiting_rounds(conn, person_id),
+            now=now,
             refill=refill,
             banner=banner,
             notice=notice,
         )
     )
+
+
+def _letter_outcomes(
+    conn: sqlite3.Connection, person_id: int, records: Mapping[RecordKey, StoredRecord]
+) -> tuple[LetterOutcome, ...]:
+    """The person's letters still handed over, sent or unknown, that have an outcome.
+
+    The bounce time is the first bounce of the original that may pass, as
+    ``followups`` times the resend from it.
+    """
+    names = {
+        key: fields["name"] for key, fields in active_fields(records, RecordKind.BROKER).items()
+    }
+    rows = conn.execute(
+        "SELECT l.broker_key, l.state, o.state, o.deadline_at, o.rebutted_at, o.reminded_at,"
+        " (SELECT min(r.received_at) FROM reply r WHERE r.letter_id = l.id"
+        "  AND r.class = ? AND r.followup_id IS NULL)"
+        " FROM letter l JOIN outcome o ON o.letter_id = l.id"
+        " WHERE l.person_id = ? AND l.state IN (?, ?) ORDER BY l.id",
+        (
+            ReplyClass.BOUNCE_OTHER.value,
+            person_id,
+            LetterState.SENT.value,
+            LetterState.UNKNOWN.value,
+        ),
+    )
+    return tuple(
+        LetterOutcome(
+            broker=names.get(broker_key, broker_key),
+            delivery=LetterState(delivery),
+            state=OutcomeState(state),
+            deadline_at=datetime.fromisoformat(deadline_at),
+            rebutted_at=_instant(rebutted_at),
+            reminded_at=_instant(reminded_at),
+            bounced_at=_instant(bounced_at),
+        )
+        for broker_key, delivery, state, deadline_at, rebutted_at, reminded_at, bounced_at in rows
+    )
+
+
+def _instant(stored: str | None) -> datetime | None:
+    return None if stored is None else datetime.fromisoformat(stored)
+
+
+def _waiting_rounds(conn: sqlite3.Connection, person_id: int) -> int:
+    """The person's later rounds waiting for approval, as ``attention_counts`` counts them."""
+    (count,) = conn.execute(
+        "SELECT count(DISTINCT round) FROM request"
+        " WHERE person_id = ? AND status = 'draft' AND round > 1",
+        (person_id,),
+    ).fetchone()
+    return count
 
 
 def _failure(error: Exception, err: TextIO) -> Answer:

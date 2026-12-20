@@ -509,6 +509,17 @@ def transaction(conn: sqlite3.Connection) -> Iterator[None]:
     conn.execute("COMMIT")
 
 
+@contextlib.contextmanager
+def reading(conn: sqlite3.Connection) -> Iterator[None]:
+    """One consistent read that never waits for a writer (WAL), and never writes."""
+    conn.execute("BEGIN")
+    try:
+        yield
+    finally:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+
+
 def _user_version(conn: sqlite3.Connection) -> int:
     (version,) = conn.execute("PRAGMA user_version").fetchone()
     return version

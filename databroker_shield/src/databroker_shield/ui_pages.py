@@ -10,11 +10,16 @@ relative. All wording comes from ``ui_text``.
 import dataclasses
 import html
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from datetime import datetime
 
 from databroker_shield import region_names, ui_text
 from databroker_shield.approval import AttentionLetter, LawLetter, Review
+from databroker_shield.deadlines import GRACE, NO_RESULT_AFTER, REBUTTAL_FLOOR
+from databroker_shield.followups import REPEAT_AFTER
 from databroker_shield.ha_state import SendingWord, sending_word
 from databroker_shield.mailbox_check import COOLDOWN, LastCheck, Ok
+from databroker_shield.metrics import NOTHING, SPECS, Counter, Gauge, Metric, Readings
+from databroker_shield.outcomes import FINAL
 from databroker_shield.people import (
     Email,
     HaUser,
@@ -28,11 +33,11 @@ from databroker_shield.people import (
     PostalAddress,
     StoredIdentity,
 )
-from databroker_shield.requests import CodeState, LetterState, NothingToDraft
+from databroker_shield.requests import CodeState, LetterState, NothingToDraft, OutcomeState
 from databroker_shield.sending import Pause
 from databroker_shield.settings import MailboxSettings
 from databroker_shield.ui_forms import FIELD_LIMITS, Field, FieldError, Form, FormErrors, mint_token
-from databroker_shield.ui_text import Banner, FixedPage, Notice
+from databroker_shield.ui_text import Badge, Banner, FixedPage, NextStep, Notice, OutcomeGroup
 
 type Tokens = Mapping[Form, str]
 """The CSRF token of every form, minted for the user the page is for."""
@@ -50,10 +55,29 @@ class OverviewView:
     """The user's own persons, in the order shown."""
     mailbox_ready: bool
     """Whether the app started with a work mailbox; without one the page points to it."""
+    metrics: Readings | None
+    """The app-wide numbers, as the sensors show them (R21); None while the database is busy."""
     refill: FormErrors | None = None
     """The add-person form as posted, with its errors; empty errors only refill the values."""
     banner: Banner | None = None
     notice: Notice | None = None
+
+
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class LetterOutcome:
+    """A handed-over letter as the person's page lists it; never its reference or a reply."""
+
+    broker: str
+    """As upstream names the broker, else its key."""
+    delivery: LetterState
+    """Sent, or unknown while the mail server's confirmation is missing."""
+    state: OutcomeState
+    deadline_at: datetime
+    """The deadline in force, extended or not."""
+    rebutted_at: datetime | None
+    reminded_at: datetime | None
+    bounced_at: datetime | None
+    """When the first bounce of the original that may pass arrived."""
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -76,6 +100,12 @@ class PersonView:
     """Whether a mail server refused the login; nothing is sent until the app restarts."""
     codes: Mapping[int, CodeState]
     """By identity ID, each code that can still be sent or entered; never the code itself."""
+    outcomes: tuple[LetterOutcome, ...]
+    """Every letter still handed over, with what came of it (R18)."""
+    waiting_rounds: int
+    """Rounds past the first whose drafts wait for the owner's approval (R15)."""
+    now: datetime
+    """The instant the page is for; a letter past its deadline and grace day is overdue."""
     refill: FormErrors | None = None
     """One form of this page as posted, with its errors; empty errors only refill the values."""
     banner: Banner | None = None
@@ -241,7 +271,46 @@ def overview_page(view: OverviewView) -> bytes:
             ),
             class_="card",
         ),
+        None if view.metrics is None else _statistics_section(view.metrics),
         tab="./",
+    )
+
+
+_LEAD_METRICS: tuple[Metric, ...] = (
+    Counter.ANSWERED,
+    Counter.DELETED,
+    Gauge.OVERDUE,
+    Gauge.ANSWER_RATE,
+    Gauge.MEDIAN_DAYS_TO_ANSWER,
+)
+"""The numbers the Statistik card leads with; the others are folded under them."""
+
+
+def _statistics_section(readings: Readings) -> Markup:
+    """The sensors' numbers; one line while nothing was counted or measured yet (R21).
+
+    Not ``letters_sent`` alone: letters handed over before the counters existed
+    have outcomes the gauges measure while that counter is still zero.
+    """
+    values = readings.values
+    if values == NOTHING.values:
+        return _card(ui_text.STATISTICS_HEADING, _empty(ui_text.NO_LETTERS_SENT))
+
+    def tiles(shown: Iterable[Metric]) -> Markup:
+        return _el(
+            "div",
+            (
+                _stat(ui_text.metric_value(metric, values[metric]), ui_text.METRIC_LABELS[metric])
+                for metric in shown
+            ),
+            class_="stats",
+        )
+
+    more = [metric for metric in SPECS if metric not in _LEAD_METRICS]
+    return _card(
+        ui_text.STATISTICS_HEADING,
+        tiles(_LEAD_METRICS),
+        _el("details", _el("summary", ui_text.MORE_FIGURES), tiles(more), class_="figures"),
     )
 
 
@@ -436,7 +505,7 @@ def _status_section(view: PersonView) -> Markup:
         _stat(review.drafts, ui_text.STAT_DRAFTS),
         _stat(review.approved, ui_text.STAT_APPROVED),
         _stat(review.sent, ui_text.STAT_SENT),
-        _stat(len(review.attention), ui_text.STAT_ATTENTION),
+        _stat(len(review.attention) + view.waiting_rounds, ui_text.STAT_ATTENTION),
         class_="stats",
     )
     why = (
@@ -516,11 +585,37 @@ def _sending_badge(label: str, badge: str, text: str | None = None) -> Markup:
 
 
 def _attention_list(view: PersonView) -> Markup | None:
-    """Each letter whose delivery is unknown or refused, with a way to send it again."""
-    if not view.review.attention:
+    """Each letter whose delivery is unknown or refused, with a way to send it again.
+
+    Then one row for the later rounds that wait for approval; it names no broker and
+    points to the approval button instead of offering a button of its own (R15).
+    """
+    if not view.review.attention and not view.waiting_rounds:
         return None
     return _el(
-        "ul", (_attention_item(view, letter) for letter in view.review.attention), class_="list"
+        "ul",
+        (_attention_item(view, letter) for letter in view.review.attention),
+        _rounds_item(view) if view.waiting_rounds else None,
+        class_="list",
+    )
+
+
+def _rounds_item(view: PersonView) -> Markup:
+    pointer = ui_text.ROUND_WAITING_POINTER if _approvable(view) else None
+    return _el(
+        "li",
+        _el(
+            "div",
+            _el("span", ui_text.waiting_rounds(view.waiting_rounds), class_="value"),
+            _el(
+                "span",
+                _el("span", ui_text.ROUND_WAITING, class_="badge warn"),
+                _el("span", ui_text.ROUND_WAITING_TEXT, pointer and " ", pointer),
+                class_="supporting",
+            ),
+            class_="item-text",
+        ),
+        class_="item letter-row",
     )
 
 
@@ -561,22 +656,121 @@ def _requeue_form(view: PersonView, letter: AttentionLetter) -> Markup:
 
 
 def _letters_section(view: PersonView) -> Markup | None:
-    """The letter of each law with its brokers, folded, and the approval button (R9)."""
+    """The sent letters by outcome, the open letter of each law, and the approval button.
+
+    Covers R9 and R18. The card stays once a letter went out, so the continuation
+    line and the way to switch it on again stay with the letters it governs.
+    """
     review = view.review
-    if not review.laws:
+    if not review.laws and not view.outcomes and not review.sent_letters:
         return None
+    if _approvable(view):
+        opener = ui_text.APPROVE_BUTTON
+    elif _resumable(view):
+        opener = ui_text.RESUME_BUTTON
+    else:
+        opener = None
     approve = (
-        _el("div", _opener(ui_text.APPROVE_BUTTON, Form.APPROVE_ALL), class_="card-actions")
-        if _approvable(view)
-        else None
+        None
+        if opener is None
+        else _el("div", _opener(opener, Form.APPROVE_ALL), class_="card-actions")
     )
     return _card(
         ui_text.LETTERS_HEADING,
-        _el("p", ui_text.LETTERS_EXPLAINED, class_="hint"),
         _continuation_line(review.continuation),
+        _outcome_groups(view),
+        _el("p", ui_text.LETTERS_EXPLAINED, class_="hint") if review.laws else None,
         (_law_letter(law) for law in review.laws),
         approve,
     )
+
+
+def _outcome_groups(view: PersonView) -> Node:
+    """The sent letters folded by what they need; the first fold is open (R18)."""
+    grouped: dict[OutcomeGroup, list[LetterOutcome]] = {group: [] for group in OutcomeGroup}
+    for letter in view.outcomes:
+        grouped[_group(letter, view.now)].append(letter)
+    return (
+        _el(
+            "details",
+            _el("summary", ui_text.outcome_group(group, len(letters))),
+            _el(
+                "ul",
+                (
+                    _outcome_item(letter, view.now)
+                    for letter in sorted(letters, key=lambda one: (one.deadline_at, one.broker))
+                ),
+                class_="list",
+            ),
+            class_="outcomes",
+            open=group is OutcomeGroup.NEEDS_STEP,
+        )
+        for group, letters in grouped.items()
+        if letters
+    )
+
+
+def _group(letter: LetterOutcome, now: datetime) -> OutcomeGroup:
+    if letter.state in FINAL:
+        return OutcomeGroup.DONE
+    if ui_text.OUTCOMES[letter.state].badge is Badge.WARN or _overdue(letter, now):
+        return OutcomeGroup.NEEDS_STEP
+    return OutcomeGroup.WAITING
+
+
+def _overdue(letter: LetterOutcome, now: datetime) -> bool:
+    """Past the deadline and its grace day and not final, as the overdue sensor counts it."""
+    return letter.state not in FINAL and letter.deadline_at + GRACE <= now
+
+
+def _outcome_item(letter: LetterOutcome, now: datetime) -> Markup:
+    words = ui_text.OUTCOMES[letter.state]
+    delivery = ui_text.ATTENTION_STATES.get(letter.delivery)
+    step = ui_text.next_step(words.step, _step_at(letter, words.step))
+    return _el(
+        "li",
+        _el(
+            "div",
+            _el("span", letter.broker, class_="value"),
+            _el(
+                "span",
+                _el("span", words.label, class_=_BADGE_CLASSES[words.badge]),
+                None if delivery is None else _el("span", delivery, class_="badge warn"),
+                _el("span", ui_text.OVERDUE, class_="badge warn")
+                if _overdue(letter, now)
+                else None,
+                _el("span", ui_text.deadline(letter.deadline_at)),
+                None if step is None else _el("span", step),
+                class_="supporting",
+            ),
+            class_="item-text",
+        ),
+        class_="item outcome",
+    )
+
+
+_BADGE_CLASSES: Mapping[Badge, str] = {
+    Badge.NEUTRAL: "badge",
+    Badge.WARN: "badge warn",
+    Badge.OK: "badge ok",
+    Badge.ERROR: "badge error",
+}
+
+
+def _step_at(letter: LetterOutcome, step: NextStep) -> datetime | None:
+    """When a dated step is due, by the follow-up rules (``followups.due``)."""
+    match step:
+        case NextStep.REMINDER:
+            at = letter.deadline_at + GRACE
+            if letter.rebutted_at is not None:
+                at = max(at, letter.rebutted_at + REBUTTAL_FLOOR)
+            return at
+        case NextStep.NO_RESULT if letter.reminded_at is not None:
+            return letter.reminded_at + NO_RESULT_AFTER
+        case NextStep.RESEND if letter.bounced_at is not None:
+            return letter.bounced_at + REPEAT_AFTER
+        case _:
+            return None
 
 
 def _continuation_line(on: bool) -> Markup:
@@ -590,6 +784,16 @@ def _continuation_line(on: bool) -> Markup:
 
 def _approvable(view: PersonView) -> bool:
     return view.sending and view.review.approvable
+
+
+def _resumable(view: PersonView) -> bool:
+    """Nothing to approve, but an approval would switch the continuation on again (R16).
+
+    Offered once a letter went out or may have, as the letters card then shows it.
+    """
+    review = view.review
+    handed_over = review.sent_letters > 0 or bool(view.outcomes)
+    return view.sending and not review.approvable and not review.continuation and handed_over
 
 
 def _law_letter(law: LawLetter) -> Markup:
@@ -620,7 +824,7 @@ def _law_letter(law: LawLetter) -> Markup:
     )
 
 
-def _stat(count: int, label: str) -> Markup:
+def _stat(count: int | str, label: str) -> Markup:
     return _el(
         "p",
         _el("span", count, class_="stat-num"),
@@ -1099,11 +1303,24 @@ def _rename_dialog(view: PersonView) -> Markup:
 
 
 def _approve_dialog(view: PersonView) -> Markup | None:
-    """Counts per law, the reasons, the estimate and the tick, for the drafts shown (R8, R9)."""
+    """Counts per law, the reasons, the estimate and the tick, for the drafts shown (R8, R9).
+
+    With nothing to approve it only switches the continuation on again (R16).
+    """
     review = view.review
+    refill = _refill_for(view.refill, Form.APPROVE_ALL)
+    if _resumable(view):
+        return _dialog(
+            Form.APPROVE_ALL,
+            view,
+            ui_text.RESUME_HEADING,
+            _el("p", ui_text.RESUME_TEXT),
+            _confirm_field(Form.APPROVE_ALL, ui_text.RESUME_CONFIRM, refill),
+            submit=_button(ui_text.RESUME_NOW),
+            digest=review.digest,
+        )
     if not _approvable(view):
         return None
-    refill = _refill_for(view.refill, Form.APPROVE_ALL)
     counts = (_el("li", ui_text.law_drafts(law.name, law.sendable)) for law in review.laws)
     estimate = (
         None if review.days is None else _el("p", ui_text.estimate(review.letters, review.days))

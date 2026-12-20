@@ -421,6 +421,11 @@ h2 {
   background-color: var(--success-bg);
 }
 
+.badge.error {
+  color: var(--banner-text);
+  background-color: var(--banner-bg);
+}
+
 .card-head {
   display: flex;
   flex-wrap: wrap;
@@ -593,14 +598,23 @@ fieldset.field.choices .field-error {
   margin-right: -12px;
 }
 
-/* The letter of one law, folded: its text as the broker reads it, then its brokers. */
-details.law {
+/*
+ * The letter of one law, folded: its text as the broker reads it, then its brokers.
+ * The sent letters fold the same way, by what they need.
+ */
+details.law,
+details.outcomes {
   margin: 0 -16px;
   border-top: 1px solid var(--border);
 }
 
+.continuation + details.outcomes {
+  margin-top: 12px;
+}
+
 details.law > summary,
-details.brokers > summary {
+details.brokers > summary,
+details.outcomes > summary {
   min-height: 48px;
   padding: 0 16px;
   line-height: 48px;
@@ -626,12 +640,42 @@ details.brokers {
   margin: 0 0 8px;
 }
 
-details.brokers > .list {
+details.brokers > .list,
+details.outcomes > .list {
   margin: 0;
 }
 
 .broker {
   min-height: 48px;
+}
+
+/* A sent letter: the broker, then its outcome, deadline and next step in one line. */
+.outcome {
+  min-height: 64px;
+}
+
+.continuation + .hint,
+details.outcomes + .hint {
+  margin-top: 12px;
+}
+
+/* The Statistik card's other numbers, folded under the leading ones. */
+details.figures {
+  margin: 16px -16px -16px;
+  border-top: 1px solid var(--border);
+}
+
+details.figures > summary {
+  min-height: 48px;
+  padding: 0 16px;
+  line-height: 48px;
+  font-weight: 500;
+  cursor: pointer;
+  color: var(--link);
+}
+
+details.figures > .stats {
+  padding: 0 16px 16px;
 }
 
 /* The regions no request is drafted for yet: folded, only named. */

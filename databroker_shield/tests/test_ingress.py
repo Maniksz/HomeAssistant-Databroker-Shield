@@ -21,12 +21,24 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
-from databroker_shield import confirmation, ingress, people, requests, store, ui_pages, ui_text
-from databroker_shield.applicability import applicable_entries
+from databroker_shield import (
+    approval,
+    confirmation,
+    ha_store,
+    ingress,
+    people,
+    requests,
+    store,
+    ui_pages,
+    ui_text,
+)
+from databroker_shield.applicability import active_fields, applicable_entries
+from databroker_shield.metrics import Counter, Gauge, Tally
 from databroker_shield.people import HaUser
 from databroker_shield.sending import Hold, PauseReason
 from databroker_shield.settings import MailboxSettings, Secret, SmtpSecurity, SmtpSettings
 from databroker_shield.smtp_client import LoginRefused
+from databroker_shield.upstream import RecordKind
 from databroker_shield.ui_forms import Form, Problem, mint_token
 from databroker_shield.ui_text import Banner, FixedPage, Notice
 from tests.imap_fake import Behaviour, FakeFolder, FakeImapServer
@@ -1076,6 +1088,8 @@ class BusyTest(PanelTestCase):
         form = parsed.form(Form.ADD_PERSON)
         self.assertEqual(form.field("name").attrs["value"], "Erika Muster")
         self.assertEqual(form.field("email").attrs["value"], "e@example.org")
+        # Reading the numbers never waits for the writer: the statistics stay on the page.
+        self.assertIn(ui_text.STATISTICS_HEADING, [h.text for h in parsed.by_tag("h2")])
         holder.execute("ROLLBACK")
         self.assertEqual(self.query("SELECT count(*) FROM person"), [(0,)])
         self.assertEqual(self.err.getvalue(), "")
@@ -1626,6 +1640,143 @@ class ApprovalTest(PanelTestCase):
         self.assertEqual(person.by_class("sending")[0].text, wanted)
         (line,) = mailbox.by_class("sending")
         self.assertEqual(line.text, wanted)
+
+    def sent_letter(self, outcome: str, deadline_at: datetime, **times: datetime) -> int:
+        """The person's first request in a letter that went out, with its outcome row."""
+        letter = add_letter(self.db, int(self.person), "sending")
+        self.query_write(
+            "UPDATE letter SET state = 'sent', sent_at = ? WHERE id = ?",
+            (store.utc_iso(NOW - timedelta(days=40)), letter),
+        )
+        self.query_write("UPDATE request SET status = 'sent' WHERE letter_id = ?", (letter,))
+        self.query_write(
+            "INSERT INTO outcome (letter_id, state, deadline_at, rebutted_at, reminded_at)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (
+                letter,
+                outcome,
+                store.utc_iso(deadline_at),
+                *(
+                    None if times.get(name) is None else store.utc_iso(times[name])
+                    for name in ("rebutted_at", "reminded_at")
+                ),
+            ),
+        )
+        return letter
+
+    def broker_name(self, letter: int) -> str:
+        ((key,),) = self.query("SELECT broker_key FROM letter WHERE id = ?", (letter,))
+        with contextlib.closing(store.connect(self.db)) as conn:
+            brokers = active_fields(store.load_current(conn), RecordKind.BROKER)
+        return brokers[key]["name"]
+
+    def test_a_sent_letter_shows_its_outcome_and_never_its_reference_or_reply(self) -> None:
+        """Covers R18, R22."""
+        letter = self.sent_letter(
+            "reminded", NOW - timedelta(days=20), reminded_at=NOW - timedelta(days=5)
+        )
+        reply_key = "c" * 64
+        self.query_write(
+            "INSERT INTO reply (id_sha, letter_id, class, folder_role, received_at)"
+            " VALUES (?, ?, 'answered', 'main', ?)",
+            (reply_key, letter, store.utc_iso(NOW - timedelta(days=30))),
+        )
+
+        reply = self.get(f"/person?id={self.person}")
+        page = Parsed(reply.body)
+
+        (row,) = page.by_class("outcome")
+        self.assertEqual(
+            row.text,
+            f"{self.broker_name(letter)}erinnertüberfälligFrist bis 27.11.2026"
+            "ohne Ergebnis am 26.12.2026",
+        )
+        self.assertIn(row.text, card_text(page, ui_text.LETTERS_HEADING))
+        for absent in ("REF0000001", "1@mail.example.org", reply_key):
+            self.assertNotIn(absent, reply.body.decode())
+
+    def test_a_waiting_next_round_counts_in_the_attention_tile(self) -> None:
+        """Covers R15: the tile counts the round as the sensor does, and names no broker."""
+        letter = self.sent_letter("deleted", NOW + timedelta(days=10))
+        ((sent_request,),) = self.query("SELECT id FROM request WHERE letter_id = ?", (letter,))
+        ((draft,),) = self.query(
+            "SELECT id FROM request WHERE status = 'draft' ORDER BY id LIMIT 1"
+        )
+        self.query_write(
+            "UPDATE request SET round = 2, previous_id = ? WHERE id = ?", (sent_request, draft)
+        )
+        with contextlib.closing(store.connect(self.db)) as conn:
+            expected = approval.attention_counts(conn)[int(self.person)]
+
+        page = self.page()
+
+        self.assertEqual(expected, 1)
+        self.assertIn(f"1 {ui_text.STAT_ATTENTION}", [s.text for s in page.by_class("stat")])
+        (row,) = page.by_class("letter-row")
+        self.assertTrue(row.text.startswith(f"Neue Runde{ui_text.ROUND_WAITING}"), row.text)
+
+    def test_with_the_continuation_off_and_nothing_open_the_owner_switches_it_on(self) -> None:
+        """Covers R16: the approval form takes the page's digest and only sets the switch."""
+        self.assertEqual(self.approve().status, 303)
+        self.sent_letter("waiting", NOW + timedelta(days=10))
+        self.post(Form.WITHDRAW_APPROVAL, {"person": self.person})
+        self.post(Form.REMOVE_REGION, {"person": self.person, "region": "eu"})
+        self.assertEqual(self.statuses(), {"sent": 1})
+
+        paused = self.page()
+
+        (line,) = paused.by_class("continuation")
+        self.assertTrue(line.text.startswith(ui_text.CONTINUATION_OFF), line.text)
+        self.assertIn(ui_text.RESUME_BUTTON, card_text(paused, ui_text.LETTERS_HEADING))
+
+        reply = self.approve()
+
+        self.assertEqual(
+            reply.header("Location"), f"person?id={self.person}&done={Notice.APPROVAL_UNCHANGED}"
+        )
+        self.assertEqual(self.query("SELECT continue_approval FROM person"), [(1,)])
+        resumed = self.page()
+        (line,) = resumed.by_class("continuation")
+        self.assertTrue(line.text.startswith(ui_text.CONTINUATION_ON), line.text)
+        self.assertEqual(resumed.forms_to("approve-all"), [])
+        self.assertEqual(len(resumed.forms_to("withdraw-approval")), 1)
+
+
+class StatisticsTest(PanelTestCase):
+    """Covers R21: the overview shows the numbers the sensors show."""
+
+    def test_the_overview_reads_the_metrics_the_sensors_publish(self) -> None:
+        self.assertIn(ui_text.NO_LETTERS_SENT, Parsed(self.get("/").body).text)
+        with contextlib.closing(store.connect(self.db)) as conn, store.transaction(conn):
+            conn.executemany(
+                "INSERT INTO metric_total (name, value) VALUES (?, ?)",
+                [("letters_sent", 3), ("answered", 2), ("deleted", 1), ("reminders_sent", 1)],
+            )
+        with contextlib.closing(store.connect(self.db)) as conn:
+            values = ha_store.read_metrics(conn, NOW).values
+
+        page = Parsed(self.get("/").body)
+
+        tiles = [s.text for s in page.by_class("stat")]
+        self.assertEqual(
+            tiles,
+            [
+                f"{ui_text.metric_value(metric, values[metric])} {ui_text.METRIC_LABELS[metric]}"
+                for metric in (
+                    Counter.ANSWERED,
+                    Counter.DELETED,
+                    Gauge.OVERDUE,
+                    Gauge.ANSWER_RATE,
+                    Gauge.MEDIAN_DAYS_TO_ANSWER,
+                    Tally.LETTERS_SENT,
+                    Counter.NO_DATA,
+                    Counter.REFUSED,
+                    Counter.UNDELIVERABLE,
+                    Tally.REMINDERS_SENT,
+                )
+            ],
+        )
+        self.assertEqual(tiles[:3], ["2 geantwortet", "1 gelöscht", "– überfällig"])
 
 
 class LoginBlockTest(PanelTestCase):

@@ -6,6 +6,8 @@ into a page. A function here may repeat a value, such as a server name, which
 the page escapes as well.
 """
 
+import dataclasses
+import math
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from enum import Enum, StrEnum
@@ -13,8 +15,9 @@ from enum import Enum, StrEnum
 from databroker_shield.imap_client import MailboxFailure
 from databroker_shield.mailbox_check import CheckOutcome, Failed, Ok, Unexpected
 from databroker_shield.matching import FolderRole
+from databroker_shield.metrics import Counter, Gauge, Metric, Tally, Value
 from databroker_shield.people import IdentityKind, IdentityStatus, PostalAddress
-from databroker_shield.requests import LetterState, NothingToDraft
+from databroker_shield.requests import LetterState, NothingToDraft, OutcomeState
 from databroker_shield.sending import Hold, PauseReason
 from databroker_shield.ui_forms import Problem
 
@@ -117,7 +120,9 @@ NOTICES: Mapping[Notice, str] = {
     Notice.CODE_QUEUED: "Der Code wird gleich an die Adresse gesendet. Er gilt 24 Stunden.",
     Notice.CONFIRMED: "Adresse bestätigt; sie ist jetzt geschützt.",
     Notice.APPROVED: "Freigegeben. Die Briefe gehen nach und nach unter dem Tageslimit hinaus.",
-    Notice.APPROVAL_UNCHANGED: "Es war schon alles freigegeben; nichts geändert.",
+    Notice.APPROVAL_UNCHANGED: (
+        "Es war schon alles freigegeben. Die automatische Fortsetzung ist an."
+    ),
     Notice.WITHDRAWN: "Freigabe zurückgenommen; die Anträge sind wieder Entwürfe.",
     Notice.WITHDRAWN_IN_TRANSIT: (
         "Freigabe zurückgenommen. Ein Brief wird gerade an den Mailserver übergeben;"
@@ -155,6 +160,45 @@ BANNERS: Mapping[Banner, str] = {
 
 # Overview
 PERSONS_HEADING = "Personen"
+STATISTICS_HEADING = "Statistik"
+NO_LETTERS_SENT = "Noch keine Anfragen gesendet"
+MORE_FIGURES = "Weitere Zahlen"
+OVERDUE = "überfällig"
+METRIC_LABELS: Mapping[Metric, str] = {
+    Tally.LETTERS_SENT: "Briefe gesendet",
+    Counter.ANSWERED: "geantwortet",
+    Counter.DELETED: "gelöscht",
+    Counter.NO_DATA: "keine Daten",
+    Counter.REFUSED: "abgelehnt",
+    Counter.UNDELIVERABLE: "unzustellbar",
+    Tally.REMINDERS_SENT: "Erinnerungen gesendet",
+    Gauge.ANSWER_RATE: "Antwortquote",
+    Gauge.MEDIAN_DAYS_TO_ANSWER: "bis zur Antwort (Median)",
+    Gauge.OVERDUE: OVERDUE,
+}
+"""The label under each metric's value; the value carries the unit where it needs one."""
+UNKNOWN = "–"
+
+
+def metric_value(metric: Metric, value: Value) -> str:
+    """A metric's value as the tile shows it: "42 %", "12 Tage", or "–" while unknown."""
+    if value is None:
+        return UNKNOWN
+    whole = _whole(value)
+    match metric:
+        case Gauge.ANSWER_RATE:
+            return f"{whole} %"
+        case Gauge.MEDIAN_DAYS_TO_ANSWER:
+            return "1 Tag" if whole == 1 else f"{whole} Tage"
+        case _:
+            return str(whole)
+
+
+def _whole(value: float) -> int:
+    """The value rounded half up to a whole number, as the card's Math.round does."""
+    return math.floor(value + 0.5)
+
+
 NO_PERSONS = "Noch keine Person angelegt."
 FIRST_PERSON_HINT = (
     "Lege dich selbst oder ein Familienmitglied an."
@@ -347,6 +391,116 @@ APPROVE_CONFIRM = "Ja, diese Anträge im Namen der Person senden"
 APPROVE_NOW = "Jetzt freigeben"
 
 
+RESUME_BUTTON = "Fortsetzung einschalten…"
+RESUME_HEADING = "Automatische Fortsetzung einschalten"
+RESUME_TEXT = (
+    "Erinnerungen, Einwände, ein erneutes Senden nach einer Unzustellbarkeitsmeldung und die"
+    " nächsten Runden gehen dann wieder ohne neue Freigabe hinaus, solange der Brief gleich"
+    " bleibt."
+)
+RESUME_CONFIRM = "Ja, für diese Person wieder einschalten"
+RESUME_NOW = "Jetzt einschalten"
+
+
+class Badge(StrEnum):
+    """How loud an outcome's badge is."""
+
+    NEUTRAL = "neutral"
+    WARN = "warn"
+    OK = "ok"
+    ERROR = "error"
+
+
+class NextStep(Enum):
+    """What the app does next for a letter; a dated step names the day it is due."""
+
+    REMINDER = "reminder"
+    REBUTTAL = "rebuttal"
+    NO_RESULT = "no-result"
+    RESEND = "resend"
+    NONE = "none"
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class OutcomeWords:
+    label: str
+    badge: Badge
+    step: NextStep
+
+
+OUTCOMES: Mapping[OutcomeState, OutcomeWords] = {
+    OutcomeState.WAITING: OutcomeWords("wartet", Badge.NEUTRAL, NextStep.REMINDER),
+    OutcomeState.RECEIPT: OutcomeWords("Eingang bestätigt", Badge.NEUTRAL, NextStep.REMINDER),
+    OutcomeState.ANSWERED: OutcomeWords("geantwortet", Badge.NEUTRAL, NextStep.REMINDER),
+    OutcomeState.EXTENDED: OutcomeWords("verlängert", Badge.NEUTRAL, NextStep.REMINDER),
+    OutcomeState.DEMAND: OutcomeWords("Formular/Ausweis verlangt", Badge.WARN, NextStep.REBUTTAL),
+    OutcomeState.REBUTTED: OutcomeWords("Einspruch gesendet", Badge.WARN, NextStep.REMINDER),
+    OutcomeState.REMINDED: OutcomeWords("erinnert", Badge.WARN, NextStep.NO_RESULT),
+    OutcomeState.BOUNCED: OutcomeWords(
+        "unzustellbar, Neuversand folgt", Badge.WARN, NextStep.RESEND
+    ),
+    OutcomeState.DELETED: OutcomeWords("gelöscht", Badge.OK, NextStep.NONE),
+    OutcomeState.NO_DATA: OutcomeWords("keine Daten", Badge.OK, NextStep.NONE),
+    OutcomeState.REFUSED: OutcomeWords("abgelehnt", Badge.ERROR, NextStep.NONE),
+    OutcomeState.NO_RESULT: OutcomeWords("ohne Ergebnis", Badge.ERROR, NextStep.NONE),
+    OutcomeState.UNDELIVERABLE: OutcomeWords("unzustellbar", Badge.ERROR, NextStep.NONE),
+    OutcomeState.CLOSED: OutcomeWords("abgelöst", Badge.NEUTRAL, NextStep.NONE),
+}
+"""Each outcome's label, badge and next step on the person's page (R18)."""
+
+_DATED_STEPS: Mapping[NextStep, str] = {
+    NextStep.REMINDER: "Erinnerung am {}",
+    NextStep.NO_RESULT: "ohne Ergebnis am {}",
+    NextStep.RESEND: "Neuversand am {}",
+}
+_PLAIN_STEPS: Mapping[NextStep, str] = {
+    NextStep.REBUTTAL: "Einspruch geht raus",
+    NextStep.NONE: "keine weiteren Schritte",
+}
+
+
+def next_step(step: NextStep, at: datetime | None) -> str | None:
+    """The step's text; a dated step without its day has none."""
+    if step in _PLAIN_STEPS:
+        return _PLAIN_STEPS[step]
+    return None if at is None else _DATED_STEPS[step].format(day(at))
+
+
+def deadline(at: datetime) -> str:
+    return f"Frist bis {day(at)}"
+
+
+class OutcomeGroup(Enum):
+    """The folds of the sent letters, in the order shown."""
+
+    NEEDS_STEP = "needs-step"
+    WAITING = "waiting"
+    DONE = "done"
+
+
+OUTCOME_GROUPS: Mapping[OutcomeGroup, str] = {
+    OutcomeGroup.NEEDS_STEP: "Braucht einen Schritt oder überfällig",
+    OutcomeGroup.WAITING: "Wartet",
+    OutcomeGroup.DONE: "Abgeschlossen",
+}
+
+
+def outcome_group(group: OutcomeGroup, count: int) -> str:
+    return f"{OUTCOME_GROUPS[group]} ({count})"
+
+
+ROUND_WAITING = "wartet auf Freigabe"
+ROUND_WAITING_TEXT = (
+    "Der Brief oder eine Adresse hat sich geändert;"
+    " deshalb geht die neue Runde erst nach deiner Freigabe hinaus."
+)
+ROUND_WAITING_POINTER = "Freigeben über „Freigeben…“ unter „Briefe“."
+
+
+def waiting_rounds(count: int) -> str:
+    return "Neue Runde" if count == 1 else f"{count} neue Runden"
+
+
 def law_drafts(name: str, count: int) -> str:
     return f"{name}: {drafts_count(count)}"
 
@@ -453,6 +607,11 @@ FOLDER_ROLES: Mapping[FolderRole, str] = {
 
 def moment(at: datetime) -> str:
     return at.astimezone(UTC).strftime("%d.%m.%Y, %H:%M:%S UTC")
+
+
+def day(at: datetime) -> str:
+    """The day of ``at`` in UTC, as ``moment`` counts it."""
+    return at.astimezone(UTC).strftime("%d.%m.%Y")
 
 
 def last_test(at: datetime) -> str:

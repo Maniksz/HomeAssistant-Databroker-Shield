@@ -53,7 +53,7 @@ from databroker_shield.requests import (
     applicable_brokers,
 )
 from databroker_shield.sending import DAY
-from databroker_shield.store import load_current, transaction, utc_iso
+from databroker_shield.store import load_current, reading, transaction, utc_iso
 
 
 def read_snapshot(
@@ -113,8 +113,8 @@ def read_snapshot(
 
 
 def read_metrics(conn: sqlite3.Connection, now: datetime) -> Readings:
-    """Every metric's value at ``now`` and each person's letter counts, in one transaction."""
-    with transaction(conn):
+    """Every metric's value at ``now`` and each person's letter counts, in one read."""
+    with reading(conn):
         return _readings(conn, now)
 
 

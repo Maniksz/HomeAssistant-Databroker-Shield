@@ -7,11 +7,11 @@ import unittest
 from datetime import UTC, datetime, timedelta, timezone
 from html.parser import HTMLParser
 
-from databroker_shield import ui_pages
+from databroker_shield import metrics, ui_pages, ui_text
 from databroker_shield.approval import AttentionLetter, BrokerRow, LawLetter, Review
 from databroker_shield.imap_client import MailboxFailure
 from databroker_shield.mailbox_check import Failed, LastCheck, Ok, Unexpected
-from databroker_shield.requests import CodeState, LetterState, NothingToDraft
+from databroker_shield.requests import CodeState, LetterState, NothingToDraft, OutcomeState
 from databroker_shield.sending import Hold, Pause, PauseReason
 from databroker_shield.matching import FolderRole
 from databroker_shield.people import (
@@ -218,6 +218,9 @@ def person_page(**changes: object) -> bytes:
         "pause": None,
         "blocked": False,
         "codes": {},
+        "outcomes": (),
+        "waiting_rounds": 0,
+        "now": AT,
     }
     view.update(changes)
     return ui_pages.person_page(ui_pages.PersonView(**view))  # type: ignore[arg-type]
@@ -251,6 +254,7 @@ def overview(**changes: object) -> bytes:
         "tokens": ui_pages.form_tokens(KEY, USER),
         "persons": (),
         "mailbox_ready": True,
+        "metrics": metrics.NOTHING,
     }
     fields.update(changes)
     return ui_pages.overview_page(ui_pages.OverviewView(**fields))  # type: ignore[arg-type]
@@ -1691,6 +1695,441 @@ class ProgressTest(unittest.TestCase):
         self.assertIn("Versand gestoppt", card(blocked, "Kontaktdaten").text)
 
 
+def sent(**changes: object) -> ui_pages.LetterOutcome:
+    """A handed-over letter as the page lists it; by default waiting, due in 30 days."""
+    fields: dict[str, object] = {
+        "broker": "Acme <Data>",
+        "delivery": LetterState.SENT,
+        "state": OutcomeState.WAITING,
+        "deadline_at": AT + timedelta(days=30),
+        "rebutted_at": None,
+        "reminded_at": None,
+        "bounced_at": None,
+    }
+    fields.update(changes)
+    return ui_pages.LetterOutcome(**fields)  # type: ignore[arg-type]
+
+
+OUTCOME_WORDS = {
+    OutcomeState.WAITING: ("wartet", "neutral", "Erinnerung am 17.12.2026"),
+    OutcomeState.RECEIPT: ("Eingang bestätigt", "neutral", "Erinnerung am 17.12.2026"),
+    OutcomeState.ANSWERED: ("geantwortet", "neutral", "Erinnerung am 17.12.2026"),
+    OutcomeState.EXTENDED: ("verlängert", "neutral", "Erinnerung am 17.12.2026"),
+    OutcomeState.DEMAND: ("Formular/Ausweis verlangt", "warn", "Einspruch geht raus"),
+    OutcomeState.REBUTTED: ("Einspruch gesendet", "warn", "Erinnerung am 17.12.2026"),
+    OutcomeState.REMINDED: ("erinnert", "warn", "ohne Ergebnis am 17.12.2026"),
+    OutcomeState.BOUNCED: ("unzustellbar, Neuversand folgt", "warn", "Neuversand am 17.12.2026"),
+    OutcomeState.DELETED: ("gelöscht", "ok", "keine weiteren Schritte"),
+    OutcomeState.NO_DATA: ("keine Daten", "ok", "keine weiteren Schritte"),
+    OutcomeState.REFUSED: ("abgelehnt", "error", "keine weiteren Schritte"),
+    OutcomeState.NO_RESULT: ("ohne Ergebnis", "error", "keine weiteren Schritte"),
+    OutcomeState.UNDELIVERABLE: ("unzustellbar", "error", "keine weiteren Schritte"),
+    OutcomeState.CLOSED: ("abgelöst", "neutral", "keine weiteren Schritte"),
+}
+"""The plan's table (U10): label, badge variant and next step, a dated step on AT."""
+
+
+def outcome_rows(parsed: Parsed) -> list[_Element]:
+    return parsed.by_class("outcome")
+
+
+def badge_of(parsed: Parsed, row: _Element) -> tuple[str, str]:
+    """The text and class of the first badge inside ``row``."""
+    start = parsed.elements.index(row)
+    badge = next(e for e in parsed.elements[start:] if "badge" in e.attrs.get("class", ""))
+    return badge.text, badge.attrs["class"]
+
+
+def groups(parsed: Parsed) -> list[tuple[str, bool, list[str]]]:
+    """Each outcome group: its summary, whether it is open, and its brokers in order."""
+    found = []
+    for fold in parsed.by_class("outcomes"):
+        start = parsed.elements.index(fold)
+        summary = parsed.elements[start + 1]
+        brokers = [
+            e.text
+            for e in parsed.elements[start:]
+            if e.attrs.get("class") == "value" and e.text in fold.text
+        ]
+        rows = [row for row in outcome_rows(parsed) if row.text in fold.text]
+        found.append(
+            (
+                summary.text,
+                "open" in fold.attrs,
+                [b for b in brokers if any(b in r.text for r in rows)],
+            )
+        )
+    return found
+
+
+class OutcomesTest(unittest.TestCase):
+    """Covers R18: per broker the outcome, the deadline and the next automatic step."""
+
+    def test_every_outcome_state_has_a_label_badge_and_next_step(self) -> None:
+        for state in OutcomeState:
+            with self.subTest(state=state):
+                words = ui_text.OUTCOMES[state]
+                self.assertIsInstance(words.badge, ui_text.Badge)
+                self.assertEqual(
+                    (words.label, words.badge.value, ui_text.next_step(words.step, AT)),
+                    OUTCOME_WORDS[state],
+                )
+
+    def test_a_deleted_letter_shows_the_badge_and_no_further_step(self) -> None:
+        parsed = Parsed(person_page(outcomes=(sent(state=OutcomeState.DELETED),)))
+
+        (row,) = outcome_rows(parsed)
+        self.assertEqual(badge_of(parsed, row), ("gelöscht", "badge ok"))
+        self.assertIn("keine weiteren Schritte", row.text)
+        self.assertNotIn(" am ", row.text)
+        self.assertIn(row.text, card(parsed, "Briefe").text)
+
+    def test_a_line_names_the_broker_its_deadline_and_the_reminder_date(self) -> None:
+        letter = sent(state=OutcomeState.ANSWERED, deadline_at=datetime(2027, 1, 15, 9, tzinfo=UTC))
+        parsed = Parsed(person_page(outcomes=(letter,)))
+
+        (row,) = outcome_rows(parsed)
+        self.assertEqual(
+            row.text, "Acme <Data>geantwortetFrist bis 15.01.2027Erinnerung am 16.01.2027"
+        )
+
+    def test_the_reminder_waits_14_days_after_a_rebuttal(self) -> None:
+        letter = sent(
+            state=OutcomeState.REBUTTED,
+            deadline_at=datetime(2027, 1, 15, 9, tzinfo=UTC),
+            rebutted_at=datetime(2027, 1, 10, 9, tzinfo=UTC),
+        )
+        (row,) = outcome_rows(Parsed(person_page(outcomes=(letter,))))
+
+        self.assertTrue(row.text.endswith("Erinnerung am 24.01.2027"), row.text)
+
+    def test_a_reminded_letter_shows_the_date_of_no_result_as_next_step(self) -> None:
+        letter = sent(state=OutcomeState.REMINDED, reminded_at=datetime(2027, 1, 16, 9, tzinfo=UTC))
+        parsed = Parsed(person_page(outcomes=(letter,)))
+
+        (row,) = outcome_rows(parsed)
+        self.assertEqual(badge_of(parsed, row), ("erinnert", "badge warn"))
+        self.assertTrue(row.text.endswith("ohne Ergebnis am 30.01.2027"), row.text)
+
+    def test_a_bounced_letter_shows_the_resend_a_day_after_the_bounce(self) -> None:
+        letter = sent(state=OutcomeState.BOUNCED, bounced_at=datetime(2026, 12, 18, 9, tzinfo=UTC))
+        (row,) = outcome_rows(Parsed(person_page(outcomes=(letter,))))
+
+        self.assertTrue(row.text.endswith("Neuversand am 19.12.2026"), row.text)
+
+    def test_a_refused_letter_shows_the_error_badge(self) -> None:
+        parsed = Parsed(person_page(outcomes=(sent(state=OutcomeState.REFUSED),)))
+
+        (row,) = outcome_rows(parsed)
+        self.assertEqual(badge_of(parsed, row), ("abgelehnt", "badge error"))
+
+    def test_the_delivery_state_shows_only_while_it_is_not_sent(self) -> None:
+        letters = (sent(broker="Acme"), sent(broker="Beta", delivery=LetterState.UNKNOWN))
+        parsed = Parsed(person_page(outcomes=letters))
+
+        acme, beta = outcome_rows(parsed)
+        self.assertNotIn("kam vielleicht an", acme.text)
+        self.assertIn("wartetkam vielleicht an", beta.text)
+
+    def test_open_letters_come_first_by_deadline_then_waiting_then_closed(self) -> None:
+        """An overdue reminded letter is listed before a waiting one; closed ones are counted."""
+        letters = (
+            sent(broker="Waiting", deadline_at=AT + timedelta(days=30)),
+            sent(broker="Deleted", state=OutcomeState.DELETED),
+            sent(
+                broker="Reminded",
+                state=OutcomeState.REMINDED,
+                deadline_at=AT - timedelta(days=20),
+                reminded_at=AT - timedelta(days=18),
+            ),
+            sent(broker="Late", deadline_at=AT - timedelta(days=2)),
+            sent(broker="Demand", state=OutcomeState.DEMAND, deadline_at=AT + timedelta(days=9)),
+            sent(broker="Closed", state=OutcomeState.CLOSED, deadline_at=AT - timedelta(days=90)),
+        )
+        parsed = Parsed(person_page(outcomes=letters))
+
+        self.assertEqual(
+            groups(parsed),
+            [
+                ("Braucht einen Schritt oder überfällig (3)", True, ["Reminded", "Late", "Demand"]),
+                ("Wartet (1)", False, ["Waiting"]),
+                ("Abgeschlossen (2)", False, ["Closed", "Deleted"]),
+            ],
+        )
+
+    def test_an_overdue_letter_says_so_and_one_within_its_grace_day_does_not(self) -> None:
+        letters = (
+            sent(broker="Late", deadline_at=AT - timedelta(days=1)),
+            sent(broker="Grace", deadline_at=AT - timedelta(hours=23)),
+        )
+        parsed = Parsed(person_page(outcomes=letters))
+
+        late, grace = outcome_rows(parsed)
+        self.assertIn("überfällig", late.text)
+        self.assertNotIn("überfällig", grace.text)
+        self.assertEqual(groups(parsed)[0][2], ["Late"])
+
+    def test_a_final_letter_past_its_deadline_is_not_overdue(self) -> None:
+        letter = sent(state=OutcomeState.NO_RESULT, deadline_at=AT - timedelta(days=60))
+        parsed = Parsed(person_page(outcomes=(letter,)))
+
+        (row,) = outcome_rows(parsed)
+        self.assertNotIn("überfällig", row.text)
+        self.assertEqual([summary for summary, _, _ in groups(parsed)], ["Abgeschlossen (1)"])
+
+    def test_sent_letters_keep_the_letters_card_and_the_continuation_line(self) -> None:
+        """With nothing open the card stays, without the explanation of the open letters."""
+        parsed = Parsed(person_page(outcomes=(sent(),), review=review(sent=1, sent_letters=1)))
+
+        letters = card(parsed, "Briefe")
+        (line,) = parsed.by_class("continuation")
+        self.assertIn(line.text, letters.text)
+        self.assertNotIn("So lautet der Brief je Gesetz", letters.text)
+        self.assertEqual(parsed.by_class("law"), [])
+
+    def test_a_sent_letter_without_an_outcome_keeps_the_continuation_line(self) -> None:
+        parsed = Parsed(person_page(review=review(sent=1, sent_letters=1)))
+
+        (line,) = parsed.by_class("continuation")
+        self.assertIn(line.text, card(parsed, "Briefe").text)
+
+    def test_a_waiting_next_round_is_listed_under_attention_without_a_broker(self) -> None:
+        shown = dataclasses.replace(READY, attention=(UNKNOWN,))
+        parsed = Parsed(person_page(review=shown, waiting_rounds=1, sending=True))
+
+        status = card(parsed, "Stand")
+        self.assertIn(
+            "2 Zustellung unklar oder abgelehnt", [s.text for s in parsed.by_class("stat")]
+        )
+        rows = parsed.by_class("letter-row")
+        self.assertEqual(len(rows), 2)
+        round_row = rows[1]
+        self.assertEqual(
+            round_row.text,
+            "Neue Rundewartet auf FreigabeDer Brief oder eine Adresse hat sich geändert;"
+            " deshalb geht die neue Runde erst nach deiner Freigabe hinaus."
+            " Freigeben über „Freigeben…“ unter „Briefe“.",
+        )
+        self.assertIn(round_row.text, status.text)
+        self.assertNotIn("Acme", round_row.text)
+        self.assertEqual(len(parsed.forms_to("requeue-letter")), 1)
+
+    def test_several_waiting_rounds_share_one_row_and_count_each(self) -> None:
+        parsed = Parsed(person_page(review=READY, waiting_rounds=2, sending=True))
+
+        (row,) = parsed.by_class("letter-row")
+        self.assertTrue(row.text.startswith("2 neue Rundenwartet auf Freigabe"), row.text)
+        self.assertIn(
+            "2 Zustellung unklar oder abgelehnt", [s.text for s in parsed.by_class("stat")]
+        )
+
+    def test_without_an_approval_button_the_round_row_points_nowhere(self) -> None:
+        parsed = Parsed(person_page(review=READY, waiting_rounds=1, sending=False))
+
+        (row,) = parsed.by_class("letter-row")
+        self.assertNotIn("Freigeben über", row.text)
+
+
+class ResumeTest(unittest.TestCase):
+    """Covers R16: with the continuation off and nothing open, the owner can switch it on."""
+
+    PAUSED = review(sent=2, sent_letters=2, continuation=False)
+
+    def openers(self, parsed: Parsed) -> list[_Element]:
+        return [
+            b
+            for b in parsed.by_tag("button")
+            if b.attrs.get("popovertarget") == "approve-all"
+            and "popovertargetaction" not in b.attrs
+        ]
+
+    def test_the_approval_form_switches_the_continuation_on_again(self) -> None:
+        parsed = Parsed(person_page(review=self.PAUSED, outcomes=(sent(),), sending=True))
+
+        (opener,) = self.openers(parsed)
+        self.assertEqual(opener.text, "Fortsetzung einschalten…")
+        self.assertIn(opener.text, card(parsed, "Briefe").text)
+        (dialog,) = by_id(parsed, "approve-all")
+        self.assertEqual(
+            dialog.text,
+            "Automatische Fortsetzung einschalten"
+            "Erinnerungen, Einwände, ein erneutes Senden nach einer Unzustellbarkeitsmeldung"
+            " und die nächsten Runden gehen dann wieder ohne neue Freigabe hinaus, solange der"
+            " Brief gleich bleibt. Ja, für diese Person wieder einschalten *"
+            "AbbrechenJetzt einschalten",
+        )
+        form = parsed.form("approve-all")
+        self.assertEqual((form.value("person"), form.value("digest")), ("7", DIGEST))
+
+    def test_it_is_offered_only_when_off_after_a_sent_letter_with_sending_and_nothing_open(
+        self,
+    ) -> None:
+        cases = {
+            "paused": (self.PAUSED, True, True),
+            "continuing": (dataclasses.replace(self.PAUSED, continuation=True), True, False),
+            "only a letter of unknown delivery": (
+                dataclasses.replace(self.PAUSED, sent_letters=0),
+                True,
+                True,
+            ),
+            "without SMTP settings": (self.PAUSED, False, False),
+        }
+        for name, (shown, sending, offered) in cases.items():
+            with self.subTest(name):
+                letters = (sent(delivery=LetterState.UNKNOWN),)
+                parsed = Parsed(person_page(review=shown, outcomes=letters, sending=sending))
+                self.assertEqual(len(self.openers(parsed)), int(offered))
+                self.assertEqual(len(parsed.forms_to("approve-all")), int(offered))
+
+    def test_nothing_is_offered_before_any_letter_went_out(self) -> None:
+        shown = dataclasses.replace(self.PAUSED, sent_letters=0)
+        parsed = Parsed(person_page(review=shown, sending=True))
+
+        self.assertEqual(self.openers(parsed), [])
+        self.assertEqual(parsed.forms_to("approve-all"), [])
+
+    def test_with_something_to_approve_the_usual_dialog_switches_it_on_too(self) -> None:
+        shown = dataclasses.replace(READY, sent_letters=2, continuation=False)
+        parsed = Parsed(person_page(review=shown, sending=True))
+
+        (opener,) = self.openers(parsed)
+        self.assertEqual(opener.text, "Freigeben…")
+
+    def test_the_unchanged_notice_says_the_continuation_is_on(self) -> None:
+        self.assertEqual(
+            ui_text.NOTICES[Notice.APPROVAL_UNCHANGED],
+            "Es war schon alles freigegeben. Die automatische Fortsetzung ist an.",
+        )
+
+
+def readings(**values: object) -> metrics.Readings:
+    found = dict(metrics.NOTHING.values) | {
+        metric: value
+        for name, value in values.items()
+        for metric in metrics.SPECS
+        if metric.value == name
+    }
+    return metrics.Readings(values=found, persons={})
+
+
+FILLED = readings(
+    letters_sent=12,
+    answered=5,
+    deleted=3,
+    no_data=1,
+    refused=0,
+    undeliverable=2,
+    reminders_sent=4,
+    answer_rate=42.0,
+    median_days_to_answer=12.0,
+    overdue=1,
+)
+
+
+class StatisticsTest(unittest.TestCase):
+    """Covers R21: the overview shows the sensors' numbers."""
+
+    def test_before_any_letter_went_out_it_says_so(self) -> None:
+        parsed = Parsed(overview())
+
+        section = card(parsed, "Statistik")
+        self.assertEqual(section.text, "StatistikNoch keine Anfragen gesendet")
+        self.assertEqual(parsed.by_class("stat"), [])
+
+    def test_numbers_without_a_counted_letter_still_show(self) -> None:
+        """Letters handed over before the counters existed still have outcomes to measure."""
+        for name, shown in {
+            "overdue": readings(overdue=0),
+            "answered": readings(answered=1),
+        }.items():
+            with self.subTest(name):
+                parsed = Parsed(overview(metrics=shown))
+                self.assertNotIn(ui_text.NO_LETTERS_SENT, parsed.text)
+                self.assertEqual(len(parsed.by_class("stat")), 10)
+
+    def test_counters_lead_then_rate_and_median_and_the_rest_folded(self) -> None:
+        parsed = Parsed(overview(metrics=FILLED))
+
+        tiles = [s.text for s in parsed.by_class("stat")]
+        self.assertEqual(
+            tiles,
+            [
+                "5 geantwortet",
+                "3 gelöscht",
+                "1 überfällig",
+                "42 % Antwortquote",
+                "12 Tage bis zur Antwort (Median)",
+                "12 Briefe gesendet",
+                "1 keine Daten",
+                "0 abgelehnt",
+                "2 unzustellbar",
+                "4 Erinnerungen gesendet",
+            ],
+        )
+        (more,) = parsed.by_class("figures")
+        self.assertEqual(more.tag, "details")
+        self.assertNotIn("open", more.attrs)
+        self.assertTrue(more.text.startswith("Weitere Zahlen12 Briefe gesendet"), more.text)
+        self.assertNotIn("geantwortet", more.text)
+
+    def test_unknown_values_show_a_dash_and_fractions_a_comma(self) -> None:
+        cases = {
+            "unknown": (
+                readings(letters_sent=1),
+                [
+                    "0 geantwortet",
+                    "0 gelöscht",
+                    "– überfällig",
+                    "– Antwortquote",
+                    "– bis zur Antwort (Median)",
+                ],
+            ),
+            "fractions": (
+                readings(
+                    letters_sent=3,
+                    answered=2,
+                    answer_rate=66.7,
+                    median_days_to_answer=1.0,
+                    overdue=0,
+                ),
+                [
+                    "2 geantwortet",
+                    "0 gelöscht",
+                    "0 überfällig",
+                    "67 % Antwortquote",
+                    "1 Tag bis zur Antwort (Median)",
+                ],
+            ),
+            "half days round up, as the card does": (
+                readings(letters_sent=3, median_days_to_answer=10.5),
+                [
+                    "0 geantwortet",
+                    "0 gelöscht",
+                    "– überfällig",
+                    "– Antwortquote",
+                    "11 Tage bis zur Antwort (Median)",
+                ],
+            ),
+        }
+        for name, (shown, lead) in cases.items():
+            with self.subTest(name):
+                tiles = [s.text for s in Parsed(overview(metrics=shown)).by_class("stat")]
+                self.assertEqual(tiles[:5], lead)
+
+    def test_without_readings_there_is_no_statistics_card(self) -> None:
+        """A busy database leaves the numbers out rather than show them as nothing sent."""
+        parsed = Parsed(overview(persons=(person(),), metrics=None))
+
+        self.assertEqual(texts(overview(metrics=None), "h2"), [])
+        self.assertNotIn(ui_text.NO_LETTERS_SENT, parsed.text)
+
+    def test_every_metric_has_a_label(self) -> None:
+        for metric in metrics.SPECS:
+            with self.subTest(metric=metric):
+                label = ui_text.METRIC_LABELS[metric]
+                self.assertTrue(label)
+
+
 class RenameTest(unittest.TestCase):
     """Covers R29, AE10: a rename dialog beside the delete button."""
 
@@ -1985,6 +2424,7 @@ def every_page() -> dict[str, bytes]:
         "overview empty": overview(),
         "overview": overview(persons=(person(),), banner=Banner.BUSY, notice=Notice.ADDED),
         "overview without mailbox": overview(persons=(person(),), mailbox_ready=False),
+        "overview with statistics": overview(persons=(person(),), metrics=FILLED),
         "person": person_page(
             person=person(regions=regions),
             refill=refused,
@@ -2040,6 +2480,22 @@ def every_page() -> dict[str, bytes]:
                 values={"person": "7", "name": "Erika 2"},
                 errors={Field.NAME: FieldError(problem=Problem.NAME_NOT_USABLE)},
             ),
+        ),
+        "person with outcomes and a waiting round": person_page(
+            review=dataclasses.replace(READY, attention=(UNKNOWN,), sent=4, sent_letters=4),
+            outcomes=tuple(
+                sent(broker=f"Broker {state}", state=state, deadline_at=AT - timedelta(days=3))
+                for state in OutcomeState
+            )
+            + (sent(broker="Unclear", delivery=LetterState.UNKNOWN),),
+            waiting_rounds=1,
+            sending=True,
+        ),
+        "person with the continuation off": person_page(
+            review=review(sent=1, sent_letters=1, continuation=False),
+            outcomes=(sent(state=OutcomeState.DELETED),),
+            sending=True,
+            notice=Notice.APPROVAL_UNCHANGED,
         ),
         "person with drafts outside the first build-out": person_page(
             review=review(drafts=2), nothing_to_draft=NothingToDraft.OUTSIDE_FIRST_BUILDOUT
@@ -2350,6 +2806,23 @@ class OutlineTest(unittest.TestCase):
                 "p.hint",
                 "div.form-actions",
                 "button.button",
+                "section.card",
+                "h2",
+                "p.empty",
+            ],
+        )
+        stat = ["p.stat", "span.stat-num", "span.stat-label"]
+        self.assertEqual(
+            outline(overview(metrics=FILLED))[-36:],
+            [
+                "section.card",
+                "h2",
+                "div.stats",
+                *stat * 5,
+                "details.figures",
+                "summary",
+                "div.stats",
+                *stat * 5,
             ],
         )
         self.assertEqual(
@@ -2529,7 +3002,7 @@ class HeadingsAndLinkageTest(unittest.TestCase):
 
         self.assertEqual(texts(page, "title"), ["Personen – Databroker Shield"])
         self.assertEqual(texts(page, "h1"), ["Personen"])
-        self.assertEqual(texts(page, "h2"), [])
+        self.assertEqual(texts(page, "h2"), ["Statistik"])
         self.assertEqual(texts(page, "summary"), ["Person hinzufügen"])
 
     def test_person_headings_and_buttons(self) -> None:
