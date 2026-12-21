@@ -23,7 +23,7 @@ Hundreds of data brokers collect names, email addresses, postal addresses and ph
 <table>
   <tr>
     <td width="48" align="center"><img src="docs/images/icons/sync.svg" width="28" alt=""></td>
-    <td><b>Up-to-date broker list</b><br>Syncs more than 900 active data brokers for the EU and the US every day from the community list <a href="https://github.com/gary23w/f-ck_data_brokers">gary23w/f-ck_data_brokers</a>.</td>
+    <td><b>Up-to-date broker list</b><br>Syncs more than 900 active data brokers for the EU and the US every day from <a href="https://databrokers.dev/">f*ck Data Brokers</a> (<a href="https://github.com/gary23w/f-ck_data_brokers">source</a>).</td>
     <td><img src="https://img.shields.io/badge/ready-2e7d32" alt="ready"></td>
   </tr>
   <tr>
