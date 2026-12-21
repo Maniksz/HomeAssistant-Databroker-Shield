@@ -19,7 +19,7 @@ from databroker_shield.followups import resend_due
 from databroker_shield.ha_state import SendingWord, sending_word
 from databroker_shield.mailbox_check import COOLDOWN, LastCheck, Ok
 from databroker_shield.metrics import NOTHING, SPECS, Counter, Gauge, Metric, Readings
-from databroker_shield.outcomes import FINAL, overdue_from
+from databroker_shield.outcomes import FINAL, SUCCESS, overdue_from
 from databroker_shield.people import (
     Email,
     HaUser,
@@ -37,7 +37,7 @@ from databroker_shield.requests import CodeState, LetterState, NothingToDraft, O
 from databroker_shield.sending import Pause
 from databroker_shield.settings import MailboxSettings
 from databroker_shield.ui_forms import FIELD_LIMITS, Field, FieldError, Form, FormErrors, mint_token
-from databroker_shield.ui_text import Badge, Banner, FixedPage, NextStep, Notice, OutcomeGroup
+from databroker_shield.ui_text import Badge, Banner, FixedPage, NextStep, Notice, Part
 
 type Tokens = Mapping[Form, str]
 """The CSRF token of every form, minted for the user the page is for."""
@@ -264,10 +264,15 @@ def overview_page(view: OverviewView) -> bytes:
             class_="setup",
         )
     )
+    # The numbers lead once something was counted; before, the note stays below the
+    # persons, so a new user meets the add form first.
+    counted = view.metrics.values != NOTHING.values
+    statistics = _statistics_section(view.metrics)
     return _document(
         ui_text.PERSONS_HEADING,
         _alerts(view.banner, view.notice),
         setup,
+        statistics if counted else None,
         _el(
             "section",
             _person_list(view.persons),
@@ -278,7 +283,7 @@ def overview_page(view: OverviewView) -> bytes:
             ),
             class_="card",
         ),
-        _statistics_section(view.metrics),
+        None if counted else statistics,
         tab="./",
     )
 
@@ -290,7 +295,7 @@ _LEAD_METRICS: tuple[Metric, ...] = (
     Gauge.ANSWER_RATE,
     Gauge.MEDIAN_DAYS_TO_ANSWER,
 )
-"""The numbers the Statistik card leads with; the others are folded under them."""
+"""The numbers the Statistik card leads with; the others follow them."""
 
 
 def _statistics_section(readings: Readings) -> Markup:
@@ -303,21 +308,17 @@ def _statistics_section(readings: Readings) -> Markup:
     if values == NOTHING.values:
         return _card(ui_text.STATISTICS_HEADING, _empty(ui_text.NO_LETTERS_SENT))
 
-    def tiles(shown: Iterable[Metric]) -> Markup:
-        return _el(
+    shown = [*_LEAD_METRICS, *(metric for metric in SPECS if metric not in _LEAD_METRICS)]
+    return _card(
+        ui_text.STATISTICS_HEADING,
+        _el(
             "div",
             (
                 _stat(ui_text.metric_value(metric, values[metric]), ui_text.METRIC_LABELS[metric])
                 for metric in shown
             ),
             class_="stats",
-        )
-
-    more = [metric for metric in SPECS if metric not in _LEAD_METRICS]
-    return _card(
-        ui_text.STATISTICS_HEADING,
-        tiles(_LEAD_METRICS),
-        _el("details", _el("summary", ui_text.MORE_FIGURES), tiles(more), class_="figures"),
+        ),
     )
 
 
@@ -458,7 +459,10 @@ def _field_error(
 
 
 def person_page(view: PersonView) -> bytes:
-    """One person: name with rename and delete, the status, the letters, contacts and regions."""
+    """One person: name with rename and delete, the status, contacts and regions, the letters.
+
+    The letters come last: a list of hundreds would push the contact data out of sight.
+    """
     person = view.person
     top = (
         _el("a", ui_text.BACK_TO_PERSONS, class_="back", href="./"),
@@ -481,8 +485,8 @@ def person_page(view: PersonView) -> bytes:
         _delete_dialog(view),
         _approve_dialog(view),
         _status_section(view),
-        _letters_section(view),
         _el("div", _contacts_section(view), _region_section(view), class_="columns"),
+        _letters_section(view),
         tab="./",
         top_of_main=top,
         wide=True,
@@ -685,6 +689,7 @@ def _letters_section(view: PersonView) -> Markup | None:
     return _card(
         ui_text.LETTERS_HEADING,
         _continuation_line(review.continuation),
+        _progress(view),
         _outcome_groups(view),
         _el("p", ui_text.LETTERS_EXPLAINED, class_="hint") if review.laws else None,
         (_law_letter(law) for law in review.laws),
@@ -696,53 +701,160 @@ FOLD_SHOWN = 25
 """Letters a fold lists before it folds the rest, so a fold of hundreds stays short."""
 
 
+_FOLDS: tuple[OutcomeState, ...] = (
+    OutcomeState.REDIRECT,
+    OutcomeState.DEMAND,
+    OutcomeState.BOUNCED,
+    OutcomeState.REMINDED,
+    OutcomeState.REBUTTED,
+    OutcomeState.ANSWERED,
+    OutcomeState.RECEIPT,
+    OutcomeState.EXTENDED,
+    OutcomeState.REDIRECTED,
+    OutcomeState.WAITING,
+    OutcomeState.DELETED,
+    OutcomeState.NO_DATA,
+    OutcomeState.REFUSED,
+    OutcomeState.NO_RESULT,
+    OutcomeState.UNDELIVERABLE,
+    OutcomeState.CLOSED,
+)
+"""The folds of the sent letters, one per state: steps first, then waiting, then final."""
+
+
 def _outcome_groups(view: PersonView) -> Node:
-    """The sent letters folded by what they need; the first fold is open (R18)."""
-    grouped: dict[OutcomeGroup, list[LetterOutcome]] = {group: [] for group in OutcomeGroup}
+    """The sent letters folded by state, overdue ones first in a fold of their own (R18).
+
+    The fold names the state, so its rows carry no state badge; in the overdue fold
+    each row keeps its state instead. Folds that need a step are open.
+    """
+    overdue = [letter for letter in view.outcomes if _overdue(letter, view.now)]
+    by_state: dict[OutcomeState, list[LetterOutcome]] = {state: [] for state in _FOLDS}
     for letter in view.outcomes:
-        grouped[_group(letter, view.now)].append(letter)
-    return (
+        if not _overdue(letter, view.now):
+            by_state[letter.state].append(letter)
+    folds = [
+        _fold(ui_text.OVERDUE, Badge.WARN, overdue, view.now, with_state=True),
+        *(
+            _fold(ui_text.OUTCOMES[state].label, ui_text.OUTCOMES[state].badge, letters, view.now)
+            for state, letters in by_state.items()
+        ),
+    ]
+    return (fold for fold in folds if fold is not None)
+
+
+def _fold(
+    label: str,
+    badge: Badge,
+    letters: Sequence[LetterOutcome],
+    now: datetime,
+    *,
+    with_state: bool = False,
+) -> Markup | None:
+    if not letters:
+        return None
+    ordered = sorted(letters, key=lambda one: (one.deadline_at, one.broker))
+    return _el(
+        "details",
         _el(
-            "details",
-            _el("summary", ui_text.outcome_group(group, len(letters))),
-            _outcome_list(sorted(letters, key=_order(group)), view.now),
-            class_="outcomes",
-            open=group is OutcomeGroup.NEEDS_STEP,
-        )
-        for group, letters in grouped.items()
-        if letters
+            "summary",
+            _el("span", label, class_=_BADGE_CLASSES[badge]),
+            " ",
+            ui_text.fold_count(len(letters)),
+        ),
+        _outcome_list(ordered, now, with_state=with_state),
+        class_="outcomes",
+        open=badge is Badge.WARN,
     )
 
 
-def _order(group: OutcomeGroup) -> Callable[[LetterOutcome], tuple[object, ...]]:
-    """By deadline; while waiting, letters with news before the plain ones."""
-    if group is OutcomeGroup.WAITING:
-        return lambda one: (one.state is OutcomeState.WAITING, one.deadline_at, one.broker)
-    return lambda one: (one.deadline_at, one.broker)
-
-
-def _outcome_list(letters: Sequence[LetterOutcome], now: datetime) -> Node:
+def _outcome_list(letters: Sequence[LetterOutcome], now: datetime, *, with_state: bool) -> Node:
     """The first ``FOLD_SHOWN`` letters, then the rest under a closed fold of its own."""
     shown, rest = letters[:FOLD_SHOWN], letters[FOLD_SHOWN:]
+
+    def grid(part: Sequence[LetterOutcome]) -> Markup:
+        return _el(
+            "ul",
+            (_outcome_item(letter, with_state=with_state) for letter in part),
+            class_="list grid",
+        )
+
     more = (
         _el(
             "details",
             _el("summary", ui_text.more_letters(len(rest))),
-            _el("ul", (_outcome_item(letter, now) for letter in rest), class_="list"),
+            grid(rest),
             class_="more-letters",
         )
         if rest
         else None
     )
-    return (_el("ul", (_outcome_item(letter, now) for letter in shown), class_="list"), more)
+    return (grid(shown), more)
 
 
-def _group(letter: LetterOutcome, now: datetime) -> OutcomeGroup:
+def _part(letter: LetterOutcome, now: datetime) -> Part | None:
+    """The letter's part of the progress bar; a letter closed by the next round has none."""
+    if letter.state is OutcomeState.CLOSED:
+        return None
+    if letter.state in SUCCESS:
+        return Part.DONE
     if letter.state in FINAL:
-        return OutcomeGroup.DONE
+        return Part.ENDED
     if ui_text.OUTCOMES[letter.state].badge is Badge.WARN or _overdue(letter, now):
-        return OutcomeGroup.NEEDS_STEP
-    return OutcomeGroup.WAITING
+        return Part.STEP
+    return Part.WAITING
+
+
+def _progress(view: PersonView) -> Markup | None:
+    """How far the person's letters are: a bar of the parts and the same counts in words.
+
+    The unsent part is the letters the open requests still make, one per broker. The
+    bar is SVG, since the panel's policy allows no inline style for a width.
+    """
+    counts = dict.fromkeys(Part, 0)
+    for letter in view.outcomes:
+        part = _part(letter, view.now)
+        if part is not None:
+            counts[part] += 1
+    counts[Part.UNSENT] = view.review.letters
+    total = sum(counts.values())
+    if total == 0:
+        return None
+    head = ui_text.progress(total - counts[Part.UNSENT], total, counts[Part.DONE])
+    drawn = [(part, count) for part, count in counts.items() if count]
+    rects, before = [], 0
+    for part, count in drawn:
+        rects.append(
+            _el(
+                "rect",
+                class_=f"part {part.value}",
+                x=_percent(before, total),
+                y="0",
+                width=_percent(count, total),
+                height="100%",
+            )
+        )
+        before += count
+    legend = (
+        _el(
+            "li",
+            _el("span", class_=f"swatch {part.value}"),
+            f"{count} {ui_text.PARTS[part]}",
+            class_="legend-item",
+        )
+        for part, count in drawn
+    )
+    return _el(
+        "div",
+        _el("p", head, class_="progress-head"),
+        _el("svg", rects, class_="bar", role="img", aria_label=head),
+        _el("ul", legend, class_="legend"),
+        class_="progress",
+    )
+
+
+def _percent(part: int, total: int) -> str:
+    return f"{round(100 * part / total, 2):g}%"
 
 
 def _overdue(letter: LetterOutcome, now: datetime) -> bool:
@@ -751,7 +863,8 @@ def _overdue(letter: LetterOutcome, now: datetime) -> bool:
     return since is not None and since <= now
 
 
-def _outcome_item(letter: LetterOutcome, now: datetime) -> Markup:
+def _outcome_item(letter: LetterOutcome, *, with_state: bool) -> Markup:
+    """One letter: the broker, then badges, deadline and next step on one short line."""
     words = ui_text.OUTCOMES[letter.state]
     delivery = ui_text.ATTENTION_STATES.get(letter.delivery)
     next_ = _next_step(letter, words.step)
@@ -763,14 +876,11 @@ def _outcome_item(letter: LetterOutcome, now: datetime) -> Markup:
             _el("span", letter.broker, class_="value"),
             _el(
                 "span",
-                # Plain waiting needs no badge: the fold says it already.
-                None
-                if letter.state is OutcomeState.WAITING
-                else _el("span", words.label, class_=_BADGE_CLASSES[words.badge]),
-                None if delivery is None else _el("span", delivery, class_="badge warn"),
-                _el("span", ui_text.OVERDUE, class_="badge warn")
-                if _overdue(letter, now)
+                # The fold names the state; only the overdue fold needs it on the row.
+                _el("span", words.label, class_=_BADGE_CLASSES[words.badge])
+                if with_state and letter.state is not OutcomeState.WAITING
                 else None,
+                None if delivery is None else _el("span", delivery, class_="badge warn"),
                 _el("span", ui_text.deadline(letter.deadline_at)),
                 None if step is None else _el("span", step),
                 class_="supporting",

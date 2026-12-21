@@ -168,26 +168,41 @@ def inject(control: ReplyControl) -> None:
 
 
 class Outcomes(HTMLParser):
-    """The texts of each sent letter on the person's page, from ``<li class="... outcome">``."""
+    """The texts of each sent letter on the person's page, from ``<li class="... outcome">``.
+
+    Each letter's texts start with the state its fold names, as the page shows it.
+    """
 
     def __init__(self, body: bytes) -> None:
         super().__init__(convert_charrefs=True)
         self.items: list[list[str]] = []
         self._inside = False
+        self._in_fold = False
+        self._in_summary = False
+        self._fold: list[str] = []
         self.feed(body.decode("utf-8"))
         self.close()
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag == "li" and "outcome" in (dict(attrs).get("class") or "").split():
-            self.items.append([])
+        classes = (dict(attrs).get("class") or "").split()
+        if tag == "details" and "outcomes" in classes:
+            self._in_fold, self._fold = True, []
+        elif tag == "summary" and self._in_fold and not self._fold:
+            self._in_summary = True
+        elif tag == "li" and "outcome" in classes:
+            self.items.append(self._fold[:1])
             self._inside = True
 
     def handle_endtag(self, tag: str) -> None:
         if tag == "li":
             self._inside = False
+        elif tag == "summary":
+            self._in_summary = False
 
     def handle_data(self, data: str) -> None:
-        if self._inside and data.strip():
+        if self._in_summary and data.strip():
+            self._fold.append(data.strip())
+        elif self._inside and data.strip():
             self.items[-1].append(data.strip())
 
 

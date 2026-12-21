@@ -1765,6 +1765,12 @@ def badge_of(parsed: Parsed, row: _Element) -> tuple[str, str]:
     return badge.text, badge.attrs["class"]
 
 
+def state_of(parsed: Parsed, row: _Element) -> tuple[str, str]:
+    """The state badge of the fold ``row`` is listed in."""
+    (fold,) = [f for f in parsed.by_class("outcomes") if row.text in f.text]
+    return badge_of(parsed, fold)
+
+
 def groups(parsed: Parsed) -> list[tuple[str, bool, list[str]]]:
     """Each outcome group: its summary, whether it is open, and its brokers in order."""
     found = []
@@ -1804,7 +1810,7 @@ class OutcomesTest(unittest.TestCase):
         parsed = Parsed(person_page(outcomes=(sent(state=OutcomeState.DELETED),)))
 
         (row,) = outcome_rows(parsed)
-        self.assertEqual(badge_of(parsed, row), ("gelöscht", "badge ok"))
+        self.assertEqual(state_of(parsed, row), ("gelöscht", "badge ok"))
         self.assertIn("keine weiteren Schritte", row.text)
         self.assertNotIn(" am ", row.text)
         self.assertIn(row.text, card(parsed, "Briefe").text)
@@ -1814,9 +1820,7 @@ class OutcomesTest(unittest.TestCase):
         parsed = Parsed(person_page(outcomes=(letter,)))
 
         (row,) = outcome_rows(parsed)
-        self.assertEqual(
-            row.text, "Acme <Data>geantwortetFrist bis 15.01.2027Erinnerung am 16.01.2027"
-        )
+        self.assertEqual(row.text, "Acme <Data>Frist bis 15.01.2027Erinnerung am 16.01.2027")
 
     def test_the_reminder_waits_14_days_after_a_rebuttal(self) -> None:
         letter = sent(
@@ -1833,7 +1837,7 @@ class OutcomesTest(unittest.TestCase):
         parsed = Parsed(person_page(outcomes=(letter,)))
 
         (row,) = outcome_rows(parsed)
-        self.assertEqual(badge_of(parsed, row), ("erinnert", "badge warn"))
+        self.assertEqual(state_of(parsed, row), ("erinnert", "badge warn"))
         self.assertTrue(row.text.endswith("ohne Ergebnis am 30.01.2027"), row.text)
 
     def test_a_demand_whose_rebuttal_was_refused_shows_the_reminder_after_the_deadline(
@@ -1872,7 +1876,7 @@ class OutcomesTest(unittest.TestCase):
         parsed = Parsed(person_page(outcomes=(sent(state=OutcomeState.REFUSED),)))
 
         (row,) = outcome_rows(parsed)
-        self.assertEqual(badge_of(parsed, row), ("abgelehnt", "badge error"))
+        self.assertEqual(state_of(parsed, row), ("abgelehnt", "badge error"))
 
     def test_the_delivery_state_shows_only_while_it_is_not_sent(self) -> None:
         letters = (sent(broker="Acme"), sent(broker="Beta", delivery=LetterState.UNKNOWN))
@@ -1891,7 +1895,7 @@ class OutcomesTest(unittest.TestCase):
         parsed = Parsed(person_page(outcomes=(on_domain, foreign)))
 
         other, named = outcome_rows(parsed)  # by deadline, then broker name
-        self.assertEqual(badge_of(parsed, named), ("andere Adresse genannt", "badge warn"))
+        self.assertEqual(state_of(parsed, named), ("andere Adresse genannt", "badge warn"))
         self.assertTrue(named.text.endswith("Brief geht an die genannte Adresse"), named.text)
         self.assertTrue(
             other.text.endswith("Adresse selbst prüfen: nicht die Domain des Brokers"), other.text
@@ -1908,8 +1912,8 @@ class OutcomesTest(unittest.TestCase):
 
         self.assertTrue(row.text.endswith("Erinnerung am 26.01.2027"), row.text)
 
-    def test_a_plain_waiting_letter_shows_no_badge_beside_its_group(self) -> None:
-        """The fold already says "Wartet"; a badge there would repeat it on every row."""
+    def test_a_row_shows_no_state_badge_beside_its_fold(self) -> None:
+        """The fold says the state; a badge on every row would repeat it."""
         letters = (
             sent(broker="Plain", deadline_at=datetime(2027, 1, 15, 9, tzinfo=UTC)),
             sent(broker="Receipt", state=OutcomeState.RECEIPT),
@@ -1918,13 +1922,14 @@ class OutcomesTest(unittest.TestCase):
 
         receipt, plain = outcome_rows(parsed)
         self.assertEqual(plain.text, "PlainFrist bis 15.01.2027Erinnerung am 16.01.2027")
-        start = parsed.elements.index(plain)
-        self.assertFalse(
-            any("badge" in e.attrs.get("class", "") for e in parsed.elements[start + 1 : start + 6])
-        )
-        self.assertEqual(badge_of(parsed, receipt), ("Eingang bestätigt", "badge"))
+        for row in (receipt, plain):
+            start = parsed.elements.index(row)
+            inside = parsed.elements[start + 1 : start + 6]
+            self.assertFalse(any("badge" in e.attrs.get("class", "") for e in inside))
+        self.assertEqual(state_of(parsed, receipt), ("Eingang bestätigt", "badge"))
+        self.assertEqual(state_of(parsed, plain), ("wartet", "badge"))
 
-    def test_waiting_letters_with_news_come_before_the_plain_ones(self) -> None:
+    def test_each_state_has_its_fold_and_news_come_before_plain_waiting(self) -> None:
         letters = (
             sent(broker="Early plain", deadline_at=AT + timedelta(days=5)),
             sent(
@@ -1941,7 +1946,11 @@ class OutcomesTest(unittest.TestCase):
 
         self.assertEqual(
             groups(parsed),
-            [("Wartet (4)", False, ["Answered", "Late receipt", "Early plain", "Later plain"])],
+            [
+                ("geantwortet (1)", False, ["Answered"]),
+                ("Eingang bestätigt (1)", False, ["Late receipt"]),
+                ("wartet (2)", False, ["Early plain", "Later plain"]),
+            ],
         )
 
     def test_a_long_fold_shows_25_letters_and_folds_the_rest(self) -> None:
@@ -1961,8 +1970,8 @@ class OutcomesTest(unittest.TestCase):
         self.assertTrue(all(row.text in more.text for row in rows[25:]))
         self.assertFalse(any(row.text in more.text for row in rows[:25]))
 
-    def test_open_letters_come_first_by_deadline_then_waiting_then_closed(self) -> None:
-        """An overdue reminded letter is listed before a waiting one; closed ones are counted."""
+    def test_overdue_and_steps_come_first_and_open_then_waiting_then_closed(self) -> None:
+        """Overdue letters fold together, with their state; final ones come last, folded."""
         letters = (
             sent(broker="Waiting", deadline_at=AT + timedelta(days=30)),
             sent(broker="Deleted", state=OutcomeState.DELETED),
@@ -1981,9 +1990,11 @@ class OutcomesTest(unittest.TestCase):
         self.assertEqual(
             groups(parsed),
             [
-                ("Braucht einen Schritt oder überfällig (3)", True, ["Reminded", "Late", "Demand"]),
-                ("Wartet (1)", False, ["Waiting"]),
-                ("Abgeschlossen (2)", False, ["Closed", "Deleted"]),
+                ("überfällig (2)", True, ["Reminded", "Late"]),
+                ("Formular/Ausweis verlangt (1)", True, ["Demand"]),
+                ("wartet (1)", False, ["Waiting"]),
+                ("gelöscht (1)", False, ["Deleted"]),
+                ("abgelöst (1)", False, ["Closed"]),
             ],
         )
 
@@ -1995,9 +2006,17 @@ class OutcomesTest(unittest.TestCase):
         parsed = Parsed(person_page(outcomes=letters))
 
         late, grace = outcome_rows(parsed)
-        self.assertIn("überfällig", late.text)
-        self.assertNotIn("überfällig", grace.text)
+        self.assertEqual(state_of(parsed, late), ("überfällig", "badge warn"))
+        self.assertEqual(state_of(parsed, grace), ("wartet", "badge"))
         self.assertEqual(groups(parsed)[0][2], ["Late"])
+
+    def test_an_overdue_letter_keeps_its_state_on_its_row(self) -> None:
+        letter = sent(broker="Late", state=OutcomeState.RECEIPT, deadline_at=AT - timedelta(days=3))
+        parsed = Parsed(person_page(outcomes=(letter,)))
+
+        (row,) = outcome_rows(parsed)
+        self.assertEqual(badge_of(parsed, row), ("Eingang bestätigt", "badge"))
+        self.assertNotIn("überfällig", row.text)
 
     def test_a_final_letter_past_its_deadline_is_not_overdue(self) -> None:
         letter = sent(state=OutcomeState.NO_RESULT, deadline_at=AT - timedelta(days=60))
@@ -2005,7 +2024,7 @@ class OutcomesTest(unittest.TestCase):
 
         (row,) = outcome_rows(parsed)
         self.assertNotIn("überfällig", row.text)
-        self.assertEqual([summary for summary, _, _ in groups(parsed)], ["Abgeschlossen (1)"])
+        self.assertEqual([summary for summary, _, _ in groups(parsed)], ["ohne Ergebnis (1)"])
 
     def test_sent_letters_keep_the_letters_card_and_the_continuation_line(self) -> None:
         """With nothing open the card stays, without the explanation of the open letters."""
@@ -2058,6 +2077,90 @@ class OutcomesTest(unittest.TestCase):
 
         (row,) = parsed.by_class("letter-row")
         self.assertNotIn("Freigeben über", row.text)
+
+
+class ProgressBarTest(unittest.TestCase):
+    """The letters card leads with how far the person's letters are, in a bar and in words."""
+
+    LETTERS = (
+        sent(broker="Deleted", state=OutcomeState.DELETED),
+        sent(broker="No data", state=OutcomeState.NO_DATA),
+        sent(broker="Refused", state=OutcomeState.REFUSED),
+        sent(broker="Closed", state=OutcomeState.CLOSED),
+        sent(broker="Demand", state=OutcomeState.DEMAND),
+        sent(broker="Late", deadline_at=AT - timedelta(days=3)),
+        sent(broker="Receipt", state=OutcomeState.RECEIPT),
+        sent(broker="Waiting"),
+    )
+
+    def page(self, letters: int = 4) -> Parsed:
+        shown = review(sent=7, sent_letters=7, approved=letters, letters=letters)
+        return Parsed(person_page(outcomes=self.LETTERS, review=shown))
+
+    def test_the_words_count_each_part_and_leave_out_closed_letters(self) -> None:
+        """A letter closed by the next round counts there; a step or an overdue one needs one."""
+        parsed = self.page()
+
+        (progress,) = parsed.by_class("progress")
+        self.assertIn(progress.text, card(parsed, "Briefe").text)
+        (head,) = parsed.by_class("progress-head")
+        self.assertEqual(head.text, "7 von 11 Briefen gesendet, 2 erledigt")
+        self.assertEqual(
+            [item.text for item in parsed.by_class("legend-item")],
+            [
+                "2 gelöscht oder keine Daten",
+                "1 ohne Erfolg beendet",
+                "2 braucht einen Schritt",
+                "2 wartet auf Antwort",
+                "4 noch nicht gesendet",
+            ],
+        )
+
+    def test_the_bar_draws_each_part_as_its_share(self) -> None:
+        parsed = self.page()
+
+        (bar,) = parsed.by_tag("svg")
+        self.assertEqual(bar.attrs.get("role"), "img")
+        self.assertEqual(bar.attrs.get("aria-label"), "7 von 11 Briefen gesendet, 2 erledigt")
+        rects = parsed.by_tag("rect")
+        self.assertEqual(
+            [(r.attrs["class"], r.attrs["x"], r.attrs["width"]) for r in rects],
+            [
+                ("part done", "0%", "18.18%"),
+                ("part ended", "18.18%", "9.09%"),
+                ("part step", "27.27%", "18.18%"),
+                ("part waiting", "45.45%", "18.18%"),
+                ("part unsent", "63.64%", "36.36%"),
+            ],
+        )
+
+    def test_a_part_without_letters_is_left_out(self) -> None:
+        parsed = self.page(letters=0)
+
+        self.assertNotIn("noch nicht gesendet", parsed.text)
+        self.assertEqual(len(parsed.by_tag("rect")), 4)
+
+    def test_without_any_letter_there_is_no_bar(self) -> None:
+        parsed = Parsed(person_page(review=review(letters=0)))
+
+        self.assertEqual(parsed.by_class("progress"), [])
+
+
+class PersonLayoutTest(unittest.TestCase):
+    def test_contacts_and_regions_come_before_the_letters(self) -> None:
+        parsed = Parsed(person_page(outcomes=(sent(),), review=review(sent=1, sent_letters=1)))
+
+        cards = {"Stand", "Kontaktdaten", "Regionen", "Briefe"}
+        headings = [e.text for e in parsed.by_tag("h2") if e.text in cards]
+        self.assertEqual(headings, ["Stand", "Kontaktdaten", "Regionen", "Briefe"])
+
+    def test_the_sent_letters_fill_the_width_in_a_grid(self) -> None:
+        parsed = Parsed(person_page(outcomes=(sent(), sent(broker="Beta"))))
+
+        (fold,) = parsed.by_class("outcomes")
+        lists = [e for e in parsed.by_tag("ul") if e.text and e.text in fold.text]
+        self.assertTrue(lists)
+        self.assertTrue(all("grid" in e.attrs["class"].split() for e in lists))
 
 
 class ResumeTest(unittest.TestCase):
@@ -2196,11 +2299,15 @@ class StatisticsTest(unittest.TestCase):
                 "4 Erinnerungen gesendet",
             ],
         )
-        (more,) = parsed.by_class("figures")
-        self.assertEqual(more.tag, "details")
-        self.assertNotIn("open", more.attrs)
-        self.assertTrue(more.text.startswith("Weitere Zahlen12 Briefe gesendet"), more.text)
-        self.assertNotIn("geantwortet", more.text)
+        self.assertEqual(parsed.by_class("figures"), [])
+        self.assertNotIn("Weitere Zahlen", parsed.text)
+
+    def test_the_numbers_come_before_the_persons(self) -> None:
+        parsed = Parsed(overview(persons=(person(),), metrics=FILLED))
+
+        sections = [e.text.split("\n")[0][:9] for e in parsed.by_tag("section")]
+        self.assertTrue(sections[0].startswith("Statistik"), sections)
+        self.assertIn("Erika Muster", parsed.by_tag("section")[1].text)
 
     def test_unknown_values_show_a_dash_and_fractions_a_comma(self) -> None:
         cases = {
@@ -2640,7 +2747,7 @@ def every_page() -> dict[str, bytes]:
 
 HTML_TAGS = frozenset(
     "html head meta title link body header nav main a h1 h2 p section ul ol li form input"
-    " button div label span fieldset legend dl dt dd details summary strong pre".split()
+    " button div label span fieldset legend dl dt dd details summary strong pre svg rect".split()
 )
 """Every tag the panel writes, lowercase as the pages write them."""
 
@@ -2949,17 +3056,8 @@ class OutlineTest(unittest.TestCase):
         )
         stat = ["p.stat", "span.stat-num", "span.stat-label"]
         self.assertEqual(
-            outline(overview(metrics=FILLED))[-36:],
-            [
-                "section.card",
-                "h2",
-                "div.stats",
-                *stat * 5,
-                "details.figures",
-                "summary",
-                "div.stats",
-                *stat * 5,
-            ],
+            outline(overview(metrics=FILLED))[:35],
+            ["h1", "section.card", "h2", "div.stats", *stat * 10, "section.card"],
         )
         self.assertEqual(
             outline(overview())[:5],

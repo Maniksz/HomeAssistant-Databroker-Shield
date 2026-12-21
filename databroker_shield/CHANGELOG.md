@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.2
+
+Changed:
+
+- **The letters card shows progress.** A bar and a line such as `93 von 780 Briefen gesendet, 2 erledigt` show how many of a person's letters are done, ended without success, need a step, wait for an answer or are not sent yet.
+- **Sent letters fold by outcome.** Each outcome has its own fold with badge and number, overdue letters first, and the letters sit side by side in columns instead of one long list.
+- **The letters card comes after contacts and regions** on the person's page, so a long list no longer pushes them down.
+- **Statistik on top.** On the overview the card shows all ten numbers above the persons, nothing folded, once something was counted.
+
 ## 0.8.1
 
 Fixed, after checking every stored reply against the rules:

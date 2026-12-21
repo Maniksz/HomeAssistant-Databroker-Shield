@@ -162,7 +162,6 @@ BANNERS: Mapping[Banner, str] = {
 PERSONS_HEADING = "Personen"
 STATISTICS_HEADING = "Statistik"
 NO_LETTERS_SENT = "Noch keine Anfragen gesendet"
-MORE_FIGURES = "Weitere Zahlen"
 OVERDUE = "überfällig"
 METRIC_LABELS: Mapping[Metric, str] = {
     Tally.LETTERS_SENT: "Briefe gesendet",
@@ -482,23 +481,31 @@ def deadline(at: datetime) -> str:
     return f"Frist bis {day(at)}"
 
 
-class OutcomeGroup(Enum):
-    """The folds of the sent letters, in the order shown."""
+class Part(Enum):
+    """The parts of the letters card's progress bar, in the order drawn."""
 
-    NEEDS_STEP = "needs-step"
-    WAITING = "waiting"
     DONE = "done"
+    ENDED = "ended"
+    STEP = "step"
+    WAITING = "waiting"
+    UNSENT = "unsent"
 
 
-OUTCOME_GROUPS: Mapping[OutcomeGroup, str] = {
-    OutcomeGroup.NEEDS_STEP: "Braucht einen Schritt oder überfällig",
-    OutcomeGroup.WAITING: "Wartet",
-    OutcomeGroup.DONE: "Abgeschlossen",
+PARTS: Mapping[Part, str] = {
+    Part.DONE: "gelöscht oder keine Daten",
+    Part.ENDED: "ohne Erfolg beendet",
+    Part.STEP: "braucht einen Schritt",
+    Part.WAITING: "wartet auf Antwort",
+    Part.UNSENT: "noch nicht gesendet",
 }
 
 
-def outcome_group(group: OutcomeGroup, count: int) -> str:
-    return f"{OUTCOME_GROUPS[group]} ({count})"
+def progress(sent: int, total: int, done: int) -> str:
+    return f"{sent} von {total} Briefen gesendet, {done} erledigt"
+
+
+def fold_count(count: int) -> str:
+    return f"({count})"
 
 
 def more_letters(count: int) -> str:

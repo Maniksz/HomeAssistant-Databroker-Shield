@@ -1688,9 +1688,10 @@ class ApprovalTest(PanelTestCase):
         (row,) = page.by_class("outcome")
         self.assertEqual(
             row.text,
-            f"{self.broker_name(letter)}erinnertüberfälligFrist bis 27.11.2026"
-            "ohne Ergebnis am 26.12.2026",
+            f"{self.broker_name(letter)}erinnertFrist bis 27.11.2026ohne Ergebnis am 26.12.2026",
         )
+        (fold,) = page.by_class("outcomes")
+        self.assertTrue(fold.text.startswith("überfällig (1)"), fold.text)
         self.assertIn(row.text, card_text(page, ui_text.LETTERS_HEADING))
         for absent in ("REF0000001", "1@mail.example.org", reply_key):
             self.assertNotIn(absent, reply.body.decode())
