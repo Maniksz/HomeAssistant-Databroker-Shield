@@ -60,12 +60,18 @@ _SUCCESS_OF = {_C.DELETED: _S.DELETED, _C.NO_DATA: _S.NO_DATA}
 _MOVES = {
     _C.RECEIPT: (frozenset({_S.WAITING}), _S.RECEIPT),
     _C.ANSWERED: (frozenset({_S.WAITING, _S.RECEIPT}), _S.ANSWERED),
-    _C.DEMAND: (frozenset({_S.WAITING, _S.RECEIPT, _S.ANSWERED, _S.EXTENDED}), _S.DEMAND),
+    _C.DEMAND: (
+        frozenset({_S.WAITING, _S.RECEIPT, _S.ANSWERED, _S.EXTENDED, _S.REDIRECT}),
+        _S.DEMAND,
+    ),
     _C.REDIRECT: (
         frozenset({_S.WAITING, _S.RECEIPT, _S.ANSWERED, _S.EXTENDED, _S.DEMAND, _S.REBUTTED}),
         _S.REDIRECT,
     ),
-    _C.REFUSED: (frozenset({_S.WAITING, _S.RECEIPT, _S.ANSWERED, _S.EXTENDED}), _S.REFUSED),
+    _C.REFUSED: (
+        frozenset({_S.WAITING, _S.RECEIPT, _S.ANSWERED, _S.EXTENDED, _S.REDIRECT}),
+        _S.REFUSED,
+    ),
 }
 """Reply class -> the states it moves a letter out of, and where to."""
 _EXTENDABLE = frozenset({_S.WAITING, _S.RECEIPT, _S.ANSWERED})

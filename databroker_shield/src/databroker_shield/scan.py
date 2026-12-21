@@ -633,14 +633,12 @@ def _replies(
     for candidate, target in texts:
         uid = candidate.head.uid
         letter = target.letter_id
-        reply_class, address = _text_class(
+        reply_class, allowed = _text_class(
             candidate,
             parts.get(uid),
             text_items.get(uid),
             book.own_addresses.get(letter, frozenset()),
-        )
-        allowed = (
-            address if address and _on_hosts(address, book.hosts.get(letter, frozenset())) else None
+            book.hosts.get(letter, frozenset()),
         )
         found.append(
             dataclasses.replace(_found(candidate, target, reply_class, role), redirect_to=allowed)
@@ -699,12 +697,18 @@ def _report(
 
 
 def _text_class(
-    candidate: _Candidate, part: Part | None, fetched: Fetched | None, excluded: frozenset[str]
+    candidate: _Candidate,
+    part: Part | None,
+    fetched: Fetched | None,
+    excluded: frozenset[str],
+    hosts: frozenset[str],
 ) -> tuple[ReplyClass, str | None]:
-    """The class of a reply from its capped text, and for a redirect the one address named.
+    """The class of a reply from its capped text, and for a redirect the address to write to.
 
     An unreadable reply is answered. ``excluded`` are the addresses the app already
-    uses for the letter; naming one is no redirect.
+    uses for the letter; naming one is no redirect. The address counts only when it
+    is the one named and lies on ``hosts``, the broker's website hosts; otherwise a
+    form demand beside it stays a demand, and anything else waits for the owner.
     """
     if not candidate.readable:
         return ReplyClass.ANSWERED, None
@@ -725,11 +729,29 @@ def _text_class(
         return reply_class, None
     reply = replies.Reply(auto_submitted=None, bulk=False, dsn=None, text=text)
     templates = letters.TEMPLATE_SENTENCES
-    return reply_class, replies.redirect_address(reply, templates=templates, excluded=excluded)
+    address = replies.redirect_address(reply, templates=templates, excluded=excluded)
+    if address is not None and _on_hosts(address, hosts):
+        return reply_class, address
+    if _without_redirect(candidate.head, text, excluded) is ReplyClass.DEMAND:
+        return ReplyClass.DEMAND, None
+    return reply_class, None
+
+
+def _without_redirect(head: Head, text: str, excluded: frozenset[str]) -> ReplyClass:
+    """The class a reply has without its redirect: a form demand beside it still counts."""
+    return (
+        _classify(head, dsn=None, text=text, excluded=excluded, redirects=False)
+        or ReplyClass.ANSWERED
+    )
 
 
 def _classify(
-    head: Head, *, dsn: replies.Dsn | None, text: str, excluded: frozenset[str] = frozenset()
+    head: Head,
+    *,
+    dsn: replies.Dsn | None,
+    text: str,
+    excluded: frozenset[str] = frozenset(),
+    redirects: bool = True,
 ) -> ReplyClass | None:
     """The reply's class; a demand or redirect in bulk mail is only an answer.
 
@@ -743,7 +765,9 @@ def _classify(
     """
     bulk = _bulk(head)
     reply = replies.Reply(auto_submitted=head.auto_submitted, bulk=bulk, dsn=dsn, text=text)
-    reply_class = replies.classify(reply, templates=letters.TEMPLATE_SENTENCES, excluded=excluded)
+    reply_class = replies.classify(
+        reply, templates=letters.TEMPLATE_SENTENCES, excluded=excluded, redirects=redirects
+    )
     if reply_class in _WRITES_BACK and bulk:
         return ReplyClass.ANSWERED
     return reply_class

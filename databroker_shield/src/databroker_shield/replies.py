@@ -55,18 +55,24 @@ class Reply:
 
 
 def classify(
-    reply: Reply, *, templates: tuple[str, ...], excluded: frozenset[str] = frozenset()
+    reply: Reply,
+    *,
+    templates: tuple[str, ...],
+    excluded: frozenset[str] = frozenset(),
+    redirects: bool = True,
 ) -> ReplyClass | None:
     """Return the reply's class, or ``None`` for a report that is no hard bounce.
 
     ``templates`` are the sentences of the app's own letters, cut from the text
     before matching. ``excluded`` are lowercased addresses the app already uses
     (the letter's own, the work mailbox, the persons'); naming one redirects nothing.
+    With ``redirects`` off, the class is the one the reply has without its redirect,
+    for an address the app may not write to.
     """
     if reply.dsn is not None:
         return _bounce(reply.dsn)
     sentences = _sentences(reply.text, templates, excluded)
-    redirect = bool(_redirected(sentences))
+    redirect = redirects and bool(_redirected(sentences))
     if header_token(reply.auto_submitted or "") == "auto-replied":
         # An auto-reply confirms nothing, but one that names an address or a form asks
         # for an action.
@@ -436,20 +442,41 @@ _REDIRECTS = _phrases(
 _REDIRECT_VETO = _Veto(
     before=frozenset(
         {
-            *("if", "question", "questions", "concerns", "feedback", "should"),
-            *("wenn", "falls", "frage", "fragen", "rückfragen", "anmerkungen"),
+            *("if", "question", "questions", "concerns", "feedback", "should", "urgent"),
+            *("unsubscribe", "mistake", "error"),
+            *("wenn", "falls", "frage", "fragen", "rückfragen", "anmerkungen", "dringend"),
+            *("dringende", "dringenden", "irrtümlich", "abmelden"),
         }
     ),
     inside=None,
 )
-"""A contact line for questions names an address too, but asks for no request there."""
+"""A contact line for questions, an absence or a footer names an address too, but asks for
+no request there."""
+_REQUEST_WORD = re.compile(
+    r"\b(?:requests?|inquir\w*|enquir\w*|privacy|dsar\w*|data subject|deletion|erasure"
+    r"|opt-out|rights|\w*anfrage\w*|\w*antr[aä]g\w*|anliegen|datenschutz\w*|auskunft\w*"
+    r"|löschung\w*|betroffen\w*)"
+)
+"""The ask must name the request in its own sentence, so "e-mail us at" in a signature or
+"contact my colleague" in an absence notice is no redirect."""
+_UNREAD = re.compile(
+    r"\b(?:not|no longer|nicht|nicht mehr)\s+(?:be\s+)?(?:monitored|checked|in use|read"
+    r"|answered|überwacht|gelesen|genutzt|beantwortet|bearbeitet)\b|\bunmonitored\b"
+)
+"""A mailbox no one reads: then an ask to write elsewhere needs no request word."""
 _REDIRECTABLE = frozenset({ReplyClass.DEMAND, ReplyClass.RECEIPT, ReplyClass.ANSWERED})
 
 
 def _redirected(sentences: _Sentences) -> frozenset[str]:
-    """The addresses in sentences that ask to write there, no veto before the ask."""
+    """The addresses in sentences that ask to write there, no veto before the ask.
+
+    The sentence names the request too, unless the reply says its mailbox is not read.
+    """
+    unread = any(_UNREAD.search(sentence) for sentence in sentences.parts)
     found: set[str] = set()
     for sentence in sentences.parts:
+        if not unread and _REQUEST_WORD.search(sentence) is None:
+            continue
         asks = (
             match
             for pattern in _REDIRECTS

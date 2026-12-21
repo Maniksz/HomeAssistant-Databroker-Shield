@@ -515,7 +515,7 @@ REDIRECTS = (
     " privacy team at privacy@broker.example.org.",
     "Kindly forward your deletion request to compliance@broker.example.org, thank you.",
     "Bitte senden Sie Ihre Anfrage an datenschutz@broker.example.org.",
-    "Bitte wenden Sie sich an datenschutz@broker.example.org.",
+    "Für Datenschutzanfragen wenden Sie sich bitte an datenschutz@broker.example.org.",
     "Anfragen zum Datenschutz richten Sie bitte an datenschutz@broker.example.org.",
     "Ihren Antrag bitte an datenschutz@broker.example.org senden.",
 )
@@ -548,7 +548,7 @@ class RedirectTest(unittest.TestCase):
 
     def test_a_redirect_beats_a_form_demand_and_a_receipt(self) -> None:
         for text in (
-            "We received your request. Please send it to privacy@broker.example.org.",
+            "We received your request. Please send requests to privacy@broker.example.org.",
             "Please use our web form or send your request to privacy@broker.example.org.",
         ):
             with self.subTest(text=text):
@@ -572,10 +572,30 @@ class RedirectTest(unittest.TestCase):
             "Bei Fragen wenden Sie sich bitte an hilfe@broker.example.org.",
             "Falls Sie Rückfragen haben, schreiben Sie an hilfe@broker.example.org.",
             "Our office is reachable at office@broker.example.org.",
+            "I am out of the office. For urgent matters please contact my colleague"
+            " jane@broker.example.org.",
+            "Ich bin nicht im Büro. In dringenden Fällen wenden Sie sich an"
+            " vertretung@broker.example.org.",
+            "This email is confidential. If you received it by mistake, please notify us by"
+            " e-mail at postmaster@broker.example.org and delete it.",
+            "E-mail us at hello@broker.example.org.",
+            "To unsubscribe, write to leave@broker.example.org.",
         ):
             with self.subTest(text=text):
                 self.assertEqual(_classify(text), ANSWERED)
                 self.assertIsNone(_address(text))
+
+    def test_a_mailbox_no_one_reads_makes_any_named_address_a_redirect(self) -> None:
+        text = "This mailbox is no longer monitored. Please write to help@broker.example.org."
+
+        self.assertEqual(_classify(text), REDIRECT)
+        self.assertEqual(_address(text), "help@broker.example.org")
+
+    def test_the_ask_needs_its_request_in_the_same_sentence(self) -> None:
+        text = "We received your request. Please send it to help@broker.example.org."
+
+        self.assertEqual(_classify(text), RECEIPT)
+        self.assertIsNone(_address(text))
 
     def test_an_address_the_app_already_uses_is_no_redirect(self) -> None:
         text = "Please send your request to Privacy@broker.example.org."

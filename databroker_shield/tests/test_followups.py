@@ -486,6 +486,27 @@ class FlowTest(SenderTestCase):
         self.assertEqual(self.learned(), [])
         self.assertEqual(self.followups(), [])
 
+    def test_a_form_demand_beside_an_address_on_another_domain_gets_the_rebuttal(self) -> None:
+        asked_at = LETTERS_SENT + timedelta(days=1)
+        self.reply(
+            asked_at,
+            text="Please use our web form or send your request to privacy@other-company.example.",
+        )
+
+        self.assertEqual(self.cycle(asked_at + timedelta(hours=1)), 1)
+
+        self.assertEqual(self.outcome(), "demand")
+        self.assertEqual(self.followups(), [("rebuttal", "queued")])
+
+    def test_a_demand_after_a_redirect_the_owner_must_check_gets_the_rebuttal(self) -> None:
+        asked_at = LETTERS_SENT + timedelta(days=1)
+        self.reply(asked_at, text="Please send your request to privacy@other-company.example.")
+        self.cycle(asked_at + timedelta(hours=1))
+        self.reply(asked_at + timedelta(hours=2), text="Please use our web form.")
+
+        self.assertEqual(self.cycle(asked_at + timedelta(hours=3)), 1)
+        self.assertEqual(self.outcome(), "demand")
+
     def test_a_redirect_in_bulk_mail_is_only_an_answer(self) -> None:
         asked_at = LETTERS_SENT + timedelta(days=1)
         self.reply(
