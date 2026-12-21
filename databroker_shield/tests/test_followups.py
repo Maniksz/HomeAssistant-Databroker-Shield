@@ -507,6 +507,29 @@ class FlowTest(SenderTestCase):
         self.assertEqual(self.cycle(asked_at + timedelta(hours=3)), 1)
         self.assertEqual(self.outcome(), "demand")
 
+    def test_an_auto_reply_marked_bulk_that_asks_for_a_form_gets_the_rebuttal(self) -> None:
+        asked_at = LETTERS_SENT + timedelta(days=1)
+        self.reply(
+            asked_at,
+            "Auto-Submitted: auto-replied",
+            "Precedence: bulk",
+            text="Your email was not processed. Please use the form to file a request.",
+        )
+
+        self.assertEqual(self.cycle(asked_at + timedelta(hours=1)), 1)
+
+        self.assertEqual(self.outcome(), "demand")
+        self.assertEqual(self.followups(), [("rebuttal", "queued")])
+
+    def test_a_newsletter_marked_bulk_that_asks_for_a_form_is_only_an_answer(self) -> None:
+        asked_at = LETTERS_SENT + timedelta(days=1)
+        self.reply(asked_at, "Precedence: bulk", text="Please use the form to file a request.")
+
+        self.assertEqual(self.cycle(asked_at + timedelta(hours=1)), 0)
+
+        self.assertEqual(self.outcome(), "answered")
+        self.assertEqual(self.followups(), [])
+
     def test_a_redirect_in_bulk_mail_is_only_an_answer(self) -> None:
         asked_at = LETTERS_SENT + timedelta(days=1)
         self.reply(

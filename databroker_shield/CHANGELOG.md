@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.1
+
+Fixed, after checking every stored reply against the rules:
+
+- A contact line such as "If you have questions that are not answered above, contact us at …" was read as a redirect: "not answered" counted as a mailbox no one reads. That exception now needs the mailbox named ("this mailbox is not monitored"), and words such as "questions", "issues" or "information" anywhere before the ask rule a redirect out.
+- An auto-reply marked `Precedence: bulk`, as many auto-responders do, was treated as a newsletter, so a form demand in it got no rebuttal. With `Auto-Submitted` set it now counts as an auto-reply; `List-Unsubscribe` and `Precedence: list` still mark list mail.
+- More replies are recognised: "please complete the form", "requests must be submitted through our form or page" (demand); "your request has been received", "is being reviewed", "will reply", "will be suppressed" (receipt); "we do not retain any consumer data", "no information on individuals" (no data).
+
 ## 0.8.0
 
 Added:

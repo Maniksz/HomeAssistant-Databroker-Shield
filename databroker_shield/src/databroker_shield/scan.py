@@ -778,8 +778,17 @@ _WRITES_BACK = frozenset({ReplyClass.DEMAND, ReplyClass.REDIRECT})
 
 
 def _bulk(head: Head) -> bool:
+    """Newsletter or list mail: ``List-Unsubscribe`` or a bulk ``Precedence``.
+
+    An auto-responder marks its answer ``Precedence: bulk`` too, to keep other
+    responders quiet; with ``Auto-Submitted`` set that is a machine answer to the
+    letter, not a newsletter, unless it is list mail.
+    """
     precedence = (head.precedence or "").strip().lower()
-    return head.list_unsubscribe or precedence in _BULK
+    if head.list_unsubscribe or precedence == "list":
+        return True
+    automatic = replies.header_token(head.auto_submitted or "") not in {"", "no"}
+    return precedence in _BULK and not automatic
 
 
 def _found(

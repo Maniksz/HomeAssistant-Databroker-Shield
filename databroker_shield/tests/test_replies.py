@@ -149,6 +149,9 @@ class PhraseTest(unittest.TestCase):
         ("Daher lehnen wir Ihren Antrag ab.", REFUSED),
         # demand
         ("Please use our web form at https://broker.example.org/privacy", DEMAND),
+        ("To file an opt-out request, please complete the form at the link below.", DEMAND),
+        ("Further requests must be made through our privacy choices page.", DEMAND),
+        ("All opt-out requests must be submitted through the web form above.", DEMAND),
         ("Please fill in our online form.", DEMAND),
         ("Please use our portal.", DEMAND),
         ("Please send a copy of your ID.", DEMAND),
@@ -195,6 +198,13 @@ class PhraseTest(unittest.TestCase):
         ("Ihre Anfrage ist bei uns eingegangen.", RECEIPT),
         ("Wir bestätigen den Eingang Ihres Schreibens.", RECEIPT),
         ("Ihre Daten werden nach Prüfung gelöscht.", RECEIPT),
+        ("We do not retain any consumer data.", NO_DATA),
+        ("The company does not keep or store any information on individuals.", NO_DATA),
+        ("We do not retain any consumer data longer than 90 days.", ANSWERED),
+        ("Your ticket (48213) has been received.", RECEIPT),
+        ("Your message is being reviewed by our compliance staff.", RECEIPT),
+        ("We are away until Monday and will reply to your message when we return.", RECEIPT),
+        ("The details you sent will be suppressed from our mailing lists in due time.", RECEIPT),
         # answered
         ("Please find attached a copy of the data we hold.", ANSWERED),
         ("Anbei erhalten Sie eine Kopie der über Sie gespeicherten Daten.", ANSWERED),
@@ -580,6 +590,9 @@ class RedirectTest(unittest.TestCase):
             " e-mail at postmaster@broker.example.org and delete it.",
             "E-mail us at hello@broker.example.org.",
             "To unsubscribe, write to leave@broker.example.org.",
+            "If you have further questions or issues that are not answered by the text"
+            " above, please contact us at help@broker.example.org.",
+            "Requests for information on how to use our API can be sent to api@broker.example.org.",
         ):
             with self.subTest(text=text):
                 self.assertEqual(_classify(text), ANSWERED)

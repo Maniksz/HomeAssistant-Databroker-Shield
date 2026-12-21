@@ -342,6 +342,9 @@ _FAMILIES = (
         patterns=_phrases(
             rf"\b(?:use|submit|fill in|fill out|complete)\s+{_GAP}{{0,3}}?"
             r"(?:(?:web|online|request|privacy|deletion) ?form|portal)\b",
+            r"\b(?:use|fill in|fill out|complete)\s+(?:the|our|this)\s+form\b",
+            r"\brequests?\s+must\s+be\s+(?:made|submitted|filed|placed)\s+"
+            r"(?:through|via|using|on|at|in)\b",
             r"\bsubmit\s+(?:your|the|a|any)\s+(?:[\w-]+\s+)?requests?\s+"
             r"(?:via|through|using|with|on|at|in)\s+(?:this|our|the|that)\s+(?:[\w-]+\s+)?"
             r"(?:form|portal)\b",
@@ -386,6 +389,11 @@ _FAMILIES = (
             # The auxiliary belongs to the phrase, so "could" is no conditional before it.
             r"\b(?:could|ca|did|do|were|was)(?:\s+not|n['’]t)\s+(?:find|locate|identify)\s+"
             rf"(?:any\s+)?(?:personal\s+)?(?:data|information|records?|accounts?)\s+{_ABOUT_YOU}",
+            # Holding nothing about anyone is no data about the person too; a time limit
+            # after it ("longer than 90 days") is a retention rule, not an answer.
+            r"(?:\bnot|n['’]t)\s+(?:retain|hold|store|keep)(?:\s+or\s+(?:retain|hold|store|keep))?"
+            r"\s+any\s+(?:consumer\s+(?:data|information)|(?:data|information)\s+on\s+"
+            r"(?:individuals|consumers))\b(?![^.!?]*\b(?:longer|beyond|after|unless|except)\b)",
             r"\bkeine\s+(?:personenbezogenen\s+)?(?:daten|informationen)\s+"
             r"(?:zu ihrer person|über sie|zu ihnen|von ihnen)\b",
             rf"\b(?:zu ihrer person|über sie)\s+{_GAP}{{0,3}}?keine\s+(?:personenbezogenen\s+)?"
@@ -411,8 +419,12 @@ _FAMILIES = (
         patterns=_phrases(
             r"\b(?:received|receipt of)\s+(?:\w+\s+)?"
             r"(?:request|email|e-mail|message|letter|inquiry|enquiry)\b",
+            r"\b(?:request|email|e-mail|message|letter|inquiry|enquiry|ticket)\b[^.!?]{0,24}?"
+            r"\b(?:has|have) been (?:received|logged|registered)\b",
+            r"\b(?:is|are) being (?:reviewed|processed|handled)\b",
             rf"\bwill\s+{_GAP}{{0,3}}?"
-            r"(?:process|review|respond|handle|delete|erase|processed|reviewed|deleted|erased)\b",
+            r"(?:process|review|respond|reply|handle|delete|erase|suppress|processed|reviewed"
+            r"|deleted|erased|suppressed)\b",
             rf"\b(?:anfrage|antrag|nachricht|e-mail|schreiben)\w*\s+{_GAP}{{0,3}}?"
             r"(?:erhalten|eingegangen)\b",
             r"\beingang ihre[rs]\b",
@@ -460,10 +472,16 @@ _REQUEST_WORD = re.compile(
 """The ask must name the request in its own sentence, so "e-mail us at" in a signature or
 "contact my colleague" in an absence notice is no redirect."""
 _UNREAD = re.compile(
+    r"\b(?:mailbox|inbox|address|e-?mail account|postfach|adresse)\b[^.!?]{0,40}?"
     r"\b(?:not|no longer|nicht|nicht mehr)\s+(?:be\s+)?(?:monitored|checked|in use|read"
     r"|answered|überwacht|gelesen|genutzt|beantwortet|bearbeitet)\b|\bunmonitored\b"
 )
 """A mailbox no one reads: then an ask to write elsewhere needs no request word."""
+_ASKS_ABOUT = frozenset(
+    {"information", "info", "api", "question", "questions", "issues", "fragen", "rückfragen"}
+)
+"""Anywhere before the ask, these make it an address for questions about something
+("requests for information on our API can be sent to …"), not one for the request."""
 _REDIRECTABLE = frozenset({ReplyClass.DEMAND, ReplyClass.RECEIPT, ReplyClass.ANSWERED})
 
 
@@ -482,6 +500,7 @@ def _redirected(sentences: _Sentences) -> frozenset[str]:
             for pattern in _REDIRECTS
             for match in pattern.finditer(sentence)
             if not _vetoed(_REDIRECT_VETO, sentence, match)
+            and _ASKS_ABOUT.isdisjoint(_WORD.findall(sentence[: match.start()]))
         )
         if next(asks, None) is not None:
             found |= {sentences.addresses[int(n)] for n in _TOKEN_NUMBER.findall(sentence)}

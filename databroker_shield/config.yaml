@@ -1,5 +1,5 @@
 name: Databroker Shield
-version: "0.8.0"
+version: "0.8.1"
 slug: databroker_shield
 description: Finds data brokers that hold your data and sends GDPR and CCPA requests after your approval.
 url: https://github.com/Maniksz/HomeAssistant-Databroker-Shield
