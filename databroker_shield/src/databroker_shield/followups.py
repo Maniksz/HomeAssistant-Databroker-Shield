@@ -8,6 +8,8 @@ failed scan queues nothing, so an IMAP outage never fires reminders blind.
 
 The rules, per letter whose outcome is neither a success nor final:
 
+- A redirect to an address on the broker's own domain gets the letter there
+  once, at once; later mail about the letter goes there too.
 - A demand gets one rebuttal at once. A demand stored here came from a human:
   the scan stores a demand in automated or bulk mail as an answer.
 - A bounce that may pass (``bounced``) gets one resend 24 hours after it came.
@@ -61,10 +63,14 @@ _K = FollowupKind
 _PENDING = frozenset({FollowupState.QUEUED, FollowupState.SENDING})
 _STILL_DUE = {
     _K.REMINDER: frozenset(
-        {_S.WAITING, _S.RECEIPT, _S.ANSWERED, _S.EXTENDED, _S.DEMAND, _S.REBUTTED}
+        {
+            *(_S.WAITING, _S.RECEIPT, _S.ANSWERED, _S.EXTENDED, _S.DEMAND, _S.REBUTTED),
+            *(_S.REDIRECT, _S.REDIRECTED),
+        }
     ),
     _K.REBUTTAL: frozenset({_S.DEMAND}),
     _K.RESEND: frozenset({_S.BOUNCED}),
+    _K.REDIRECT: frozenset({_S.REDIRECT}),
 }
 """Kind -> the outcomes that still ask for it when the sender claims it."""
 _SETTLED_COUNTERS = {_S.REFUSED: Counter.REFUSED, _S.UNDELIVERABLE: Counter.UNDELIVERABLE}
@@ -90,6 +96,8 @@ class OpenLetter:
     """When the first bounce of the original that may pass arrived."""
     demanded_at: datetime | None
     """When the latest demand arrived."""
+    redirect_to: str | None = None
+    """The address on the broker's domain the broker named, which later mail goes to."""
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -128,16 +136,26 @@ def _steps(letter: OpenLetter, at: datetime) -> list[Step]:
     rows = letter.followups
     if standing.state is _S.DEMAND and _K.REBUTTAL not in rows:
         return [Queue(letter_id=letter.id, kind=_K.REBUTTAL)]
+    if standing.state is _S.REDIRECT and letter.redirect_to is not None and _K.REDIRECT not in rows:
+        return [Queue(letter_id=letter.id, kind=_K.REDIRECT)]
     if standing.state is _S.BOUNCED:
         bounced = letter.bounced_at
         if _K.RESEND not in rows and bounced is not None and at >= resend_due(bounced):
             return [Queue(letter_id=letter.id, kind=_K.RESEND)]
         return []
     pending = any(row.state in _PENDING for row in rows.values())
-    due_at = reminder_due(standing.deadline_at, standing.rebutted_at)
+    due_at = reminder_due(standing.deadline_at, _last_sent(standing))
     if _K.REMINDER not in rows and not pending and at >= due_at:
         return [Queue(letter_id=letter.id, kind=_K.REMINDER)]
     return []
+
+
+def _last_sent(standing: Standing) -> datetime | None:
+    """The later of the rebuttal and the redirect: the reminder waits 14 days after it."""
+    return max(
+        (at for at in (standing.rebutted_at, standing.redirected_at) if at is not None),
+        default=None,
+    )
 
 
 def _refused(letter: OpenLetter, at: datetime) -> bool:
@@ -213,7 +231,7 @@ def letter_terms(
 def load_standing(conn: sqlite3.Connection, letter_id: int) -> Standing | None:
     """The letter's stored outcome; None without an outcome row."""
     row = conn.execute(
-        "SELECT state, deadline_at, extended, rebutted_at, reminded_at,"
+        "SELECT state, deadline_at, extended, rebutted_at, redirected_at, reminded_at,"
         f" {_COUNTED}, EXISTS (SELECT 1 FROM followup f WHERE f.letter_id = o.letter_id"
         f" AND f.kind = '{_K.RESEND.value}' AND f.state IN {FOLLOWUP_OUT})"
         " FROM outcome o WHERE letter_id = ?",
@@ -223,12 +241,13 @@ def load_standing(conn: sqlite3.Connection, letter_id: int) -> Standing | None:
 
 
 def _standing(stored: Sequence) -> Standing:
-    state, deadline_at, extended, rebutted_at, reminded_at, *flags, resent = stored
+    state, deadline_at, extended, rebutted_at, redirected_at, reminded_at, *flags, resent = stored
     return Standing(
         state=OutcomeState(state),
         deadline_at=datetime.fromisoformat(deadline_at),
         extended=bool(extended),
         rebutted_at=parse_utc(rebutted_at),
+        redirected_at=parse_utc(redirected_at),
         reminded_at=parse_utc(reminded_at),
         resent=bool(resent),
         counted=frozenset(counter for counter, flag in zip(Counter, flags, strict=True) if flag),
@@ -244,12 +263,13 @@ def save_standing(
     """
     conn.execute(
         "UPDATE outcome SET state = ?, deadline_at = ?, extended = ?, rebutted_at = ?,"
-        f" reminded_at = ?, {_UPDATE_COUNTED} WHERE letter_id = ?",
+        f" redirected_at = ?, reminded_at = ?, {_UPDATE_COUNTED} WHERE letter_id = ?",
         (
             after.state.value,
             utc_iso(after.deadline_at),
             int(after.extended),
             None if after.rebutted_at is None else utc_iso(after.rebutted_at),
+            None if after.redirected_at is None else utc_iso(after.redirected_at),
             None if after.reminded_at is None else utc_iso(after.reminded_at),
             *(int(counter in after.counted) for counter in Counter),
             letter_id,
@@ -407,8 +427,9 @@ def person_paused(conn: sqlite3.Connection, person_id: int) -> bool:
 
 def _open_letters(conn: sqlite3.Connection) -> tuple[list[OpenLetter], dict[int, str]]:
     rows = conn.execute(
-        f"SELECT l.id, l.sender, o.state, o.deadline_at, o.extended, o.rebutted_at,"
-        f" o.reminded_at, {', '.join(f'o.{c.flag}' for c in Counter)},"
+        f"SELECT l.id, l.sender, l.redirect_to, o.state, o.deadline_at, o.extended,"
+        " o.rebutted_at, o.redirected_at, o.reminded_at,"
+        f" {', '.join(f'o.{c.flag}' for c in Counter)},"
         " EXISTS (SELECT 1 FROM followup f WHERE f.letter_id = o.letter_id"
         f" AND f.kind = '{_K.RESEND.value}' AND f.state IN {FOLLOWUP_OUT})"
         " FROM letter l JOIN outcome o ON o.letter_id = l.id"
@@ -440,8 +461,9 @@ def _open_letters(conn: sqlite3.Connection) -> tuple[list[OpenLetter], dict[int,
             followups=rows_by_letter.get(letter_id, {}),
             bounced_at=parse_utc(bounced.get(letter_id)),
             demanded_at=parse_utc(demanded.get(letter_id)),
+            redirect_to=redirect_to,
         )
-        for letter_id, _, *stored in rows
+        for letter_id, _, redirect_to, *stored in rows
     ]
     return found, {letter_id: sender for letter_id, sender, *_ in rows}
 
@@ -473,8 +495,9 @@ def stamp_holds(
     own = {address for (address,) in every}
     own.add(work_mailbox)
     subject = letters.data_subject(person)
+    learned = contacts.learned_addresses(conn)
     for broker_key, law, recipient, text_sha, broker_sha in rows:
-        now = contacts.resolve(records, broker_key, own)
+        now = contacts.resolve(records, broker_key, own, learned=learned)
         if isinstance(now, contacts.NoContact) or now != recipient:
             return False
         if letters.broker_sha(contacts.recipient(records, broker_key, now)) != broker_sha:

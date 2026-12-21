@@ -238,9 +238,13 @@ class SettleTest(unittest.TestCase):
 
     def test_still_due_at_claim_only_while_the_outcome_still_asks_for_it(self) -> None:
         cases = {
-            K.REMINDER: {S.WAITING, S.RECEIPT, S.ANSWERED, S.EXTENDED, S.DEMAND, S.REBUTTED},
+            K.REMINDER: {
+                *(S.WAITING, S.RECEIPT, S.ANSWERED, S.EXTENDED, S.DEMAND, S.REBUTTED),
+                *(S.REDIRECT, S.REDIRECTED),
+            },
             K.REBUTTAL: {S.DEMAND},
             K.RESEND: {S.BOUNCED},
+            K.REDIRECT: {S.REDIRECT},
         }
         for kind, open_states in cases.items():
             for state in OutcomeState:
@@ -411,6 +415,109 @@ class FlowTest(SenderTestCase):
 
         self.assertEqual(self.outcome(), "rebutted")
         self.assertEqual(self.followups(), [("rebuttal", "sent")])
+
+    def redirect_to(self) -> str | None:
+        (address,) = self.conn.execute(
+            "SELECT redirect_to FROM letter WHERE id = ?", (self.letter_id,)
+        ).fetchone()
+        return address
+
+    def learned(self) -> list[tuple]:
+        return self.conn.execute("SELECT broker_key, address FROM broker_address").fetchall()
+
+    def test_a_redirect_on_the_broker_domain_sends_the_letter_there_once(self) -> None:
+        asked_at = LETTERS_SENT + timedelta(days=1)
+        self.reply(asked_at, text="Please send your request to DSAR@01advertising.com.")
+
+        self.assertEqual(self.cycle(asked_at + timedelta(hours=1)), 1)
+        self.assertEqual(self.outcome(), "redirect")
+        self.assertEqual(self.redirect_to(), "dsar@01advertising.com")
+        self.assertEqual(self.learned(), [("ca-1000", "dsar@01advertising.com")])
+        self.send(asked_at + timedelta(hours=2))
+
+        (mail,) = self.mails()
+        self.assertEqual(mail["To"], "dsar@01advertising.com")
+        self.assertEqual(mail["In-Reply-To"], self.original_id)
+        reference = self.conn.execute(
+            "SELECT reference FROM letter WHERE id = ?", (self.letter_id,)
+        ).fetchone()[0]
+        self.assertIn(f"[DBS-{reference}]", mail["Subject"])
+        body = mail.get_content()
+        self.assertIn("As asked in your reply, I am sending my request to this address.", body)
+        self.assertIn("Erika Muster", body)
+        self.assertEqual(self.outcome(), "redirected")
+        self.assertEqual(self.followups(), [("redirect", "sent")])
+
+    def test_the_same_redirect_again_queues_nothing_more(self) -> None:
+        asked_at = LETTERS_SENT + timedelta(days=1)
+        text = "This mailbox is not monitored. Please send your request to dsar@01advertising.com."
+        self.reply(asked_at, "Auto-Submitted: auto-generated", text=text)
+        self.cycle(asked_at + timedelta(hours=1))
+        self.send(asked_at + timedelta(hours=2))
+        self.reply(asked_at + timedelta(hours=3), "Auto-Submitted: auto-replied", text=text)
+
+        self.assertEqual(self.cycle(asked_at + timedelta(hours=4)), 0)
+        self.assertEqual(self.outcome(), "redirected")
+        self.assertEqual(self.followups(), [("redirect", "sent")])
+
+    def test_later_mail_about_the_letter_goes_to_the_named_address(self) -> None:
+        asked_at = LETTERS_SENT + timedelta(days=1)
+        self.reply(asked_at, text="Please send your request to dsar@01advertising.com.")
+        self.cycle(asked_at + timedelta(hours=1))
+        self.send(asked_at + timedelta(hours=2))
+        self.server.messages.clear()
+        # The deadline of 1 February 2027 still counts from the first letter.
+        late = datetime(2027, 2, 2, 10, tzinfo=UTC)
+
+        self.assertEqual(self.cycle(late), 1)
+        self.send(late + timedelta(hours=1))
+
+        self.assertEqual(self.mailed_to(), ["dsar@01advertising.com"])
+        self.assertEqual(self.followups(), [("redirect", "sent"), ("reminder", "sent")])
+
+    def test_a_redirect_to_another_domain_waits_for_the_owner(self) -> None:
+        asked_at = LETTERS_SENT + timedelta(days=1)
+        self.reply(asked_at, text="Please send your request to privacy@other-company.example.")
+
+        self.assertEqual(self.cycle(asked_at + timedelta(hours=1)), 0)
+
+        self.assertEqual(self.outcome(), "redirect")
+        self.assertIsNone(self.redirect_to())
+        self.assertEqual(self.learned(), [])
+        self.assertEqual(self.followups(), [])
+
+    def test_a_redirect_in_bulk_mail_is_only_an_answer(self) -> None:
+        asked_at = LETTERS_SENT + timedelta(days=1)
+        self.reply(
+            asked_at,
+            "List-Unsubscribe: <mailto:leave@01advertising.com>",
+            text="Please send your request to dsar@01advertising.com.",
+        )
+
+        self.assertEqual(self.cycle(asked_at + timedelta(hours=1)), 0)
+
+        self.assertEqual(self.outcome(), "answered")
+        self.assertIsNone(self.redirect_to())
+
+    def test_a_named_address_that_bounces_is_forgotten(self) -> None:
+        asked_at = LETTERS_SENT + timedelta(days=1)
+        self.reply(asked_at, text="Please send your request to dsar@01advertising.com.")
+        self.cycle(asked_at + timedelta(hours=1))
+        self.send(asked_at + timedelta(hours=2))
+        (redirect_id,) = self.conn.execute(
+            "SELECT message_id FROM followup WHERE kind = 'redirect'"
+        ).fetchone()
+        self.bounce(asked_at + timedelta(hours=3), redirect_id, "5.1.1")
+
+        self.cycle(asked_at + timedelta(hours=4))
+
+        self.assertIsNone(self.redirect_to())
+        self.assertEqual(self.learned(), [])
+        self.server.messages.clear()
+        late = datetime(2027, 2, 2, 10, tzinfo=UTC)
+        self.assertEqual(self.cycle(late), 1)
+        self.send(late + timedelta(hours=1))
+        self.assertEqual(self.mailed_to(), [self.addresses["ca-1000"]])
 
     def test_a_demand_only_in_bulk_mail_queues_no_rebuttal(self) -> None:
         self.reply(

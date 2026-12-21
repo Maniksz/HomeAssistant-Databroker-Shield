@@ -1,7 +1,8 @@
 """The address a letter to a broker goes to, chosen from the upstream records.
 
 Pure module: stored upstream records in, one address or why there is none out.
-It follows upstream's correction rules, in this order:
+An address the broker itself named in a reply, on its own website domain,
+comes first; the scan learns it. Then upstream's correction rules, in this order:
 
 1. a ``found`` contact flagged ``preferred`` wins, also when it gives a form
    only and no email;
@@ -22,8 +23,10 @@ that fails gives no contact; the next rule is not tried.
 """
 
 import re
+import sqlite3
 from collections.abc import Collection, Mapping
 from enum import StrEnum
+from types import MappingProxyType
 
 from databroker_shield.domains import InvalidDomain, encode_domain
 from databroker_shield.letters import Recipient
@@ -35,6 +38,7 @@ _LABEL = r"[A-Za-z0-9-]+"
 # RFC 5322's dot-atom local part and a domain of letters, digits and hyphens: no
 # display name, brackets, comma, space, control character, comment or literal.
 _PLAIN_ADDRESS = re.compile(rf"{_ATOM}(?:\.{_ATOM})*@{_LABEL}(?:\.{_LABEL})+")
+_NOTHING_LEARNED: Mapping[str, str] = MappingProxyType({})
 
 
 class NoContact(StrEnum):
@@ -49,21 +53,40 @@ class NoContact(StrEnum):
 
 
 def resolve(
-    records: Mapping[RecordKey, StoredRecord], broker_key: str, own_addresses: Collection[str]
+    records: Mapping[RecordKey, StoredRecord],
+    broker_key: str,
+    own_addresses: Collection[str],
+    *,
+    learned: Mapping[str, str] = _NOTHING_LEARNED,
 ) -> str | NoContact:
-    """Return the address a letter to ``broker_key`` goes to, as upstream gives it.
+    """Return the address a letter to ``broker_key`` goes to.
 
     ``own_addresses`` are the work mailbox and every person's addresses; they
-    compare in any case.
+    compare in any case. ``learned`` maps a broker's main key to the address it
+    named in a reply, on its own website domain (``scan``), by its own or its main
+    key; while upstream still
+    lists the broker, that address wins, unless it is unusable or one's own.
     """
     candidate = _candidate(records, broker_key)
     if candidate is None:
         return NoContact.NO_ADDRESS
+    named = learned.get(broker_key) or learned.get(_main_key(records, broker_key))
+    if named is not None and _plain_address(named) and not _own(named, own_addresses):
+        return named
     if not _plain_address(candidate):
         return NoContact.UNUSABLE
-    if candidate.lower() in {address.lower() for address in own_addresses}:
+    if _own(candidate, own_addresses):
         return NoContact.OWN_ADDRESS
     return candidate
+
+
+def _own(address: str, own_addresses: Collection[str]) -> bool:
+    return address.lower() in {own.lower() for own in own_addresses}
+
+
+def learned_addresses(conn: sqlite3.Connection) -> Mapping[str, str]:
+    """Broker key -> the address the broker named for requests, as the scan learned it."""
+    return dict(conn.execute("SELECT broker_key, address FROM broker_address"))
 
 
 def recipient(

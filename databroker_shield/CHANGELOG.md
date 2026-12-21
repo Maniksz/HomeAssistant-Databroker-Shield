@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.0
+
+Added:
+
+- **A broker that names another address gets the letter there.** Replies such as "Please send your request to privacy@…", "This mailbox is not monitored; please direct requests to …" or "Bitte wenden Sie sich an datenschutz@…" are a new class, redirect, also in automatic answers. When the reply names exactly one new address and it lies on the broker's own website domain, the app sends the letter there once, in the same thread and with the same reference, and later follow-ups go there too; the deadline still counts from the first letter. The broker keeps the address for later letters, for every person, until a hard bounce forgets it; an upstream sync never overwrites it. Another domain or several addresses send nothing: the letter shows `Adresse selbst prüfen`. New outcomes `andere Adresse genannt` and `an genannte Adresse gesendet`.
+
+Changed:
+
+- The database moves to schema version 9 (follow-up, reply and outcome tables rebuilt for the new values; every row is kept).
+- A request approved but not yet sent, and a next round, wait for the owner's approval once when its broker's address changes because the broker named a new one.
+
 ## 0.7.7
 
 Changed:

@@ -136,6 +136,12 @@ _REBUTTAL_CCPA_SENTENCES = (
 )
 _COMPLETE = "Please complete the request and send your answer to the address this email comes from."
 
+_REDIRECT_SENTENCES = (
+    "As asked in your reply, I am sending my request to this address.",
+    "The time limit to answer runs from my first request, which reached you under the same"
+    " reference.",
+)
+
 TEMPLATE_SENTENCES = (
     *_OPENING_SENTENCES,
     _ADDRESSES_SENTENCE,
@@ -150,6 +156,7 @@ TEMPLATE_SENTENCES = (
     *_REBUTTAL_GDPR_SENTENCES,
     *_REBUTTAL_CCPA_SENTENCES,
     _COMPLETE,
+    *_REDIRECT_SENTENCES,
 )
 """The app's own sentences in a mail to a broker, without placeholders, as sent.
 
@@ -289,8 +296,35 @@ def new_message_id(work_address: str, randbytes: RandomBytes = secrets.token_byt
 
 def letter_message(letter: Letter) -> EmailMessage:
     """The letter as a plain-text UTF-8 mail from the work address to the broker."""
+    return _message(
+        sender=letter.work_address,
+        recipient=letter.recipient.address,
+        subject=_letter_subject(letter),
+        message_id=letter.message_id,
+        body=_letter_body(letter),
+    )
+
+
+def redirect_message(letter: Letter, *, message_id: str) -> EmailMessage:
+    """``letter`` again, to the address the broker named, saying why and that the time runs.
+
+    ``letter.recipient.address`` is the named address; the reference stays, so the
+    broker finds the first letter, from which the time limit still runs.
+    """
+    redirect = _message(
+        sender=letter.work_address,
+        recipient=letter.recipient.address,
+        subject=_letter_subject(letter),
+        message_id=message_id,
+        body=f"{' '.join(_REDIRECT_SENTENCES)}\n\n{_letter_body(letter)}",
+    )
+    _thread(redirect, letter.message_id)
+    return redirect
+
+
+def _letter_body(letter: Letter) -> str:
     previous = letter.previous
-    body = _body(
+    return _body(
         letter.person,
         letter.laws,
         broker=_broker_name(letter.recipient),
@@ -298,13 +332,6 @@ def letter_message(letter: Letter) -> EmailMessage:
         previous=None
         if previous is None
         else _PREVIOUS.format(sent_on=previous.sent_on.isoformat(), reference=previous.reference),
-    )
-    return _message(
-        sender=letter.work_address,
-        recipient=letter.recipient.address,
-        subject=_letter_subject(letter),
-        message_id=letter.message_id,
-        body=body,
     )
 
 

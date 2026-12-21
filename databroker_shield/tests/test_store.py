@@ -103,7 +103,7 @@ class StoreTestCase(unittest.TestCase):
 
 class SchemaTest(StoreTestCase):
     def test_fresh_database_has_version_eight_and_foreign_keys(self) -> None:
-        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone(), (8,))
+        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone(), (9,))
         self.assertEqual(self.conn.execute("PRAGMA foreign_keys").fetchone(), (1,))
         self.assertEqual(self.conn.execute("PRAGMA journal_mode").fetchone(), ("wal",))
 
@@ -113,7 +113,7 @@ class SchemaTest(StoreTestCase):
         self.assertEqual(self.conn.execute("PRAGMA temp_store").fetchone(), (2,))
 
     def test_database_from_newer_code_is_refused_and_untouched(self) -> None:
-        self.conn.execute("PRAGMA user_version = 9")
+        self.conn.execute("PRAGMA user_version = 10")
         self.conn.close()
         before = self.path.read_bytes()
 
@@ -127,7 +127,7 @@ class SchemaTest(StoreTestCase):
         self.conn.close()
 
         with closing(store.connect(self.path)) as reopened:
-            self.assertEqual(reopened.execute("PRAGMA user_version").fetchone(), (8,))
+            self.assertEqual(reopened.execute("PRAGMA user_version").fetchone(), (9,))
             self.assertEqual(reopened.execute("SELECT count(*) FROM sync_run").fetchone(), (1,))
 
 
@@ -161,7 +161,7 @@ class UpgradeTest(unittest.TestCase):
 
     def test_slice_one_database_is_migrated_and_keeps_its_rows(self) -> None:
         with closing(store.connect(self.path)) as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (8,))
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (9,))
             self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
             rows = {
                 table: conn.execute(f"SELECT * FROM {table}").fetchall() for table in TABLES[:5]
@@ -214,7 +214,7 @@ class UpgradeFromTwoTest(unittest.TestCase):
                 }
 
             with closing(store.connect(path)) as conn:
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (8,))
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (9,))
                 after = {
                     table: conn.execute(f"SELECT * FROM {table}").fetchall() for table in TABLES[:6]
                 }
@@ -237,7 +237,7 @@ class UpgradeFromThreeTest(unittest.TestCase):
 
     def test_person_keeps_its_row_and_has_no_owner(self) -> None:
         with closing(store.connect(self.path)) as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (8,))
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (9,))
             self.assertEqual(
                 conn.execute(
                     "SELECT id, display_name, created_at, owner_user_id FROM person"
@@ -278,7 +278,7 @@ class UpgradeFromFourTest(unittest.TestCase):
                 }
 
             with closing(store.connect(path)) as conn:
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (8,))
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (9,))
                 after = {
                     table: conn.execute(f"SELECT * FROM {table}").fetchall()
                     for table in ("person", "identity", "person_region")
@@ -1089,14 +1089,19 @@ class UpgradeFromSevenTest(unittest.TestCase):
         return self.conn.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
 
     def test_every_row_survives_and_references_stay_intact(self) -> None:
-        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone(), (8,))
+        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone(), (9,))
         self.assertEqual(self.conn.execute("PRAGMA foreign_key_check").fetchall(), [])
         self.assertEqual(
             {state for (state,) in self.conn.execute("SELECT state FROM letter")}, set(LetterState)
         )
         for table in self.KEPT:
             with self.subTest(table):
-                self.assertEqual(self.rows(table), self.before[table])
+                after = self.rows(table)
+                if table == "letter":
+                    # Migration 9 adds redirect_to, empty for every letter.
+                    self.assertEqual({row[-1] for row in after}, {None})
+                    after = [row[:-1] for row in after]
+                self.assertEqual(after, self.before[table])
 
     def test_people_continue_and_no_request_counts_as_continued_or_notified(self) -> None:
         person = self.rows("person")
@@ -1124,6 +1129,93 @@ class UpgradeFromSevenTest(unittest.TestCase):
                 self.conn.execute(statement)
         self.conn.execute("UPDATE person SET continue_approval = 0 WHERE id = 2")
         self.conn.execute("UPDATE request SET continued = 1 WHERE id = 5")
+
+
+class UpgradeFromEightTest(unittest.TestCase):
+    """A database written by Slice 6b (schema version 8) learns redirects, keeping every reply."""
+
+    ROWS = """
+        INSERT INTO followup VALUES (1, 1, 'rebuttal', 'sent', '<f1@example.org>',
+            '2026-12-11T09:00:00+00:00', '2026-12-11T09:01:00+00:00');
+        INSERT INTO followup VALUES (2, 1, 'reminder', 'queued', '<f2@example.org>',
+            '2026-12-12T09:00:00+00:00', NULL);
+        INSERT INTO reply VALUES (printf('%064d', 1), 1, NULL, 'demand', 'main',
+            '2026-12-10T18:00:00+00:00');
+        INSERT INTO reply VALUES (printf('%064d', 2), 1, 1, 'answered', 'junk',
+            '2026-12-11T18:00:00+00:00');
+        INSERT INTO outcome VALUES (1, 'rebutted', '2027-01-10T09:01:00+00:00', 0,
+            '2026-12-11T09:01:00+00:00', NULL, 1, 0, 0, 0, 0);
+        INSERT INTO metric_total VALUES ('answered', 1);
+    """
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "slice6b.sqlite3"
+        with closing(sqlite3.connect(path, autocommit=True)) as v8:
+            v8.execute("PRAGMA foreign_keys = ON")
+            v8.executescript("".join(store._MIGRATIONS[:7]))
+            v8.executescript(UpgradeFromSevenTest.ROWS)
+            v8.executescript(store._MIGRATIONS[7])
+            v8.execute("PRAGMA user_version = 8")
+            v8.executescript(self.ROWS)
+            self.before = {
+                table: v8.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
+                for table in ("followup", "reply", "outcome", "letter", "metric_total")
+            }
+        self.conn = store.connect(path)
+        self.addCleanup(self.conn.close)
+
+    def rows(self, table: str) -> list[tuple]:
+        return self.conn.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
+
+    def test_every_reply_follow_up_and_outcome_survives(self) -> None:
+        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone(), (9,))
+        self.assertEqual(self.conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+        self.assertEqual(self.rows("followup"), self.before["followup"])
+        self.assertEqual(self.rows("reply"), self.before["reply"])
+        self.assertEqual(self.rows("metric_total"), self.before["metric_total"])
+        (outcome,) = self.rows("outcome")
+        # redirected_at comes in after rebutted_at, empty.
+        self.assertEqual(outcome[:5] + outcome[6:], self.before["outcome"][0])
+        self.assertIsNone(outcome[5])
+        self.assertEqual([row[:-1] for row in self.rows("letter")], self.before["letter"])
+        self.assertEqual({row[-1] for row in self.rows("letter")}, {None})
+        self.assertEqual(self.rows("broker_address"), [])
+
+    def test_a_reply_still_goes_with_its_follow_up(self) -> None:
+        """The rebuilt reply references the renamed followup, not the dropped one."""
+        self.conn.execute("DELETE FROM followup WHERE id = 1")
+
+        self.assertEqual([row[2] for row in self.rows("reply")], [None])
+
+    def test_a_redirect_can_be_stored(self) -> None:
+        self.conn.execute(
+            "INSERT INTO followup VALUES (3, 1, 'redirect', 'queued', '<f3@example.org>',"
+            " '2026-12-13T09:00:00+00:00', NULL)"
+        )
+        self.conn.execute(
+            "INSERT INTO reply VALUES (printf('%064d', 3), 1, NULL, 'redirect', 'main',"
+            " '2026-12-13T08:00:00+00:00')"
+        )
+        self.conn.execute(
+            "UPDATE outcome SET state = 'redirected', redirected_at = '2026-12-13T09:01:00+00:00'"
+        )
+        self.conn.execute("UPDATE letter SET redirect_to = 'dsar@a.example.org' WHERE id = 1")
+        self.conn.execute(
+            "INSERT INTO broker_address VALUES ('ca-1000', 'dsar@a.example.org',"
+            " '2026-12-13T09:00:00+00:00')"
+        )
+        for statement in (
+            "UPDATE followup SET kind = 'forward' WHERE id = 3",
+            "UPDATE reply SET class = 'forward'",
+            "UPDATE outcome SET state = 'forwarded'",
+        ):
+            with (
+                self.subTest(statement),
+                self.assertRaisesRegex(sqlite3.IntegrityError, "^CHECK constraint failed"),
+            ):
+                self.conn.execute(statement)
 
 
 class UpgradeFromFiveTest(unittest.TestCase):
@@ -1169,7 +1261,7 @@ class UpgradeFromFiveTest(unittest.TestCase):
 
     def test_rows_survive_and_each_person_gets_a_distinct_key(self) -> None:
         with closing(store.connect(self.path)) as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (8,))
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (9,))
             after = {table: conn.execute(query).fetchall() for table, query in self.QUERIES}
             keys = [row[-2] for row in after["person"]]
             after["person"] = [row[:-2] for row in after["person"]]
@@ -1266,7 +1358,7 @@ class UpgradeFromSixTest(unittest.TestCase):
     def test_every_draft_survives_as_a_derived_draft(self) -> None:
         conn = self.upgraded()
 
-        self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (8,))
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone(), (9,))
         self.assertEqual(
             conn.execute("SELECT * FROM request ORDER BY id").fetchall(),
             [

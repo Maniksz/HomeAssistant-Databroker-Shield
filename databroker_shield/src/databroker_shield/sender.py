@@ -99,7 +99,8 @@ _PAUSES: Mapping[type, tuple[PauseReason, timedelta]] = {
 }
 _BUSY = (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
 _OLDEST_FOLLOWUP = (
-    "SELECT f.id, f.kind, f.message_id, l.id, l.person_id, l.broker_key, l.recipient, l.laws,"
+    "SELECT f.id, f.kind, f.message_id, l.id, l.person_id, l.broker_key,"
+    " coalesce(l.redirect_to, l.recipient), l.laws,"
     " l.reference, l.message_id, l.state"
     " FROM followup f JOIN letter l ON l.id = f.letter_id WHERE f.state = 'queued'"
     " ORDER BY f.created_at, f.id LIMIT 1"
@@ -108,6 +109,7 @@ _MESSAGES = {
     FollowupKind.REMINDER: letters.reminder_message,
     FollowupKind.REBUTTAL: letters.rebuttal_message,
     FollowupKind.RESEND: letters.resend_message,
+    FollowupKind.REDIRECT: letters.redirect_message,
 }
 _OLDEST_APPROVAL = (
     "SELECT person_id, broker_key FROM request WHERE status = 'approved' AND letter_id IS NULL"

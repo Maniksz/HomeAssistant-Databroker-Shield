@@ -639,6 +639,7 @@ def _letter_outcomes(
     )
     rows = conn.execute(
         "SELECT l.broker_key, l.state, o.state, o.deadline_at, o.rebutted_at, o.reminded_at,"
+        " l.redirect_to, o.redirected_at,"
         " (SELECT min(r.received_at) FROM reply r WHERE r.letter_id = l.id"
         f"  AND {followups.ORIGINAL_BOUNCE}),"
         f" EXISTS ({refused}'{FollowupKind.REBUTTAL.value}'),"
@@ -658,6 +659,8 @@ def _letter_outcomes(
             bounced_at=parse_utc(bounced_at),
             rebuttal_refused=bool(rebuttal_refused),
             reminder_refused_at=parse_utc(reminder_refused_at),
+            redirect_to=redirect_to,
+            redirected_at=parse_utc(redirected_at),
         )
         for (
             broker_key,
@@ -666,6 +669,8 @@ def _letter_outcomes(
             deadline_at,
             rebutted_at,
             reminded_at,
+            redirect_to,
+            redirected_at,
             bounced_at,
             rebuttal_refused,
             reminder_refused_at,

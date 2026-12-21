@@ -2,12 +2,20 @@
 
 import unittest
 
-from databroker_shield.replies import Dsn, Reply, ReplyClass, classify, header_token
+from databroker_shield.replies import (
+    Dsn,
+    Reply,
+    ReplyClass,
+    classify,
+    header_token,
+    redirect_address,
+)
 
 RECEIPT = ReplyClass.RECEIPT
 DELETED = ReplyClass.DELETED
 NO_DATA = ReplyClass.NO_DATA
 DEMAND = ReplyClass.DEMAND
+REDIRECT = ReplyClass.REDIRECT
 EXTENSION = ReplyClass.EXTENSION
 REFUSED = ReplyClass.REFUSED
 BOUNCE_GONE = ReplyClass.BOUNCE_GONE
@@ -23,9 +31,17 @@ def _classify(
     auto_submitted: str | None = None,
     dsn: Dsn | None = None,
     templates: tuple[str, ...] = (),
+    excluded: frozenset[str] = frozenset(),
 ) -> ReplyClass | None:
     reply = Reply(auto_submitted=auto_submitted, bulk=False, dsn=dsn, text=text)
-    return classify(reply, templates=templates)
+    return classify(reply, templates=templates, excluded=excluded)
+
+
+def _address(
+    text: str, *, excluded: frozenset[str] = frozenset(), auto_submitted: str | None = None
+) -> str | None:
+    reply = Reply(auto_submitted=auto_submitted, bulk=False, dsn=None, text=text)
+    return redirect_address(reply, templates=(), excluded=excluded)
 
 
 class ReplyShapeTest(unittest.TestCase):
@@ -37,6 +53,7 @@ class ReplyShapeTest(unittest.TestCase):
                 "deleted",
                 "no_data",
                 "demand",
+                "redirect",
                 "extension",
                 "refused",
                 "bounce_gone",
@@ -489,6 +506,116 @@ class HtmlTest(unittest.TestCase):
         text = f"Privacy Team <privacy@broker.example.org>\n{DELETION} See <https://broker.example.org>."
 
         self.assertEqual(_classify(text), DELETED)
+
+
+REDIRECTS = (
+    "Please send your request to privacy@broker.example.org.",
+    "Privacy requests must be submitted to DSAR@Broker.example.org.",
+    "This mailbox is no longer monitored. Please direct all data subject requests to our"
+    " privacy team at privacy@broker.example.org.",
+    "Kindly forward your deletion request to compliance@broker.example.org, thank you.",
+    "Bitte senden Sie Ihre Anfrage an datenschutz@broker.example.org.",
+    "Bitte wenden Sie sich an datenschutz@broker.example.org.",
+    "Anfragen zum Datenschutz richten Sie bitte an datenschutz@broker.example.org.",
+    "Ihren Antrag bitte an datenschutz@broker.example.org senden.",
+)
+"""Invented paraphrases of replies that name another address for the request."""
+
+
+class RedirectTest(unittest.TestCase):
+    """A reply that names another address for the request, and that address."""
+
+    def test_each_phrase_names_its_address(self) -> None:
+        for text in REDIRECTS:
+            with self.subTest(text=text):
+                self.assertEqual(_classify(text), REDIRECT)
+                address = _address(text)
+                self.assertIsNotNone(address)
+                assert address is not None
+                self.assertEqual(address, address.lower())
+                self.assertTrue(address.endswith("@broker.example.org"), address)
+
+    def test_an_automatic_reply_can_redirect(self) -> None:
+        text = (
+            "This inbox is not monitored. Please send your request to privacy@broker.example.org."
+        )
+        for header in ("auto-replied", "auto-generated"):
+            with self.subTest(header=header):
+                self.assertEqual(_classify(text, auto_submitted=header), REDIRECT)
+                self.assertEqual(
+                    _address(text, auto_submitted=header), "privacy@broker.example.org"
+                )
+
+    def test_a_redirect_beats_a_form_demand_and_a_receipt(self) -> None:
+        for text in (
+            "We received your request. Please send it to privacy@broker.example.org.",
+            "Please use our web form or send your request to privacy@broker.example.org.",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(_classify(text), REDIRECT)
+
+    def test_a_deletion_refusal_or_no_data_wins_over_an_address(self) -> None:
+        tail = " Please send any further requests to privacy@broker.example.org."
+        for text, expected in (
+            (DELETION, DELETED),
+            ("We do not hold any personal data about you.", NO_DATA),
+            ("We are unable to comply with your request.", REFUSED),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(_classify(text + tail), expected)
+
+    def test_a_contact_line_for_questions_is_no_redirect(self) -> None:
+        for text in (
+            "If you have any questions, please contact us at help@broker.example.org.",
+            "Should you have questions, send them to help@broker.example.org.",
+            "Don't hesitate to send us a note at help@broker.example.org.",
+            "Bei Fragen wenden Sie sich bitte an hilfe@broker.example.org.",
+            "Falls Sie Rückfragen haben, schreiben Sie an hilfe@broker.example.org.",
+            "Our office is reachable at office@broker.example.org.",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(_classify(text), ANSWERED)
+                self.assertIsNone(_address(text))
+
+    def test_an_address_the_app_already_uses_is_no_redirect(self) -> None:
+        text = "Please send your request to Privacy@broker.example.org."
+        excluded = frozenset({"privacy@broker.example.org"})
+
+        self.assertEqual(_classify(text, excluded=excluded), ANSWERED)
+        self.assertIsNone(_address(text, excluded=excluded))
+
+    def test_two_addresses_redirect_without_an_address(self) -> None:
+        text = "Please send your request to a@broker.example.org or b@broker.example.org."
+
+        self.assertEqual(_classify(text), REDIRECT)
+        self.assertIsNone(_address(text))
+
+    def test_the_same_address_twice_is_one(self) -> None:
+        text = (
+            "Please send your request to privacy@broker.example.org."
+            " Again: requests must be sent to PRIVACY@broker.example.org."
+        )
+
+        self.assertEqual(_address(text), "privacy@broker.example.org")
+
+    def test_a_quoted_or_html_address_is_read_only_outside_the_quote(self) -> None:
+        quoted = (
+            "Thanks, noted.\n\nOn Mon, 14 Dec 2026 at 10:00, Work <work@example.org> wrote:\n"
+            "> Please send your request to privacy@broker.example.org."
+        )
+        html = (
+            '<p>Please send your request to <a href="mailto:dsar@broker.example.org">'
+            "dsar@broker.example.org</a>.</p>"
+        )
+
+        self.assertEqual(_classify(quoted), ANSWERED)
+        self.assertIsNone(_address(quoted))
+        self.assertEqual(_classify(html), REDIRECT)
+        self.assertEqual(_address(html), "dsar@broker.example.org")
+
+    def test_an_address_in_a_reply_without_a_redirect_is_none(self) -> None:
+        self.assertIsNone(_address(f"{DELETION} privacy@broker.example.org"))
+        self.assertIsNone(_address("Please send your request to us."))
 
 
 if __name__ == "__main__":

@@ -1732,6 +1732,16 @@ OUTCOME_WORDS = {
     OutcomeState.EXTENDED: ("verlängert", "neutral", "Erinnerung am 17.12.2026"),
     OutcomeState.DEMAND: ("Formular/Ausweis verlangt", "warn", "Einspruch geht raus"),
     OutcomeState.REBUTTED: ("Einspruch gesendet", "warn", "Erinnerung am 17.12.2026"),
+    OutcomeState.REDIRECT: (
+        "andere Adresse genannt",
+        "warn",
+        "Brief geht an die genannte Adresse",
+    ),
+    OutcomeState.REDIRECTED: (
+        "an genannte Adresse gesendet",
+        "neutral",
+        "Erinnerung am 17.12.2026",
+    ),
     OutcomeState.REMINDED: ("erinnert", "warn", "ohne Ergebnis am 17.12.2026"),
     OutcomeState.BOUNCED: ("unzustellbar, Neuversand folgt", "warn", "Neuversand am 17.12.2026"),
     OutcomeState.DELETED: ("gelöscht", "ok", "keine weiteren Schritte"),
@@ -1872,6 +1882,31 @@ class OutcomesTest(unittest.TestCase):
         self.assertNotIn("kam vielleicht an", acme.text)
         self.assertEqual(badge_of(parsed, beta), ("kam vielleicht an", "badge warn"))
         self.assertNotIn("wartet", beta.text)
+
+    def test_a_redirect_says_where_the_letter_goes_or_asks_the_owner(self) -> None:
+        on_domain = sent(
+            broker="Named", state=OutcomeState.REDIRECT, redirect_to="dsar@broker.example.org"
+        )
+        foreign = sent(broker="Foreign", state=OutcomeState.REDIRECT)
+        parsed = Parsed(person_page(outcomes=(on_domain, foreign)))
+
+        other, named = outcome_rows(parsed)  # by deadline, then broker name
+        self.assertEqual(badge_of(parsed, named), ("andere Adresse genannt", "badge warn"))
+        self.assertTrue(named.text.endswith("Brief geht an die genannte Adresse"), named.text)
+        self.assertTrue(
+            other.text.endswith("Adresse selbst prüfen: nicht die Domain des Brokers"), other.text
+        )
+
+    def test_the_reminder_waits_14_days_after_the_redirect(self) -> None:
+        letter = sent(
+            state=OutcomeState.REDIRECTED,
+            deadline_at=datetime(2027, 1, 15, 9, tzinfo=UTC),
+            redirect_to="dsar@broker.example.org",
+            redirected_at=datetime(2027, 1, 12, 9, tzinfo=UTC),
+        )
+        (row,) = outcome_rows(Parsed(person_page(outcomes=(letter,))))
+
+        self.assertTrue(row.text.endswith("Erinnerung am 26.01.2027"), row.text)
 
     def test_a_plain_waiting_letter_shows_no_badge_beside_its_group(self) -> None:
         """The fold already says "Wartet"; a badge there would repeat it on every row."""

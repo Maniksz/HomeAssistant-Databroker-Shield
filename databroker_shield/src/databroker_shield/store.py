@@ -385,11 +385,96 @@ _MIGRATIONS = (
         value INTEGER NOT NULL CHECK (value >= 0)
     ) STRICT;
     """,
+    # A broker that names another address for requests. followup, reply and outcome are
+    # rebuilt for their CHECK lists. The new reply references the new followup, so
+    # dropping the old followup cascades into no reply; renaming followup_v2 rewrites
+    # that reference. letter only gains a column, so request stays untouched.
+    """
+    CREATE TABLE followup_v2 (
+        id INTEGER PRIMARY KEY,
+        letter_id INTEGER NOT NULL REFERENCES letter (id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK (kind IN ('reminder', 'rebuttal', 'resend', 'redirect')),
+        state TEXT NOT NULL
+            CHECK (state IN ('queued', 'sending', 'sent', 'unknown', 'refused')),
+        message_id TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL,
+        sent_at TEXT,
+        CHECK ((state = 'sent') = (sent_at IS NOT NULL)),
+        -- Each kind goes out at most once per letter.
+        UNIQUE (letter_id, kind),
+        -- The target of reply's composite key: a reply names only its own letter's follow-up.
+        UNIQUE (id, letter_id)
+    ) STRICT;
+    INSERT INTO followup_v2 SELECT id, letter_id, kind, state, message_id, created_at, sent_at
+        FROM followup;
+
+    CREATE TABLE reply_v2 (
+        id_sha TEXT NOT NULL PRIMARY KEY
+            CHECK (length(id_sha) = 64 AND id_sha NOT GLOB '*[^0-9a-f]*'),
+        letter_id INTEGER NOT NULL REFERENCES letter (id) ON DELETE CASCADE,
+        followup_id INTEGER,
+        class TEXT NOT NULL CHECK (class IN ('receipt', 'deleted', 'no_data', 'demand',
+            'redirect', 'extension', 'refused', 'bounce_gone', 'bounce_other', 'answered')),
+        folder_role TEXT NOT NULL CHECK (folder_role IN ('main', 'junk')),
+        received_at TEXT NOT NULL,
+        FOREIGN KEY (followup_id, letter_id)
+            REFERENCES followup_v2 (id, letter_id) ON DELETE CASCADE
+    ) STRICT;
+    INSERT INTO reply_v2 SELECT id_sha, letter_id, followup_id, class, folder_role, received_at
+        FROM reply;
+
+    CREATE TABLE outcome_v2 (
+        letter_id INTEGER NOT NULL PRIMARY KEY REFERENCES letter (id) ON DELETE CASCADE,
+        state TEXT NOT NULL CHECK (state IN ('waiting', 'receipt', 'answered', 'extended',
+            'demand', 'rebutted', 'redirect', 'redirected', 'reminded', 'bounced', 'deleted',
+            'no_data', 'refused', 'no_result', 'undeliverable', 'closed')),
+        deadline_at TEXT NOT NULL,
+        extended INTEGER NOT NULL DEFAULT 0 CHECK (extended IN (0, 1)),
+        rebutted_at TEXT,
+        redirected_at TEXT,
+        reminded_at TEXT,
+        counted_answered INTEGER NOT NULL DEFAULT 0 CHECK (counted_answered IN (0, 1)),
+        counted_deleted INTEGER NOT NULL DEFAULT 0 CHECK (counted_deleted IN (0, 1)),
+        counted_no_data INTEGER NOT NULL DEFAULT 0 CHECK (counted_no_data IN (0, 1)),
+        counted_refused INTEGER NOT NULL DEFAULT 0 CHECK (counted_refused IN (0, 1)),
+        counted_undeliverable INTEGER NOT NULL DEFAULT 0
+            CHECK (counted_undeliverable IN (0, 1))
+    ) STRICT;
+    INSERT INTO outcome_v2 (letter_id, state, deadline_at, extended, rebutted_at, reminded_at,
+            counted_answered, counted_deleted, counted_no_data, counted_refused,
+            counted_undeliverable)
+        SELECT letter_id, state, deadline_at, extended, rebutted_at, reminded_at,
+            counted_answered, counted_deleted, counted_no_data, counted_refused,
+            counted_undeliverable
+        FROM outcome;
+
+    DROP TABLE reply;
+    DROP TABLE followup;
+    DROP TABLE outcome;
+    ALTER TABLE followup_v2 RENAME TO followup;
+    ALTER TABLE reply_v2 RENAME TO reply;
+    ALTER TABLE outcome_v2 RENAME TO outcome;
+    CREATE INDEX followup_queued ON followup (created_at) WHERE state = 'queued';
+    CREATE UNIQUE INDEX followup_one_sending ON followup (state) WHERE state = 'sending';
+    CREATE INDEX reply_letter ON reply (letter_id);
+
+    -- The address the broker named for this letter, when it lies on the broker's website
+    -- domain; later mail about the letter goes there. No other mail text is stored.
+    ALTER TABLE letter ADD COLUMN redirect_to TEXT;
+
+    -- The address a broker named for requests, learned from a reply; later letters to the
+    -- broker go there. Its own table, so an upstream sync never overwrites it.
+    CREATE TABLE broker_address (
+        broker_key TEXT NOT NULL PRIMARY KEY,
+        address TEXT NOT NULL,
+        learned_at TEXT NOT NULL
+    ) STRICT;
+    """,
 )
 
 # Tables a migration rebuilds, by the version it raises the schema to. Each must
 # come out of it with as many rows as it went in with.
-_REBUILT_TABLES = {7: ("request",)}
+_REBUILT_TABLES = {7: ("request",), 9: ("followup", "reply", "outcome")}
 
 _RECORD_WRITES = {
     ChangeType.ADDED: "INSERT INTO upstream_record"

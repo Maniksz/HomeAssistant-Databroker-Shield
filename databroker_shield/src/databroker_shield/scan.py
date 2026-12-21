@@ -75,7 +75,8 @@ from databroker_shield.requests import (
 from databroker_shield.settings import MailboxSettings
 from databroker_shield.store import load_current, transaction, utc_iso
 from databroker_shield.sync import EntryRole, StoredRecord, classify_entries
-from databroker_shield.upstream import RecordKey
+from databroker_shield.domains import website_hosts
+from databroker_shield.upstream import RecordKey, RecordKind
 
 BATCH_SIZE = 500
 NO_BROKERS = "no brokers known yet; run sync first"
@@ -156,6 +157,11 @@ class _Book:
     """The searchable values of ``by_reference``."""
     since: datetime | None
     """The creation of the oldest letter searched for; ``None`` searches nothing."""
+    own_addresses: Mapping[int, frozenset[str]] = dataclasses.field(default_factory=dict)
+    """Open letter -> lowercased addresses naming which redirects nothing: the letter's
+    own, the work mailbox's, every person's."""
+    hosts: Mapping[int, frozenset[str]] = dataclasses.field(default_factory=dict)
+    """Open letter -> its broker's website hosts, the domains a redirect may go to."""
 
     def sender_letter(self, found: Iterable[Match], received: datetime) -> int | Ambiguous | None:
         """The letter a mail from these brokers belongs to by sender alone (R5), if any.
@@ -226,6 +232,8 @@ class _Found:
     reply_class: ReplyClass
     received: datetime
     role: FolderRole
+    redirect_to: str | None = None
+    """For a redirect: the one address named, when it lies on the broker's website domain."""
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -255,7 +263,7 @@ def run(
         index=build_index(records),
         first_letters=_first_letters(conn),
         mailbox_address=settings.address,
-        book=_book(conn, settings.address),
+        book=_book(conn, settings.address, records),
         records=records,
     )
     changed: dict[RowKey, tuple[Evidence, Outcome]] = {}
@@ -366,9 +374,12 @@ def _backfill(conn: sqlite3.Connection, records: Mapping[RecordKey, StoredRecord
             followups.ensure_outcome(conn, letter_id, laws, start, records)
 
 
-def _book(conn: sqlite3.Connection, mailbox_address: str) -> _Book:
+def _book(
+    conn: sqlite3.Connection, mailbox_address: str, records: Mapping[RecordKey, StoredRecord]
+) -> _Book:
     open_rows = conn.execute(
-        "SELECT l.id, l.broker_key, l.reference, l.message_id, l.created_at, o.state"
+        "SELECT l.id, l.broker_key, l.reference, l.message_id, l.created_at, o.state,"
+        " l.recipient, l.redirect_to"
         " FROM letter l JOIN outcome o ON o.letter_id = l.id"
         f" WHERE l.state IN {_HANDED_OVER} AND o.state NOT IN {_SUCCESS}"
     ).fetchall()
@@ -376,7 +387,16 @@ def _book(conn: sqlite3.Connection, mailbox_address: str) -> _Book:
     by_reference: dict[str, int] = {}
     unanswered: dict[str, list[_Unanswered]] = {}
     created: dict[int, datetime] = {}
-    for letter_id, broker_key, reference, message_id, created_at, state in open_rows:
+    senders_seen = [s for (s,) in conn.execute("SELECT DISTINCT sender FROM letter")]
+    persons = conn.execute("SELECT normalized FROM identity WHERE kind = 'email'")
+    shared = frozenset(
+        address.lower() for address in (mailbox_address, *senders_seen, *(a for (a,) in persons))
+    )
+    own_addresses: dict[int, frozenset[str]] = {}
+    hosts: dict[int, frozenset[str]] = {}
+    for letter_id, broker_key, reference, message_id, created_at, state, *addresses in open_rows:
+        own_addresses[letter_id] = shared | {a.lower() for a in addresses if a is not None}
+        hosts[letter_id] = _broker_hosts(records, broker_key)
         by_id[message_id] = _Target(letter_id=letter_id)
         by_reference[reference] = letter_id
         created[letter_id] = datetime.fromisoformat(created_at)
@@ -400,18 +420,37 @@ def _book(conn: sqlite3.Connection, mailbox_address: str) -> _Book:
             oldest.append(datetime.fromisoformat(created_at))
     own = conn.execute("SELECT message_id FROM letter UNION SELECT message_id FROM followup")
     references = conn.execute("SELECT reference FROM letter")
-    senders = conn.execute("SELECT DISTINCT sender FROM letter")
     return _Book(
         by_id=by_id,
         by_reference=by_reference,
         own_ids=frozenset(message_id for (message_id,) in own),
         all_references=frozenset(reference for (reference,) in references),
-        work_addresses=frozenset({mailbox_address.lower(), *(s.lower() for (s,) in senders)}),
+        work_addresses=frozenset({mailbox_address.lower(), *(s.lower() for s in senders_seen)}),
         unanswered={key: tuple(rows) for key, rows in unanswered.items()},
         message_ids=tuple(v for v in by_id if _searchable(message_ids=[v], references=[])),
         references=tuple(v for v in by_reference if _searchable(message_ids=[], references=[v])),
         since=min(oldest, default=None),
+        own_addresses=own_addresses,
+        hosts=hosts,
     )
+
+
+def _broker_hosts(records: Mapping[RecordKey, StoredRecord], broker_key: str) -> frozenset[str]:
+    """The website hosts of the broker, read through an alias to its main entry."""
+    record = records.get((RecordKind.BROKER, broker_key))
+    if record is None:
+        return frozenset()
+    main = record.fields.get("same_as") or broker_key
+    entry = records.get((RecordKind.BROKER, main))
+    if entry is None or entry.removed:
+        return frozenset()
+    return website_hosts(entry.fields.get("website") or "")
+
+
+def _on_hosts(address: str, hosts: frozenset[str]) -> bool:
+    """Whether the address's domain is one of ``hosts`` or below one, at a dot."""
+    domain = address.rpartition("@")[2]
+    return any(domain == host or domain.endswith(f".{host}") for host in hosts)
 
 
 def _superseded(conn: sqlite3.Connection) -> list[tuple[int | None, str, str, str]]:
@@ -593,8 +632,19 @@ def _replies(
     text_items = _sections(mailbox, {uid: (part.section,) for uid, part in parts.items()})
     for candidate, target in texts:
         uid = candidate.head.uid
-        reply_class = _text_class(candidate, parts.get(uid), text_items.get(uid))
-        found.append(_found(candidate, target, reply_class, role))
+        letter = target.letter_id
+        reply_class, address = _text_class(
+            candidate,
+            parts.get(uid),
+            text_items.get(uid),
+            book.own_addresses.get(letter, frozenset()),
+        )
+        allowed = (
+            address if address and _on_hosts(address, book.hosts.get(letter, frozenset())) else None
+        )
+        found.append(
+            dataclasses.replace(_found(candidate, target, reply_class, role), redirect_to=allowed)
+        )
     return found, unattributed, ambiguous
 
 
@@ -648,39 +698,59 @@ def _report(
     return [_found(candidate, target, reply_class, role)], 0
 
 
-def _text_class(candidate: _Candidate, part: Part | None, fetched: Fetched | None) -> ReplyClass:
-    """The class of a reply from its capped text; an unreadable one is answered."""
+def _text_class(
+    candidate: _Candidate, part: Part | None, fetched: Fetched | None, excluded: frozenset[str]
+) -> tuple[ReplyClass, str | None]:
+    """The class of a reply from its capped text, and for a redirect the one address named.
+
+    An unreadable reply is answered. ``excluded`` are the addresses the app already
+    uses for the letter; naming one is no redirect.
+    """
     if not candidate.readable:
-        return ReplyClass.ANSWERED
+        return ReplyClass.ANSWERED, None
     if part is None:
         text = ""
     elif fetched is None:
-        return ReplyClass.ANSWERED
+        return ReplyClass.ANSWERED, None
     else:
         try:
             text = read_text(fetched, part)
         except CandidateParseError:
-            return ReplyClass.ANSWERED
+            return ReplyClass.ANSWERED, None
     # Only a report yields no class, and a report never comes here.
-    return _classify(candidate.head, dsn=None, text=text) or ReplyClass.ANSWERED
+    reply_class = (
+        _classify(candidate.head, dsn=None, text=text, excluded=excluded) or ReplyClass.ANSWERED
+    )
+    if reply_class is not ReplyClass.REDIRECT:
+        return reply_class, None
+    reply = replies.Reply(auto_submitted=None, bulk=False, dsn=None, text=text)
+    templates = letters.TEMPLATE_SENTENCES
+    return reply_class, replies.redirect_address(reply, templates=templates, excluded=excluded)
 
 
-def _classify(head: Head, *, dsn: replies.Dsn | None, text: str) -> ReplyClass | None:
-    """The reply's class; a demand in bulk mail is only an answer.
+def _classify(
+    head: Head, *, dsn: replies.Dsn | None, text: str, excluded: frozenset[str] = frozenset()
+) -> ReplyClass | None:
+    """The reply's class; a demand or redirect in bulk mail is only an answer.
 
-    A demand is the one class that makes the app write back (the rebuttal), and
-    nothing answers bulk mail (R14). A machine answer to the letter that sends the
-    request to a form does get the rebuttal: brokers' mail systems send exactly that,
-    marked ``auto-replied`` or, by Outlook and Exchange, ``auto-generated``, and the
-    one rebuttal per letter keeps it from looping. The ledger keeps no bulk flag, so
+    A demand and a redirect are the classes that make the app write back (the
+    rebuttal, the letter again), and nothing answers bulk mail (R14). A machine
+    answer to the letter that sends the request to a form or another address does
+    get its mail: brokers' mail systems send exactly that, marked ``auto-replied``
+    or, by Outlook and Exchange, ``auto-generated``, and each kind going out once
+    per letter keeps it from looping. The ledger keeps no bulk flag, so
     the cap happens here, before the class is stored for good.
     """
     bulk = _bulk(head)
     reply = replies.Reply(auto_submitted=head.auto_submitted, bulk=bulk, dsn=dsn, text=text)
-    reply_class = replies.classify(reply, templates=letters.TEMPLATE_SENTENCES)
-    if reply_class is ReplyClass.DEMAND and bulk:
+    reply_class = replies.classify(reply, templates=letters.TEMPLATE_SENTENCES, excluded=excluded)
+    if reply_class in _WRITES_BACK and bulk:
         return ReplyClass.ANSWERED
     return reply_class
+
+
+_WRITES_BACK = frozenset({ReplyClass.DEMAND, ReplyClass.REDIRECT})
+"""Classes that make the app write to the broker: a rebuttal, or the letter again."""
 
 
 def _bulk(head: Head) -> bool:
@@ -746,9 +816,41 @@ def _store(
             at=found.received, reply_class=found.reply_class, followup=found.target.followup_kind
         )
         followups.apply(conn, letter_id, [answer], records)
+        _redirect(conn, letter_id, found)
         letter_state, created_at = row
         if letter_state == LetterState.UNKNOWN:
             _settle(conn, letter_id, created_at)
+
+
+def _redirect(conn: sqlite3.Connection, letter_id: int, found: _Found) -> None:
+    """Note a named address on the letter and for its broker; forget one that bounced.
+
+    The letter takes the first allowed address only, as it goes there once. The
+    broker learns it for later letters; a hard bounce of the mail to it forgets it
+    on both, so later mail goes to upstream's address again.
+    """
+    if found.redirect_to is not None:
+        if conn.execute(
+            "UPDATE letter SET redirect_to = ? WHERE id = ? AND redirect_to IS NULL",
+            (found.redirect_to, letter_id),
+        ).rowcount:
+            conn.execute(
+                "INSERT INTO broker_address (broker_key, address, learned_at)"
+                " SELECT broker_key, ?, ? FROM letter WHERE id = ?"
+                " ON CONFLICT (broker_key) DO UPDATE"
+                " SET address = excluded.address, learned_at = excluded.learned_at",
+                (found.redirect_to, utc_iso(found.received), letter_id),
+            )
+    elif found.target.followup_kind is FollowupKind.REDIRECT and found.reply_class in _BOUNCES:
+        conn.execute(
+            "DELETE FROM broker_address WHERE (broker_key, address) IN"
+            " (SELECT broker_key, redirect_to FROM letter WHERE id = ?)",
+            (letter_id,),
+        )
+        conn.execute("UPDATE letter SET redirect_to = NULL WHERE id = ?", (letter_id,))
+
+
+_BOUNCES = frozenset({ReplyClass.BOUNCE_GONE, ReplyClass.BOUNCE_OTHER})
 
 
 def _settle(conn: sqlite3.Connection, letter_id: int, created_at: str) -> None:

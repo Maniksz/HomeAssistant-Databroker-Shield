@@ -82,6 +82,9 @@ class LetterOutcome:
     """Whether the rebuttal was refused, so it never goes and the reminder comes next."""
     reminder_refused_at: datetime | None
     """When the refused reminder was queued; its no-result timer runs from then."""
+    redirect_to: str | None = None
+    """The address on the broker's domain the broker named; later mail goes there."""
+    redirected_at: datetime | None = None
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -790,12 +793,15 @@ def _next_step(letter: LetterOutcome, step: NextStep) -> NextStep:
     """The outcome's step, past a rebuttal or reminder that was refused, as ``followups.due``.
 
     A refused follow-up never goes again: after a refused rebuttal the reminder
-    comes next, and a refused reminder runs out on the no-result timer.
+    comes next, and a refused reminder runs out on the no-result timer. A redirect
+    without an address on the broker's domain waits for the owner.
     """
     if step is NextStep.REBUTTAL and letter.rebuttal_refused:
         step = NextStep.REMINDER
     if step is NextStep.REMINDER and letter.reminder_refused_at is not None:
         step = NextStep.NO_RESULT
+    if step is NextStep.REDIRECT and letter.redirect_to is None:
+        step = NextStep.CHECK_ADDRESS
     return step
 
 
@@ -804,7 +810,8 @@ def _step_at(letter: LetterOutcome, step: NextStep) -> datetime | None:
     tried = letter.reminded_at or letter.reminder_refused_at
     match step:
         case NextStep.REMINDER:
-            return reminder_due(letter.deadline_at, letter.rebutted_at)
+            sent = [at for at in (letter.rebutted_at, letter.redirected_at) if at is not None]
+            return reminder_due(letter.deadline_at, max(sent, default=None))
         case NextStep.NO_RESULT if tried is not None:
             return no_result_due(tried)
         case NextStep.RESEND if letter.bounced_at is not None:

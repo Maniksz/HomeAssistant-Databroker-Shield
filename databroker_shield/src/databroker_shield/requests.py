@@ -81,6 +81,8 @@ class ReplyClass(StrEnum):
     NO_DATA = "no_data"
     DEMAND = "demand"
     """A form or an ID asked for; both get the same rebuttal."""
+    REDIRECT = "redirect"
+    """The broker names another address for requests; the letter goes there once."""
     EXTENSION = "extension"
     REFUSED = "refused"
     """Refused by the broker, unlike ``LetterState.REFUSED``, which the mail server sets."""
@@ -101,6 +103,10 @@ class OutcomeState(StrEnum):
     EXTENDED = "extended"
     DEMAND = "demand"
     REBUTTED = "rebutted"
+    REDIRECT = "redirect"
+    """The broker named another address; the resend there waits, or the owner checks it."""
+    REDIRECTED = "redirected"
+    """The letter went again to the address the broker named."""
     REMINDED = "reminded"
     BOUNCED = "bounced"
     """A hard bounce came back; the resend is pending."""
@@ -119,6 +125,8 @@ class FollowupKind(StrEnum):
     REMINDER = "reminder"
     REBUTTAL = "rebuttal"
     RESEND = "resend"
+    REDIRECT = "redirect"
+    """The letter again, to the address the broker named."""
 
 
 class FollowupState(StrEnum):

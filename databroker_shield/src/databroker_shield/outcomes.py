@@ -18,6 +18,8 @@ The rules follow the plan's state diagram:
 - Before that, a reply moves the letter forward and never back: a receipt only
   leaves ``waiting``, an unsure answer only ``waiting`` or a receipt, and a
   demand or refusal only a letter the broker has not yet asked something of.
+  A redirect (another address named) also leaves a demand or a rebuttal; once
+  the letter went to the named address, a second redirect changes nothing.
 - An extension counts once and only before the legal deadline; it then moves
   the deadline. A late one is only an answer.
 - A hard bounce concerns the original letter, the resend, or another
@@ -59,12 +61,18 @@ _MOVES = {
     _C.RECEIPT: (frozenset({_S.WAITING}), _S.RECEIPT),
     _C.ANSWERED: (frozenset({_S.WAITING, _S.RECEIPT}), _S.ANSWERED),
     _C.DEMAND: (frozenset({_S.WAITING, _S.RECEIPT, _S.ANSWERED, _S.EXTENDED}), _S.DEMAND),
+    _C.REDIRECT: (
+        frozenset({_S.WAITING, _S.RECEIPT, _S.ANSWERED, _S.EXTENDED, _S.DEMAND, _S.REBUTTED}),
+        _S.REDIRECT,
+    ),
     _C.REFUSED: (frozenset({_S.WAITING, _S.RECEIPT, _S.ANSWERED, _S.EXTENDED}), _S.REFUSED),
 }
 """Reply class -> the states it moves a letter out of, and where to."""
 _EXTENDABLE = frozenset({_S.WAITING, _S.RECEIPT, _S.ANSWERED})
 _BOUNCEABLE = frozenset({_S.WAITING, _S.BOUNCED})
-_REMINDABLE = frozenset({_S.WAITING, _S.RECEIPT, _S.ANSWERED, _S.EXTENDED, _S.REBUTTED})
+_REMINDABLE = frozenset(
+    {_S.WAITING, _S.RECEIPT, _S.ANSWERED, _S.EXTENDED, _S.REBUTTED, _S.REDIRECT, _S.REDIRECTED}
+)
 _COUNTED_STATES = {
     _S.DELETED: Counter.DELETED,
     _S.NO_DATA: Counter.NO_DATA,
@@ -92,6 +100,8 @@ class Standing:
     """The deadline in force, extended or not."""
     extended: bool = False
     rebutted_at: datetime | None = None
+    redirected_at: datetime | None = None
+    """When the letter went to the address the broker named."""
     reminded_at: datetime | None = None
     resent: bool = False
     """The resend was handed over; read from ``followup``, not stored in ``outcome``."""
@@ -221,6 +231,9 @@ def _handed_over(standing: Standing, sent: FollowupSent) -> Standing:
         case FollowupKind.RESEND:
             moved = _S.WAITING if state is _S.BOUNCED else state
             return dataclasses.replace(standing, state=moved, resent=True)
+        case FollowupKind.REDIRECT:
+            moved = _S.REDIRECTED if state is _S.REDIRECT else state
+            return dataclasses.replace(standing, state=moved, redirected_at=sent.at)
 
 
 def _count(standing: Standing, counter: Counter) -> Standing:

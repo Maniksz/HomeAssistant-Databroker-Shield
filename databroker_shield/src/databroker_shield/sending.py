@@ -74,6 +74,8 @@ class Context:
     letters: tuple[StoredLetter, ...]
     """The person's letters."""
     now: datetime
+    learned: Mapping[str, str] = dataclasses.field(default_factory=dict)
+    """Broker key -> the address it named for requests (``contacts.learned_addresses``)."""
 
     @property
     def own_addresses(self) -> frozenset[str]:
@@ -102,7 +104,9 @@ def sendable(
             return person_hold
         if (request.broker_key, request.law) not in applies:
             return Held(Hold.NO_LONGER_APPLIES)
-        recipient = contacts.resolve(context.records, request.broker_key, own)
+        recipient = contacts.resolve(
+            context.records, request.broker_key, own, learned=context.learned
+        )
         if isinstance(recipient, contacts.NoContact):
             return Held(Hold.NO_MAIL_CONTACT)
         if request.broker_key in held:

@@ -386,7 +386,7 @@ A mail belongs to a letter by its threading headers first, then by the reference
 - **Step 2, a bounce report found by the search:** its delivery-status part and the headers of the returned mail, each capped at 16 KiB, and nothing else. They are fetched before the report is given to a letter, because the returned Message-ID in them is what names the letter.
 - **Step 3, only a mail that belongs to a letter:** the first 16 KiB of its first plain-text part, or else of its HTML part, and never an attachment.
 - The folders are opened read-only and every part is fetched without marking it read. No mail is flagged, moved or deleted.
-- **Kept per reply:** a SHA-256 hash of its Message-ID, the letter it belongs to (and the follow-up, when it answers one), its class, its folder (`main` or `junk`) and its arrival time. For a mail ignored under the sender rule, only the hash and the arrival time. Subject, text, sender address and quoted text exist only in memory during the scan and never reach the database, the log, a sensor, a notification or the panel.
+- **Kept per reply:** a SHA-256 hash of its Message-ID, the letter it belongs to (and the follow-up, when it answers one), its class, its folder (`main` or `junk`) and its arrival time. For a mail ignored under the sender rule, only the hash and the arrival time. Subject, text, sender address and quoted text exist only in memory during the scan and never reach the database, the log, a sensor, a notification or the panel. The one exception is a redirect: the single address a broker names for requests is kept, on the letter and for the broker, when it lies on the broker's own website domain (see "Redirect to another address"). That is the broker's address, never a person's.
 - Reading the same mail again, in the next cycle, in the other folder or after a restart or crash, changes nothing.
 - A mail without a `Message-ID` header cannot be recognised again, so it is never used and counts under `skipped` in every scan.
 - A mail that cannot be read never stops the scan. If it belongs to a letter, it counts as an answer (`geantwortet`); otherwise it counts under `skipped`.
@@ -399,16 +399,17 @@ The text is matched sentence by sentence after quoted text (`>` lines, "On … w
 |---|---|
 | Hard bounce, address gone | A delivery-status report with `Action: failed` and a status `5.1.x`: the address does not exist. |
 | Other hard bounce | A delivery-status report with `Action: failed` and any other `5.x.x` status, for example a full mailbox (`5.2.2`) or a policy block (`5.7.x`). Delay notices, delivery notices and `4.x.x` reports are ignored. |
-| Receipt | Any mail with `Auto-Submitted: auto-replied` is at most a receipt, unless it points to a form, such as "We do not accept privacy requests received via email. Please submit your request via this form."; then it is a demand. |
+| Receipt | Any mail with `Auto-Submitted: auto-replied` is at most a receipt, unless it names another address for requests (then it is a redirect) or points to a form, such as "We do not accept privacy requests received via email. Please submit your request via this form." (then it is a demand). |
 | Refused by the broker | The broker says it is unable to comply or declines, rejects or refuses the request. |
 | Demand | The broker asks for an action: to use a web form or portal, to send a copy of an ID or passport, to verify the identity, or to click a link to confirm. |
 | Extension | The broker announces that it needs more time or extends the deadline. A mere possibility ("may extend") does not count. |
 | No data | The broker says it holds or found no data about the person. |
 | Deleted | The broker says in the past or perfect tense that the data was deleted or erased. A negation or a condition within the five words before it ("not deleted", "once verified we will delete") never counts. |
 | Receipt | The broker confirms that the request arrived or says it will process it. |
+| Redirect | The broker asks to send the request to another address: "Please send your request to privacy@…", "This mailbox is not monitored; please direct requests to …", "Bitte wenden Sie sich an datenschutz@…". It replaces a demand, a receipt or an answer from the rows above, since writing to the named address is the quickest way on; a refusal, an extension, no data and a deletion still win. A contact line for questions ("If you have any questions, contact us at …", "Bei Fragen …") does not count, and neither does an address the app already uses for the letter. |
 | Answered | Everything else, including a reply that hands out data. |
 
-When the rules are not sure, the class is "answered": that keeps the reminder path alive, while a wrong "deleted" would end it. A demand in bulk mail (`List-Unsubscribe`, or `Precedence: bulk` or `list`) counts only as an answer, so the app never writes back to a newsletter or a mailing list. A broker system's automatic answer to the letter that sends the request to a form, marked `Auto-Submitted: auto-replied` or, by Outlook and Exchange, `auto-generated`, is a demand and gets the one rebuttal; since every follow-up goes out at most once per letter, the same automatic answer to the rebuttal starts no mail loop. Replies in other languages count as answers. A stored class is final; a later version with more phrases does not change it.
+When the rules are not sure, the class is "answered": that keeps the reminder path alive, while a wrong "deleted" would end it. A demand or a redirect in bulk mail (`List-Unsubscribe`, or `Precedence: bulk` or `list`) counts only as an answer, so the app never writes back to a newsletter or a mailing list. A broker system's automatic answer to the letter that sends the request to a form or to another address, marked `Auto-Submitted: auto-replied` or, by Outlook and Exchange, `auto-generated`, is a demand or a redirect and gets its one mail; since every kind of follow-up goes out at most once per letter, the same automatic answer to it starts no mail loop. Replies in other languages count as answers. A stored class is final; a later version with more phrases does not change it.
 
 ### Outcomes
 
@@ -422,6 +423,8 @@ Every letter handed over has an outcome beside its delivery state. The person's 
 | `verlängert` (extended) | The broker announced an extension before the deadline; the deadline moved. | Reminder after the new deadline. |
 | `Formular/Ausweis verlangt` (form or ID demanded) | The broker asked for a form or an ID. | The rebuttal goes out. |
 | `Einspruch gesendet` (rebuttal sent) | The rebuttal was handed over. | Reminder after the deadline, at least 14 days after the rebuttal. |
+| `andere Adresse genannt` (another address named) | The broker named another address for requests. | The letter goes there once (`Brief geht an die genannte Adresse`), or, when the address is not on the broker's website domain or there were several, `Adresse selbst prüfen: nicht die Domain des Brokers` (check the address yourself). |
+| `an genannte Adresse gesendet` (sent to the named address) | The letter went to the address the broker named. | Reminder after the deadline, at least 14 days after; the deadline still counts from the first letter. |
 | `erinnert` (reminded) | The reminder was handed over. | `ohne Ergebnis` 14 days later. |
 | `unzustellbar, Neuversand folgt` (undeliverable, resend follows) | A bounce that may pass came back. | One resend 24 hours after the bounce. |
 | `gelöscht` (deleted) | The broker confirmed the deletion. | None. |
@@ -437,6 +440,16 @@ Every letter handed over has an outcome beside its delivery state. The person's 
 - When a later round's letter to a broker is handed over, every earlier outcome of that person and broker that is not final becomes `abgelöst`, and its queued follow-ups are deleted.
 - A reply or bounce to a letter shown as `kam vielleicht an` proves that it went out. The letter becomes `gesendet`, as of its creation, with its requests, so its next round can follow, and it no longer needs attention.
 - Letters sent before 0.7.0 get the outcome `wartet` with their deadline at the first scan after the update, and their replies are read from then on.
+
+### Redirect to another address
+
+Some brokers answer that requests go to another address. Since 0.8.0 the app sends the letter there by itself, once, within the person's last approval:
+
+- **Only one address, only on the broker's domain.** The reply must name exactly one address the app does not already use, and its domain must be one of the hosts of the broker's `website` in the broker list, or below one (`dsar@privacy.broker.example` for `broker.example`). Anyone can send mail with a forged sender, so without this check a fake reply could send a person's request to a stranger. An address on another domain, or several addresses, send nothing: the letter shows `Adresse selbst prüfen` and keeps its reminder.
+- **The letter again, with the same reference.** It goes to the named address in the thread of the first letter, saying that the reply asked for this address and that the time limit runs from the first request. The deadline does not move. Later follow-ups to the letter go to the named address too.
+- **The broker keeps the address.** It is stored for the broker, beside the broker list and never overwritten by a sync, so later letters to that broker, for any person and in later rounds, go there. Since the recipient changes, a request already approved but not yet sent and a next round wait for the owner's approval once, as after any address change.
+- **A bounce forgets it.** If the mail to the named address bounces hard, the app forgets the address for the letter and the broker, and later mail goes to the broker list's address again.
+- A second redirect for the same letter changes nothing.
 
 ### Deadlines
 
@@ -467,7 +480,7 @@ A letter that ended `unzustellbar` gets no automatic next round; its next round 
 
 ### On the person's page
 
-The card **Briefe** stays once a letter went out. Below the line on the automatic continuation, it folds the sent letters into `Braucht einen Schritt oder überfällig` (needs a step or overdue; open), `Wartet` (waiting) and `Abgeschlossen` (finished), each with its number. Within `Wartet`, letters with news, such as `Eingang bestätigt` or `geantwortet`, come before the plain waiting ones; otherwise letters follow their deadline. A fold shows its first 25 letters and folds the rest under `Weitere <n> anzeigen` (show <n> more). Each letter is one line with the broker, the outcome badge (none for a plain waiting letter, since the fold says it), a delivery badge for a letter shown as `kam vielleicht an` or `nicht zugestellt`, the badge `überfällig` (overdue) when it is, the deadline as `Frist bis <date>` and the next step: `Erinnerung am <date>` (reminder on), `Einspruch geht raus` (rebuttal goes out), `ohne Ergebnis am <date>` (no result on), `Neuversand am <date>` (resend on) or `keine weiteren Schritte` (no further steps). Dates are days in UTC. The overview page has the card **Statistik** with the numbers of the metric sensors (see "Metric sensors" below), or `Noch keine Anfragen gesendet` (no requests sent yet) before anything was counted.
+The card **Briefe** stays once a letter went out. Below the line on the automatic continuation, it folds the sent letters into `Braucht einen Schritt oder überfällig` (needs a step or overdue; open), `Wartet` (waiting) and `Abgeschlossen` (finished), each with its number. Within `Wartet`, letters with news, such as `Eingang bestätigt` or `geantwortet`, come before the plain waiting ones; otherwise letters follow their deadline. A fold shows its first 25 letters and folds the rest under `Weitere <n> anzeigen` (show <n> more). Each letter is one line with the broker, the outcome badge (none for a plain waiting letter, since the fold says it), a delivery badge for a letter shown as `kam vielleicht an` or `nicht zugestellt`, the badge `überfällig` (overdue) when it is, the deadline as `Frist bis <date>` and the next step: `Erinnerung am <date>` (reminder on), `Einspruch geht raus` (rebuttal goes out), `Brief geht an die genannte Adresse` (letter goes to the named address), `Adresse selbst prüfen: nicht die Domain des Brokers` (check the address yourself: not the broker's domain), `ohne Ergebnis am <date>` (no result on), `Neuversand am <date>` (resend on) or `keine weiteren Schritte` (no further steps). Dates are days in UTC. The overview page has the card **Statistik** with the numbers of the metric sensors (see "Metric sensors" below), or `Noch keine Anfragen gesendet` (no requests sent yet) before anything was counted.
 
 ### After updating to 0.7.0
 

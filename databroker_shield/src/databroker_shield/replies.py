@@ -54,22 +54,47 @@ class Reply:
     """The decoded text part, plain or HTML."""
 
 
-def classify(reply: Reply, *, templates: tuple[str, ...]) -> ReplyClass | None:
+def classify(
+    reply: Reply, *, templates: tuple[str, ...], excluded: frozenset[str] = frozenset()
+) -> ReplyClass | None:
     """Return the reply's class, or ``None`` for a report that is no hard bounce.
 
     ``templates`` are the sentences of the app's own letters, cut from the text
-    before matching.
+    before matching. ``excluded`` are lowercased addresses the app already uses
+    (the letter's own, the work mailbox, the persons'); naming one redirects nothing.
     """
     if reply.dsn is not None:
         return _bounce(reply.dsn)
-    sentences = _sentences(reply.text, templates)
+    sentences = _sentences(reply.text, templates, excluded)
+    redirect = bool(_redirected(sentences))
     if header_token(reply.auto_submitted or "") == "auto-replied":
-        # An auto-reply confirms nothing, but one that names a form asks for an action.
+        # An auto-reply confirms nothing, but one that names an address or a form asks
+        # for an action.
+        if redirect:
+            return ReplyClass.REDIRECT
         return ReplyClass.DEMAND if _holds(_DEMAND, sentences) else ReplyClass.RECEIPT
-    for family in _FAMILIES:
-        if _holds(family, sentences):
-            return family.reply_class
-    return ReplyClass.ANSWERED
+    found = next(
+        (family.reply_class for family in _FAMILIES if _holds(family, sentences)),
+        ReplyClass.ANSWERED,
+    )
+    # An address to write to is the quickest way on, so it beats a form demand, a
+    # receipt and a plain answer; a success, a refusal or an extension still wins.
+    return ReplyClass.REDIRECT if redirect and found in _REDIRECTABLE else found
+
+
+def redirect_address(
+    reply: Reply, *, templates: tuple[str, ...], excluded: frozenset[str] = frozenset()
+) -> str | None:
+    """The one lowercased address the reply asks the request to go to, else ``None``.
+
+    Only addresses in a sentence that asks to write there count; two different ones
+    leave the choice open, so the app writes to neither.
+    """
+    addresses = _redirected(_sentences(reply.text, templates, excluded))
+    if len(addresses) != 1:
+        return None
+    (address,) = addresses
+    return address
 
 
 def _bounce(dsn: Dsn) -> ReplyClass | None:
@@ -90,15 +115,46 @@ def header_token(value: str) -> str:
 # Text preparation ------------------------------------------------------------
 
 
-def _sentences(text: str, templates: tuple[str, ...]) -> tuple[str, ...]:
-    """Strip HTML, cut quotes and the app's own sentences, fold, split into sentences."""
+@dataclasses.dataclass(frozen=True, slots=True)
+class _Sentences:
+    """The reply's sentences, each address in them replaced by a token of word letters."""
+
+    parts: tuple[str, ...]
+    addresses: tuple[str, ...]
+    """Token number -> address; an excluded address has no number."""
+
+
+def _sentences(text: str, templates: tuple[str, ...], excluded: frozenset[str]) -> _Sentences:
+    """Strip HTML, cut quotes, mask addresses, fold, cut the app's own sentences, split.
+
+    Folding drops ``@`` and a sentence ends at a dot, so addresses are masked first.
+    """
     lowered = unicodedata.normalize("NFC", _strip_html(text)).lower()
-    folded = _fold(_cut_quotes(lowered))
+    addresses: list[str] = []
+
+    def mask(match: re.Match[str]) -> str:
+        address = match[0]
+        if address in excluded:
+            return f" {_OWN_TOKEN} "
+        if address not in addresses:
+            addresses.append(address)
+        return f" {_TOKEN.format(addresses.index(address))} "
+
+    folded = _fold(_ADDRESS.sub(mask, _cut_quotes(lowered)))
     for template in templates:
         sentence = _fold(unicodedata.normalize("NFC", template).lower())
         if sentence:
             folded = folded.replace(sentence, " ")
-    return tuple(part.strip() for part in _SENTENCE_END.split(folded))
+    parts = tuple(part.strip() for part in _SENTENCE_END.split(folded))
+    return _Sentences(parts=parts, addresses=tuple(addresses))
+
+
+_ADDRESS = re.compile(
+    r"[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*@[a-z0-9-]+(?:\.[a-z0-9-]+)+"
+)
+_TOKEN = "zzaddr{}zz"
+_TOKEN_NUMBER = re.compile(r"zzaddr(\d+)zz")
+_OWN_TOKEN = "zzownaddrzz"
 
 
 _SENTENCE_END = re.compile(r"[.!?;]")
@@ -236,11 +292,11 @@ class _Family:
     veto: _Veto | None = None
 
 
-def _holds(family: _Family, sentences: tuple[str, ...]) -> bool:
+def _holds(family: _Family, sentences: _Sentences) -> bool:
     """A family holds when a phrase matches and no match of it is vetoed."""
     matches = [
         (sentence, match)
-        for sentence in sentences
+        for sentence in sentences.parts
         for pattern in family.patterns
         for match in pattern.finditer(sentence)
     ]
@@ -362,3 +418,44 @@ _FAMILIES = (
 """The families in priority order; refusal comes first, receipt last."""
 _DEMAND = next(family for family in _FAMILIES if family.reply_class is ReplyClass.DEMAND)
 """The one family an auto-reply is read for."""
+
+_A = _TOKEN_NUMBER.pattern
+_REDIRECTS = _phrases(
+    # "please send your request to <address>", "requests must be submitted to <address>",
+    # "direct all requests to our privacy team at <address>", "please contact <address>".
+    r"\b(?:send|sent|direct|directed|forward|forwarded|submit|submitted|resubmit|resend"
+    r"|re-send|address|addressed|e-?mail|e-?mailed|write|route|routed|contact|reach)\b"
+    rf"(?:\s+[\w'’-]+){{0,10}}?\s+(?:to\s+|at\s+)?(?:[\w'’-]+\s+){{0,4}}?{_A}",
+    # "bitte senden Sie Ihre Anfrage an <address>", "wenden Sie sich an <address>".
+    r"\b(?:send\w*|schick\w*|richte\w*|wende\w*|übermittel\w*|leite\w*|schreib\w*)"
+    rf"(?:\s+[\w'’-]+){{0,8}}?\s+an\s+(?:[\w-]+\s+){{0,3}}?{_A}",
+    # "Ihren Antrag bitte an <address> senden".
+    rf"\ban\s+{_A}\s+(?:[\w-]+\s+){{0,4}}?"
+    r"(?:senden|schicken|richten|übermitteln|weiterleiten|wenden)\b",
+)
+_REDIRECT_VETO = _Veto(
+    before=frozenset(
+        {
+            *("if", "question", "questions", "concerns", "feedback", "should"),
+            *("wenn", "falls", "frage", "fragen", "rückfragen", "anmerkungen"),
+        }
+    ),
+    inside=None,
+)
+"""A contact line for questions names an address too, but asks for no request there."""
+_REDIRECTABLE = frozenset({ReplyClass.DEMAND, ReplyClass.RECEIPT, ReplyClass.ANSWERED})
+
+
+def _redirected(sentences: _Sentences) -> frozenset[str]:
+    """The addresses in sentences that ask to write there, no veto before the ask."""
+    found: set[str] = set()
+    for sentence in sentences.parts:
+        asks = (
+            match
+            for pattern in _REDIRECTS
+            for match in pattern.finditer(sentence)
+            if not _vetoed(_REDIRECT_VETO, sentence, match)
+        )
+        if next(asks, None) is not None:
+            found |= {sentences.addresses[int(n)] for n in _TOKEN_NUMBER.findall(sentence)}
+    return frozenset(found)

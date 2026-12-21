@@ -735,6 +735,22 @@ class ContinueRoundsTest(ApprovalTestCase):
 
         self.assertEqual(self.state(draft), ("draft", 2, 0))
 
+    def test_an_address_the_broker_named_waits_for_the_owner_then_is_stamped(self) -> None:
+        """A learned address changes the recipient, so the next round needs the owner once."""
+        (broker,) = self.brokers(1)
+        draft = self.next_round(broker)
+        self.conn.execute(
+            "INSERT INTO broker_address VALUES (?, 'dsar@example.org', ?)",
+            (broker, store.utc_iso(NOW)),
+        )
+
+        self.continue_rounds()
+        self.assertEqual(self.state(draft), ("draft", 2, 0))
+        self.approve()
+
+        self.assertEqual(self.state(draft)[0], "approved")
+        self.assertEqual(self.stamps(draft)[1], "dsar@example.org")
+
     def test_after_a_withdrawal_rounds_wait_and_after_the_next_approval_they_continue(
         self,
     ) -> None:

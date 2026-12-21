@@ -30,6 +30,7 @@ from databroker_shield.letters import (
     preview,
     rebuttal_message,
     reminder_message,
+    redirect_message,
     resend_message,
     text_sha,
 )
@@ -799,7 +800,7 @@ class TemplateSentencesTest(unittest.TestCase):
         letter = _letter(GDPR, CCPA)
         sent = "".join(
             _body(render(letter, message_id=FOLLOW_UP_ID))
-            for render in (reminder_message, rebuttal_message, resend_message)
+            for render in (reminder_message, rebuttal_message, resend_message, redirect_message)
         )
         for sentence in TEMPLATE_SENTENCES:
             with self.subTest(sentence=sentence):

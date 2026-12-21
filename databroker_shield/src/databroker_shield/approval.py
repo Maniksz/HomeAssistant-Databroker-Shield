@@ -542,12 +542,15 @@ def _snapshot(
         records=records,
         letters=requests.stored_letters(conn, person.id),
         now=now,
+        learned=contacts.learned_addresses(conn),
     )
     checks = sendable(open_requests, context)
     subject = letters.data_subject(person)
     parts = {law: letters.law_part(records, law) for law in {r.law for r in open_requests}}
     text_shas = {law: letters.text_sha(subject, part) for law, part in parts.items()}
-    recipients = _recipients(records, {r.broker_key for r in open_requests}, context.own_addresses)
+    recipients = _recipients(
+        records, {r.broker_key for r in open_requests}, context.own_addresses, context.learned
+    )
     lines = tuple(
         _Line(
             request=request,
@@ -568,12 +571,15 @@ def _snapshot(
 
 
 def _recipients(
-    records: Mapping[RecordKey, StoredRecord], broker_keys: Iterable[str], own: frozenset[str]
+    records: Mapping[RecordKey, StoredRecord],
+    broker_keys: Iterable[str],
+    own: frozenset[str],
+    learned: Mapping[str, str],
 ) -> dict[str, tuple[str | None, str | None]]:
     """Each broker's address now, with the hash of its broker part; both None without one."""
     found: dict[str, tuple[str | None, str | None]] = {}
     for key in broker_keys:
-        address = contacts.resolve(records, key, own)
+        address = contacts.resolve(records, key, own, learned=learned)
         if isinstance(address, contacts.NoContact):
             found[key] = (None, None)
         else:

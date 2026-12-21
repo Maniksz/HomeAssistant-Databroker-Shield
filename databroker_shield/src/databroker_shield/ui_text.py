@@ -420,6 +420,10 @@ class NextStep(Enum):
     REBUTTAL = "rebuttal"
     NO_RESULT = "no-result"
     RESEND = "resend"
+    REDIRECT = "redirect"
+    """The letter goes to the address the broker named."""
+    CHECK_ADDRESS = "check-address"
+    """The named address is not on the broker's domain, or there were several."""
     NONE = "none"
 
 
@@ -437,6 +441,10 @@ OUTCOMES: Mapping[OutcomeState, OutcomeWords] = {
     OutcomeState.EXTENDED: OutcomeWords("verlängert", Badge.NEUTRAL, NextStep.REMINDER),
     OutcomeState.DEMAND: OutcomeWords("Formular/Ausweis verlangt", Badge.WARN, NextStep.REBUTTAL),
     OutcomeState.REBUTTED: OutcomeWords("Einspruch gesendet", Badge.WARN, NextStep.REMINDER),
+    OutcomeState.REDIRECT: OutcomeWords("andere Adresse genannt", Badge.WARN, NextStep.REDIRECT),
+    OutcomeState.REDIRECTED: OutcomeWords(
+        "an genannte Adresse gesendet", Badge.NEUTRAL, NextStep.REMINDER
+    ),
     OutcomeState.REMINDED: OutcomeWords("erinnert", Badge.WARN, NextStep.NO_RESULT),
     OutcomeState.BOUNCED: OutcomeWords(
         "unzustellbar, Neuversand folgt", Badge.WARN, NextStep.RESEND
@@ -457,6 +465,8 @@ _DATED_STEPS: Mapping[NextStep, str] = {
 }
 _PLAIN_STEPS: Mapping[NextStep, str] = {
     NextStep.REBUTTAL: "Einspruch geht raus",
+    NextStep.REDIRECT: "Brief geht an die genannte Adresse",
+    NextStep.CHECK_ADDRESS: "Adresse selbst prüfen: nicht die Domain des Brokers",
     NextStep.NONE: "keine weiteren Schritte",
 }
 

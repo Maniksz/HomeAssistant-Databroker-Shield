@@ -149,6 +149,41 @@ class ContactRuleTest(unittest.TestCase):
                 self.assertEqual(_resolve(*records), contact or NoContact.NO_ADDRESS)
 
 
+class LearnedAddressTest(unittest.TestCase):
+    """An address a broker named in a reply beats upstream's, for later letters."""
+
+    def test_a_learned_address_wins_over_every_upstream_rule(self) -> None:
+        records = dict(
+            (_broker("b", "privacy@example.org"), _found("b", "f@example.org", preferred=True))
+        )
+
+        self.assertEqual(
+            resolve(records, "b", OWN, learned={"b": "dsar@example.org"}), "dsar@example.org"
+        )
+
+    def test_an_alias_takes_its_main_entry_s_learned_address(self) -> None:
+        records = dict((_broker("b", "main@example.org"), _broker("alias", None, same_as="b")))
+
+        self.assertEqual(
+            resolve(records, "alias", OWN, learned={"b": "dsar@example.org"}), "dsar@example.org"
+        )
+
+    def test_a_learned_own_or_unusable_address_falls_back_to_upstream(self) -> None:
+        records = dict((_broker("b", "privacy@example.org"),))
+        for learned in (PERSON_ADDRESS, "two words@example.org"):
+            with self.subTest(learned=learned):
+                self.assertEqual(
+                    resolve(records, "b", OWN, learned={"b": learned}), "privacy@example.org"
+                )
+
+    def test_a_broker_upstream_no_longer_lists_gets_no_letter_however_learned(self) -> None:
+        records = dict((_broker("b", "privacy@example.org", removed=True),))
+
+        self.assertIs(
+            resolve(records, "b", OWN, learned={"b": "dsar@example.org"}), NoContact.NO_ADDRESS
+        )
+
+
 class RecipientTest(unittest.TestCase):
     """The broker as a letter names it; approval and the sender build it alike (KTD2)."""
 
