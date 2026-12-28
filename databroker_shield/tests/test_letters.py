@@ -14,6 +14,7 @@ from databroker_shield.letters import (
     PLACEHOLDER_BROKER,
     PLACEHOLDER_PREVIOUS,
     PLACEHOLDER_REFERENCE,
+    FORMER_SENTENCES,
     TEMPLATE_SENTENCES,
     DataSubject,
     LawPart,
@@ -349,10 +350,12 @@ class LetterTest(unittest.TestCase):
             "\n"
             "Please respond within 45 days of receiving this request.\n"
             "\n"
-            "Please send your answer to the address this email comes from. If you need to"
-            " verify my identity, you may send a confirmation email to one of the addresses"
-            " listed above; I will confirm this request from there. Please do not ask for"
-            " an identity document.\n"
+            "Please send every message about this request only to the address this email"
+            " comes from. Please do not write to the email addresses listed in my request;"
+            " they are there only so that you can find my data. Please handle this request"
+            " by email: I will not fill in a form, confirm through a link or send an"
+            " identity document. If you cannot handle it, please tell me the reason in your"
+            " answer.\n"
             "\n"
             "Reference: [DBS-ABCDEFGHJK]. Please quote it in your reply.\n"
             "\n"
@@ -540,10 +543,12 @@ class PreviewTest(unittest.TestCase):
             "\n"
             "Please respond within 45 days of receiving this request.\n"
             "\n"
-            "Please send your answer to the address this email comes from. If you need to"
-            " verify my identity, you may send a confirmation email to one of the addresses"
-            " listed above; I will confirm this request from there. Please do not ask for"
-            " an identity document.\n"
+            "Please send every message about this request only to the address this email"
+            " comes from. Please do not write to the email addresses listed in my request;"
+            " they are there only so that you can find my data. Please handle this request"
+            " by email: I will not fill in a form, confirm through a link or send an"
+            " identity document. If you cannot handle it, please tell me the reason in your"
+            " answer.\n"
             "\n"
             "Reference: [DBS-<reference>]. Please quote it in your reply.\n"
             "\n"
@@ -576,7 +581,7 @@ class HashTest(unittest.TestCase):
         self.assertEqual(text_sha(only_confirmed, GDPR), text_sha(_erika(), GDPR))
 
     def test_the_text_hash_of_the_letter_with_the_reply_address_closing_is_pinned(self) -> None:
-        """KTD10: the closing changed once, so every person needs one new approval.
+        """KTD10: a changed closing needs one new approval per person; last in 0.8.3.
 
         The law is invented, so only the app's own template moves this value. A
         change here means every stored approval stops matching: change it only on
@@ -585,12 +590,12 @@ class HashTest(unittest.TestCase):
         person = DataSubject(name="Erika Muster", addresses=(CONFIRMED,))
         self.assertEqual(
             text_sha(person, TEST_LAW),
-            "e538aac8b1d3b910964cd79ae05760da2ffac462ee506182e4b973849eae4cca",
+            "f2835e4cdf0ea4c00275bb342f9ff9025d5689313615fa5389ce468492ec45f9",
         )
 
     def test_every_law_preview_carries_the_reply_address_closing(self) -> None:
-        old = "please write to one of the email addresses above"
-        new = "Please send your answer to the address this email comes from. If you need to"
+        old = "you may send a confirmation email"
+        new = "Please do not write to the email addresses listed in my request"
         laws = [key for kind, key in _TABLE if kind is RecordKind.LAW]
         self.assertIn("gdpr", laws)
         for key in laws:
@@ -634,10 +639,30 @@ CCPA_REBUTTAL = (
     "Under section 7060 of the CCPA regulations (Cal. Code Regs. tit. 11), you may not"
     " require me to verify my identity to opt out of the sale or sharing of my personal"
     " information, and you must generally avoid requesting additional information for"
-    " verification. Under section 7063, if you treat this request as made through an"
-    " authorized agent, you may ask me to verify my identity directly with you, which I"
-    " will do from one of the addresses listed in my request.\n"
+    " verification.\n"
 )
+
+
+class PrivateAddressTest(unittest.TestCase):
+    """The owner reads one mailbox: no mail to a broker invites one to a private address."""
+
+    def test_no_mail_offers_a_confirmation_at_a_listed_address(self) -> None:
+        letter = _letter(GDPR, CCPA)
+        for render in (reminder_message, rebuttal_message, resend_message, redirect_message):
+            with self.subTest(render=render.__name__):
+                body = _body(render(letter, message_id=FOLLOW_UP_ID))
+                self.assertIn("Please do not write to the email addresses listed", body)
+                for invitation in ("confirmation email", "from there", "directly with you"):
+                    self.assertNotIn(invitation, body)
+
+    def test_the_sentences_of_letters_already_sent_stay_known(self) -> None:
+        """A broker may quote a letter sent before the text changed."""
+        self.assertIn(
+            "If you need to verify my identity, you may send a confirmation email to one of the"
+            " addresses listed above; I will confirm this request from there.",
+            FORMER_SENTENCES,
+        )
+        self.assertLessEqual(set(FORMER_SENTENCES), set(TEMPLATE_SENTENCES))
 
 
 class FollowUpThreadingTest(unittest.TestCase):
@@ -699,6 +724,9 @@ class ReminderTest(unittest.TestCase):
             " confirmation that you have erased my personal data nor a confirmation that you"
             " hold no personal data about me.\n"
             "\n"
+            "Please do not write to the email addresses listed in my request; they are there"
+            " only so that you can find my data.\n"
+            "\n"
             "Please complete the request and send your answer to the address this email"
             " comes from.\n"
             "\n"
@@ -710,7 +738,7 @@ class ReminderTest(unittest.TestCase):
 
 
 class RebuttalTest(unittest.TestCase):
-    """R12: no form, no ID, verification by a mail to a listed address, with the law cited."""
+    """R12: no form, no ID, no mail to the listed addresses, with the law cited."""
 
     def test_the_text_of_a_gdpr_rebuttal_is_fixed(self) -> None:
         message = rebuttal_message(_minimal(GDPR), message_id=FOLLOW_UP_ID)
@@ -721,8 +749,8 @@ class RebuttalTest(unittest.TestCase):
             "Thank you for your answer to my data protection request. This request does not"
             " require a form, and I will not send an identity document.\n"
             "\n"
-            "If you need to verify my identity, you may send a confirmation email to one of"
-            " the addresses listed in my request; I will confirm this request from there.\n"
+            "Please do not write to the email addresses listed in my request; they are there"
+            " only so that you can find my data.\n"
             "\n" + GDPR_REBUTTAL + "\n"
             "Please complete the request and send your answer to the address this email"
             " comes from.\n"
@@ -738,7 +766,7 @@ class RebuttalTest(unittest.TestCase):
         body = _body(rebuttal_message(_letter(GDPR, CCPA), message_id=FOLLOW_UP_ID))
         self.assertNotIn(CONFIRMED, body)
         self.assertNotIn(FORMER, body)
-        self.assertEqual(body.count("one of the addresses listed in my request"), 2)
+        self.assertEqual(body.count("the email addresses listed in my request"), 1)
 
     def test_the_rebuttal_cites_the_law_of_the_letter(self) -> None:
         cases = {
@@ -752,7 +780,9 @@ class RebuttalTest(unittest.TestCase):
                 body = _body(rebuttal_message(_letter(*laws), message_id=FOLLOW_UP_ID))
                 for paragraph in (GDPR_REBUTTAL, CCPA_REBUTTAL):
                     self.assertEqual(paragraph in body, paragraph in cited)
-                self.assertEqual(body.count("Under "), 2 * len(cited))
+                self.assertEqual(
+                    body.count("Under "), sum(paragraph.count("Under ") for paragraph in cited)
+                )
 
 
 class FollowUpNeverContainsTest(unittest.TestCase):
@@ -804,7 +834,10 @@ class TemplateSentencesTest(unittest.TestCase):
         )
         for sentence in TEMPLATE_SENTENCES:
             with self.subTest(sentence=sentence):
-                self.assertIn(sentence, sent)
+                if sentence in FORMER_SENTENCES:
+                    self.assertNotIn(sentence, sent)
+                else:
+                    self.assertIn(sentence, sent)
                 self.assertNotIn("{", sentence)
                 self.assertNotIn("<", sentence)
                 self.assertEqual(sentence, " ".join(sentence.split()))

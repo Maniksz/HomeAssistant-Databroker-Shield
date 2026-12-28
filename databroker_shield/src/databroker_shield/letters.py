@@ -21,9 +21,8 @@ SHA-256 (``text_sha``) and the SHA-256 of the broker part as rendered
 what would go out.
 
 The letter asks for the broker's answer at the address it comes from, the work
-mailbox the app reads, and offers that the broker may verify the person's
-identity by a mail to one of the listed addresses, which the person confirms
-from there.
+mailbox the app reads, and asks it not to write to the listed addresses, which
+the app never reads and which only serve to find the person's data.
 
 Follow-ups are fixed English texts that thread to the original letter: a
 reminder, a rebuttal of a form or ID demand, and a resend of the letter itself.
@@ -96,11 +95,16 @@ _CCPA_SENTENCES = (
     "Under sections 1798.120 and 1798.135, I opt out of the sale and sharing of my personal"
     " information.",
 )
+_NOT_TO_LISTED = (
+    "Please do not write to the email addresses listed in my request; they are there only so"
+    " that you can find my data."
+)
 _CLOSING_SENTENCES = (
-    "Please send your answer to the address this email comes from.",
-    "If you need to verify my identity, you may send a confirmation email to one of the"
-    " addresses listed above; I will confirm this request from there.",
-    "Please do not ask for an identity document.",
+    "Please send every message about this request only to the address this email comes from.",
+    _NOT_TO_LISTED,
+    "Please handle this request by email: I will not fill in a form, confirm through a link"
+    " or send an identity document.",
+    "If you cannot handle it, please tell me the reason in your answer.",
 )
 _QUOTE_REFERENCE = "Please quote it in your reply."
 _REMINDER_SENTENCES = (
@@ -112,10 +116,6 @@ _REMINDER_SENTENCES = (
 _REBUTTAL_SENTENCES = (
     "Thank you for your answer to my data protection request.",
     "This request does not require a form, and I will not send an identity document.",
-)
-_REBUTTAL_VERIFY = (
-    "If you need to verify my identity, you may send a confirmation email to one of the"
-    " addresses listed in my request; I will confirm this request from there."
 )
 _REBUTTAL_GDPR_SENTENCES = (
     "Under Article 12(2) GDPR, you must facilitate the exercise of my rights.",
@@ -130,9 +130,6 @@ _REBUTTAL_CCPA_SENTENCES = (
     " require me to verify my identity to opt out of the sale or sharing of my personal"
     " information, and you must generally avoid requesting additional information for"
     " verification.",
-    "Under section 7063, if you treat this request as made through an authorized agent, you"
-    " may ask me to verify my identity directly with you, which I will do from one of the"
-    " addresses listed in my request.",
 )
 _COMPLETE = "Please complete the request and send your answer to the address this email comes from."
 
@@ -141,6 +138,19 @@ _REDIRECT_SENTENCES = (
     "The time limit to answer runs from my first request, which reached you under the same"
     " reference.",
 )
+
+FORMER_SENTENCES = (
+    "Please send your answer to the address this email comes from.",
+    "If you need to verify my identity, you may send a confirmation email to one of the"
+    " addresses listed above; I will confirm this request from there.",
+    "Please do not ask for an identity document.",
+    "If you need to verify my identity, you may send a confirmation email to one of the"
+    " addresses listed in my request; I will confirm this request from there.",
+    "Under section 7063, if you treat this request as made through an authorized agent, you"
+    " may ask me to verify my identity directly with you, which I will do from one of the"
+    " addresses listed in my request.",
+)
+"""Sentences of mails sent before 0.8.3; replies still quote them."""
 
 TEMPLATE_SENTENCES = (
     *_OPENING_SENTENCES,
@@ -152,13 +162,13 @@ TEMPLATE_SENTENCES = (
     _QUOTE_REFERENCE,
     *_REMINDER_SENTENCES,
     *_REBUTTAL_SENTENCES,
-    _REBUTTAL_VERIFY,
     *_REBUTTAL_GDPR_SENTENCES,
     *_REBUTTAL_CCPA_SENTENCES,
     _COMPLETE,
     *_REDIRECT_SENTENCES,
+    *FORMER_SENTENCES,
 )
-"""The app's own sentences in a mail to a broker, without placeholders, as sent.
+"""The app's own sentences in a mail to a broker, without placeholders, as sent now or before.
 
 Section headings, the deadline line, the earlier-round line, greeting and sign-off
 are left out, and so is upstream's law text, which is data, not a constant.
@@ -179,7 +189,9 @@ _PREVIOUS = "This request follows my earlier request of {sent_on}, reference DBS
 _SECTION = "{heading}\n\n{text}\n\nPlease respond within {days} days of receiving this request."
 _SIGN_OFF = f"Reference: [DBS-{{reference}}]. {_QUOTE_REFERENCE}\n\nKind regards,\n{{name}}\n"
 _CLOSING = f"{' '.join(_CLOSING_SENTENCES)}\n\n{_SIGN_OFF}"
-_REMINDER = f"To {{broker}},\n\n{' '.join(_REMINDER_SENTENCES)}\n\n{_COMPLETE}\n\n{_SIGN_OFF}"
+_REMINDER = "\n\n".join(
+    ["To {broker},", " ".join(_REMINDER_SENTENCES), _NOT_TO_LISTED, _COMPLETE, _SIGN_OFF]
+)
 
 _CODE_SUBJECT = "Dein Bestätigungscode"
 _CODE_BODY = (
@@ -355,7 +367,7 @@ def rebuttal_message(letter: Letter, *, message_id: str) -> EmailMessage:
     and a letter covering both gets both.
     """
     keys = {part.key for part in letter.laws}
-    paragraphs = [" ".join(_REBUTTAL_SENTENCES), _REBUTTAL_VERIFY]
+    paragraphs = [" ".join(_REBUTTAL_SENTENCES), _NOT_TO_LISTED]
     if keys - {"ccpa"}:
         paragraphs.append(" ".join(_REBUTTAL_GDPR_SENTENCES))
     if "ccpa" in keys:

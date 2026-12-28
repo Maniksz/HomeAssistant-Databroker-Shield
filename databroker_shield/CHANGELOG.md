@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.3
+
+Changed:
+
+- **Brokers are asked not to write to a person's own addresses.** The letter, the reminder and the rebuttal no longer offer a confirmation mail to a listed address. They say that the addresses only serve to find the data and that every message goes to the sending address. The letter also says that the person will not fill in a form, confirm through a link or send an identity document. A broker that insists on verifying the person may refuse.
+- **One new approval per person** is needed before the next round or a resend goes out, because the letter text changed. Reminders and rebuttals go on without it.
+
 ## 0.8.2
 
 Changed:
