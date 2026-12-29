@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.8.4
+
+Changed:
+
+- **More answers count as done.** Replies that say a search found nothing ("we were unable to locate any records matching your details"), that a broker holds nothing about people outside the United States or in the EU, or that a deletion request was completed now end the letter as `keine Daten` or `gelöscht`. Such letters get no reminder.
+- **Shared privacy desks.** When one sender answers for several brokers, the mail goes to the letter sent to exactly that address, or to the one broker the mail names. A mail that fits no single letter is still ignored.
+
+Fixed:
+
+- **A negated refusal is no refusal.** "No part of your request was denied" no longer ends a letter as `abgelehnt`.
+
+Replies stored before this version keep their class.
+
 ## 0.8.3
 
 Changed:

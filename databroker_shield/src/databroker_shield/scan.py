@@ -13,7 +13,9 @@ one, so letters from before outcomes existed are read too. A candidate is a mail
 the server finds by one of the app's Message-IDs or references, and, in the main
 folder only, a mail whose sender points to the one broker with exactly one
 unanswered letter (R5). A mail that only the sender could attribute, while
-several letters to its broker are open, is noted in ``skipped_mail`` and never
+several letters are open, belongs to the one letter that went to the sender's
+address, else to the one whose broker its text names, as a privacy desk shared
+by several brokers does. Otherwise it is noted in ``skipped_mail`` and never
 attributed later, when one letter is left. The app's own mails are never
 candidates (R2).
 
@@ -21,12 +23,12 @@ A candidate is read in two steps (KTD2). Its headers and structure come first;
 a mail already in the reply ledger stops there. It then belongs to a letter by
 threading, by reference (a superseded letter's reference belongs to the letter
 that took over its requests), by the Message-ID a bounce returns, or by the
-sender-only rule, in that order. Only a mail that belongs to a letter has a
-capped piece of its text fetched, and a bounce only its status and returned
-headers. Text and subject live in memory only: the ledger keeps the SHA-256 of
-the Message-ID, the letter, the class, the folder role and the arrival time
-(R4). A candidate that cannot be read never stops the scan: it is answered when
-it belongs to a letter and skipped otherwise.
+sender-only rule, in that order. Only a mail that belongs to a letter, or to one
+of several by its sender, has a capped piece of its text fetched, and a bounce
+only its status and returned headers. Text and subject live in memory only: the
+ledger keeps the SHA-256 of the Message-ID, the letter, the class, the folder
+role and the arrival time (R4). A candidate that cannot be read never stops the
+scan: it is answered when it belongs to a letter and skipped otherwise.
 
 Each reply is stored with its letter's new outcome and metric counters in one
 short transaction, with no IMAP traffic inside it. The ledger row is written
@@ -36,8 +38,8 @@ letter whose delivery was unknown proves it went out: the letter becomes sent
 and its requests too, so the next round can follow (KTD12).
 """
 
+import contextlib
 import dataclasses
-import enum
 import hashlib
 import itertools
 import json
@@ -127,12 +129,33 @@ class _Unanswered:
 
     id: int
     created_at: datetime
+    recipient: str = ""
+    """The lowercased address the letter went to."""
+    broker_name: str = ""
+    """The broker's name, folded as ``_named`` compares it; empty when unknown."""
 
 
-class Ambiguous(enum.Enum):
-    """A broker mail the sender-only rule cannot give to one letter."""
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class Ambiguous:
+    """A broker mail the sender alone cannot give to one letter."""
 
-    SENDER = enum.auto()
+    letters: tuple[_Unanswered, ...]
+    """The letters it may answer, all handed over before it arrived."""
+
+    def named(self, text: str) -> int | None:
+        """The one letter whose broker the mail names, as a shared privacy desk signs."""
+        folded = f" {_folded(text)} "
+        found = [
+            letter.id
+            for letter in self.letters
+            if letter.broker_name and f" {letter.broker_name} " in folded
+        ]
+        return found[0] if len(found) == 1 else None
+
+
+def _folded(text: str) -> str:
+    """The words of ``text`` in lower case with single spaces, without punctuation."""
+    return " ".join(re.findall(r"\w+", text.lower()))
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -163,18 +186,27 @@ class _Book:
     hosts: Mapping[int, frozenset[str]] = dataclasses.field(default_factory=dict)
     """Open letter -> its broker's website hosts, the domains a redirect may go to."""
 
-    def sender_letter(self, found: Iterable[Match], received: datetime) -> int | Ambiguous | None:
-        """The letter a mail from these brokers belongs to by sender alone (R5), if any.
+    def sender_letter(
+        self, found: Iterable[Match], received: datetime, address: str
+    ) -> int | Ambiguous | None:
+        """The letter a mail from ``address`` of these brokers belongs to by sender alone (R5).
 
-        With two or more such letters, of which the mail arrived after at least one,
-        the mail is ambiguous: a later scan, once one letter is left, could otherwise
-        give it to a letter it is not about.
+        With two or more such letters, the one that went to ``address`` gets the mail.
+        Without exactly one, a mail that arrived after at least one letter is
+        ambiguous: only its text can decide, and only in this scan. A later scan, once
+        one letter is left, could otherwise give it to a letter it is not about.
         """
         candidates = {
             letter for match in found for letter in self.unanswered.get(match.broker_key, ())
         }
-        if len(candidates) > 1 and any(received >= c.created_at for c in candidates):
-            return Ambiguous.SENDER
+        if len(candidates) > 1:
+            asked = sorted(
+                (c for c in candidates if received >= c.created_at), key=lambda letter: letter.id
+            )
+            written_to = [c.id for c in asked if c.recipient == address.lower()]
+            if len(written_to) == 1:
+                return written_to[0]
+            return Ambiguous(letters=tuple(asked)) if asked else None
         if len(candidates) != 1:
             return None
         (letter,) = candidates
@@ -318,7 +350,7 @@ def _scan_folder(
                 for match in matches
             ]
             # The sender-only rule reads the main folder only (R5).
-            letter_id = context.book.sender_letter(found, mail.received)
+            letter_id = context.book.sender_letter(found, mail.received, mail.sender.address)
             if role is FolderRole.MAIN and letter_id is not None:
                 by_sender[mail.uid] = letter_id
             if mail.sender.address in context.book.work_addresses:
@@ -402,7 +434,12 @@ def _book(
         created[letter_id] = datetime.fromisoformat(created_at)
         if state not in outcomes.FINAL:
             unanswered.setdefault(broker_key, []).append(
-                _Unanswered(id=letter_id, created_at=created[letter_id])
+                _Unanswered(
+                    id=letter_id,
+                    created_at=created[letter_id],
+                    recipient=addresses[0].lower(),
+                    broker_name=_broker_name(records, broker_key),
+                )
             )
     out = followups.FOLLOWUP_OUT
     for followup_id, letter_id, kind, message_id in conn.execute(
@@ -445,6 +482,11 @@ def _broker_hosts(records: Mapping[RecordKey, StoredRecord], broker_key: str) ->
     if entry is None or entry.removed:
         return frozenset()
     return website_hosts(entry.fields.get("website") or "")
+
+
+def _broker_name(records: Mapping[RecordKey, StoredRecord], broker_key: str) -> str:
+    record = records.get((RecordKind.BROKER, broker_key))
+    return _folded(record.fields.get("name") or "") if record is not None else ""
 
 
 def _on_hosts(address: str, hosts: frozenset[str]) -> bool:
@@ -603,6 +645,8 @@ def _replies(
 
     Returns the replies found, how many unreadable ones belong nowhere, and the
     mails only the sender-only rule could have taken but for several open letters.
+    Such a mail's text is read too: a privacy desk that answers for several brokers
+    names the one it writes for.
     """
     reports = {
         c.head.uid: parts
@@ -611,7 +655,7 @@ def _replies(
     }
     report_items = _sections(mailbox, {uid: parts.sections for uid, parts in reports.items()})
     found: list[_Found] = []
-    texts: list[tuple[_Candidate, _Target]] = []
+    texts: list[tuple[_Candidate, _Target | Ambiguous]] = []
     ambiguous: list[_Candidate] = []
     unattributed = 0
     for candidate in candidates:
@@ -620,9 +664,7 @@ def _replies(
             reply, unread = _report(candidate, reports[uid], report_items.get(uid), role, book)
             found += reply
             unattributed += unread
-        elif (target := _target(candidate, book)) is Ambiguous.SENDER:
-            ambiguous.append(candidate)
-        elif target is not None:
+        elif (target := _target(candidate, book)) is not None:
             texts.append((candidate, target))
         else:
             unattributed += not candidate.readable
@@ -632,6 +674,12 @@ def _replies(
     text_items = _sections(mailbox, {uid: (part.section,) for uid, part in parts.items()})
     for candidate, target in texts:
         uid = candidate.head.uid
+        if isinstance(target, Ambiguous):
+            named = target.named(_mail_text(candidate, parts.get(uid), text_items.get(uid)))
+            if named is None:
+                ambiguous.append(candidate)
+                continue
+            target = _Target(letter_id=named)
         letter = target.letter_id
         reply_class, allowed = _text_class(
             candidate,
@@ -659,7 +707,16 @@ def _target(candidate: _Candidate, book: _Book) -> _Target | Ambiguous | None:
     letter = candidate.sender_letter
     if letter is None or _bulk(head) or book.refers(head):
         return None
-    return letter if letter is Ambiguous.SENDER else _Target(letter_id=letter)
+    return letter if isinstance(letter, Ambiguous) else _Target(letter_id=letter)
+
+
+def _mail_text(candidate: _Candidate, part: Part | None, fetched: Fetched | None) -> str:
+    """The subject and the capped text, for the name of a broker; never stored."""
+    text = ""
+    if part is not None and fetched is not None:
+        with contextlib.suppress(CandidateParseError):
+            text = read_text(fetched, part)
+    return f"{candidate.head.subject}\n{text}"
 
 
 def _report(

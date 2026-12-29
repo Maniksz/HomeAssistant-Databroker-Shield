@@ -921,6 +921,7 @@ class ReplyLedgerTest(ScanTestCase):
         reference: str = REFERENCE,
         message_id: str = OWN_ID,
         created: datetime = LETTER_SENT,
+        recipient: str = "privacy@broker.example",
     ) -> int:
         """A letter as the sender records it; the scan gives it its outcome row."""
         created_at = store.utc_iso(created)
@@ -928,10 +929,11 @@ class ReplyLedgerTest(ScanTestCase):
             letter_id = self.conn.execute(
                 "INSERT INTO letter (person_id, broker_key, recipient, sender, laws, reference,"
                 " message_id, state, created_at, sent_at)"
-                " VALUES (?, ?, 'privacy@broker.example', ?, '[\"gdpr\"]', ?, ?, ?, ?, ?)",
+                " VALUES (?, ?, ?, ?, '[\"gdpr\"]', ?, ?, ?, ?, ?)",
                 (
                     person_id or self.person,
                     broker_key,
+                    recipient,
                     MAILBOX,
                     reference,
                     message_id,
@@ -1065,10 +1067,91 @@ class ReplyLedgerTest(ScanTestCase):
 
         self.assertEqual((self.outcome(first), self.outcome(second)), ("refused", "waiting"))
         self.assertEqual(self.replies(), [])
-        self.assertEqual(self.body_fetches(server), [])
+        # The first scan read the text for a broker's name; the second reads nothing again.
+        self.assertEqual(len(self.body_fetches(server)), 1)
         self.assertEqual(
             self.conn.execute("SELECT id_sha FROM skipped_mail").fetchall(), [(_id_sha(33),)]
         )
+
+    def two_letters(self, *recipients: str) -> list[int]:
+        """Open letters of two persons to one broker, each to its own address."""
+        other = people.add_person(self.conn, "Max Example", now=NOW)
+        first, second = recipients
+        return [
+            self.letter(recipient=first),
+            self.letter(
+                person_id=other, reference=OTHER_REFERENCE, message_id=OTHER_ID, recipient=second
+            ),
+        ]
+
+    def test_the_sender_that_is_one_letters_recipient_decides(self) -> None:
+        address = NEWS.rpartition("<")[2].rstrip(">")
+        first, second = self.two_letters(address.upper(), "privacy@broker.example")
+        server = self.serve(_gmail([_mail(38, f"From: {NEWS}", text=DELETED_EN, day=3)], []))
+
+        self.scan(server)
+
+        self.assertEqual((self.outcome(first), self.outcome(second)), ("deleted", "waiting"))
+
+    def name_broker(self, broker_key: str, name: str) -> None:
+        with store.transaction(self.conn):
+            self.conn.execute(
+                "UPDATE upstream_record SET fields = json_set(fields, '$.name', ?)"
+                " WHERE kind = 'broker' AND key = ?",
+                (name, broker_key),
+            )
+
+    def shared_desk(self, text: str, *names: str) -> tuple[list[int], FakeImapServer]:
+        """Two brokers whose answers come from one sender, and a mail with ``text``."""
+        keys = self.brokers_sharing_a_host()
+        for key, name in zip(keys, names, strict=True):
+            self.name_broker(key, name)
+        found = [
+            self.letter(broker_key=keys[0]),
+            self.letter(broker_key=keys[1], reference=OTHER_REFERENCE, message_id=OTHER_ID),
+        ]
+        return found, self.serve(_gmail([_mail(39, f"From: {NEWS}", text=text, day=3)], []))
+
+    def brokers_sharing_a_host(self) -> tuple[str, str]:
+        with store.transaction(self.conn):
+            (website,) = self.conn.execute(
+                "SELECT json_extract(fields, '$.website') FROM upstream_record"
+                " WHERE kind = 'broker' AND key = 'ca-1461'"
+            ).fetchone()
+            (other,) = self.conn.execute(
+                "SELECT min(key) FROM upstream_record WHERE kind = 'broker' AND key LIKE 'ca-%'"
+                " AND key <> 'ca-1461'"
+            ).fetchone()
+            self.conn.execute(
+                "UPDATE upstream_record SET fields = json_set(fields, '$.website', ?)"
+                " WHERE kind = 'broker' AND key = ?",
+                (website, other),
+            )
+        return "ca-1461", other
+
+    def test_the_one_broker_a_shared_desk_names_gets_the_mail(self) -> None:
+        letters, server = self.shared_desk(
+            f"{DELETED_EN}\nThe privacy team of  Alpha Data Inc.", "Alpha Data Inc.", "Beta LLC"
+        )
+
+        self.scan(server)
+
+        self.assertEqual([self.outcome(letter) for letter in letters], ["deleted", "waiting"])
+        self.assertEqual(self.conn.execute("SELECT * FROM skipped_mail").fetchall(), [])
+
+    def test_a_shared_desk_that_names_both_none_or_part_of_a_name_decides_nothing(self) -> None:
+        for text in ("Alpha Data Inc. and Beta LLC", "Your privacy team", "Alpha Data Income"):
+            with self.subTest(text=text):
+                self.conn.execute("DELETE FROM letter")
+                self.conn.execute("DELETE FROM skipped_mail")
+                letters, server = self.shared_desk(
+                    f"{DELETED_EN}\n{text}", "Alpha Data Inc", "Beta LLC"
+                )
+
+                self.scan(server)
+
+                self.assertEqual([self.outcome(letter) for letter in letters], ["waiting"] * 2)
+                self.assertEqual(self.replies(), [])
 
     def test_a_sender_only_mail_with_one_open_letter_counts(self) -> None:
         letter_id = self.letter()

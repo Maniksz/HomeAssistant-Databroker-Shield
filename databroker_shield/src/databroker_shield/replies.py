@@ -74,11 +74,14 @@ def classify(
     sentences = _sentences(reply.text, templates, excluded)
     redirect = redirects and bool(_redirected(sentences))
     if header_token(reply.auto_submitted or "") == "auto-replied":
-        # An auto-reply confirms nothing, but one that names an address or a form asks
-        # for an action.
+        # An auto-reply confirms no deletion, but one that names an address or a form asks
+        # for an action, and a privacy desk's ticket system sends its search result so too.
         if redirect:
             return ReplyClass.REDIRECT
-        return ReplyClass.DEMAND if _holds(_DEMAND, sentences) else ReplyClass.RECEIPT
+        return next(
+            (f.reply_class for f in (_DEMAND, _NO_DATA) if _holds(f, sentences)),
+            ReplyClass.RECEIPT,
+        )
     found = next(
         (family.reply_class for family in _FAMILIES if _holds(family, sentences)),
         ReplyClass.ANSWERED,
@@ -265,6 +268,11 @@ _POSSIBILITIES = frozenset(
 """Words that make an extension a mere possibility, as in a receipt's legal boilerplate."""
 _VETO_WINDOW = 5
 _WORD = re.compile(r"[\w'’]+")
+_GIVEN = re.compile(
+    r"\b(you|(?:information|details|data|identifiers?|address(?:es)?)(?:\s+(?:was|were))?)"
+    r"\s+(?:have\s+)?provided\b"
+)
+"""What the person provided; only a "provided" that is none of this is a condition."""
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -279,7 +287,7 @@ class _Veto:
 
 
 def _vetoed(veto: _Veto, sentence: str, match: re.Match[str]) -> bool:
-    before = _WORD.findall(sentence[: match.start()])[-_VETO_WINDOW:]
+    before = _WORD.findall(_GIVEN.sub(r"\1", sentence[: match.start()]))[-_VETO_WINDOW:]
     if any(_negates(word) or word in veto.before for word in before):
         return True
     if veto.inside is None:
@@ -296,10 +304,12 @@ class _Family:
     reply_class: ReplyClass
     patterns: tuple[re.Pattern[str], ...]
     veto: _Veto | None = None
+    any_match: bool = False
+    """One match without a veto is enough; else one vetoed match vetoes the family."""
 
 
 def _holds(family: _Family, sentences: _Sentences) -> bool:
-    """A family holds when a phrase matches and no match of it is vetoed."""
+    """A family holds when a phrase matches and no match of it, or not each, is vetoed."""
     matches = [
         (sentence, match)
         for sentence in sentences.parts
@@ -309,7 +319,8 @@ def _holds(family: _Family, sentences: _Sentences) -> bool:
     veto = family.veto
     if veto is None:
         return bool(matches)
-    return bool(matches) and not any(_vetoed(veto, sentence, m) for sentence, m in matches)
+    vetoed = [_vetoed(veto, sentence, match) for sentence, match in matches]
+    return bool(matches) and not (all(vetoed) if family.any_match else any(vetoed))
 
 
 def _phrases(*patterns: str) -> tuple[re.Pattern[str], ...]:
@@ -324,6 +335,29 @@ _ABOUT_YOU = (
 )
 """The person as the object, so "no information about the source" is no "no data"."""
 
+_RECORD = (
+    r"(?:data(?!\s+protection)|information|records?|profiles?|accounts?|details|match(?:es)?)\b"
+)
+_NOT_FOUND = (
+    r"(?:\b(?:could|can|ca|do|does|did|were|was|are|is)(?:\s+not|n['’]t)|\bnot|\bunable|\bcannot)"
+    r"\s+(?:been\s+)?(?:able\s+)?(?:to\s+)?(?:currently\s+)?"
+    r"(?:find|locate|identify|hold|have|maintain)\s+(?!(?:whether|which|if)\b)"
+)
+"""A search or holding that is denied, its auxiliary included so "could" vetoes nothing."""
+_HOLDING = r"(?:(?<=\bhold )|(?<=\bholds )|(?<=\bhave )|(?<=\bhas )|(?<=\bfound )|(?<=\blocated ))"
+"""The verb before "no records", outside the match so the veto counts from "no"."""
+_TIED = (
+    r"\b(?:match\w*|connected|linked|associate\w*|tied|relat(?:ed|ing)|belong\w*|responsive"
+    r"|provided|supplied|submitted|about you|with you)\b"
+)
+"""What ties the missing record to the request, so "no information" alone says nothing."""
+_NO_CONDITION = (
+    r"(?![^.!?;]*\b(?:unless|without|until|(?:about|on|of|to|regarding)\s+(?:the\s+)?"
+    r"(?:source|origin))\b)"
+)
+"""Not followed by a condition or by the source of the data in the same sentence."""
+_PEOPLE = r"\b(?:individuals|consumers|anyone|people|persons|residents|subjects)\b"
+
 _FAMILIES = (
     _Family(
         reply_class=ReplyClass.REFUSED,
@@ -335,6 +369,11 @@ _FAMILIES = (
             rf"\b(?:antrag|anfrage|ersuchen)\w*\s+{_GAP}{{0,3}}?abgelehnt\b",
             rf"\blehnen wir\s+{_GAP}{{0,3}}?ab\b",
         ),
+        # "No part of your request was denied"; one real refusal beside it still refuses.
+        veto=_Veto(
+            before=_NEGATORS | {"if", "may", "might", "wenn", "falls", "sofern"}, inside=None
+        ),
+        any_match=True,
     ),
     # Each demand phrase asks for an action, because a demand sends a rebuttal mail.
     _Family(
@@ -382,7 +421,7 @@ _FAMILIES = (
         reply_class=ReplyClass.NO_DATA,
         patterns=_phrases(
             r"(?:\bnot|n['’]t)\s+(?:hold|have|store|keep|possess)\s+(?:any\s+)?(?:of\s+)?"
-            r"your\s+(?:personal\s+)?(?:data|information)\b",
+            r"your\s+(?:personal\s+)?(?:data|information)\b(?!\s+(?:outside|beyond|longer|after)\b)",
             r"(?:\bnot|n['’]t)\s+(?:hold|have|store|keep|possess)\s+(?:any\s+)?"
             rf"(?:personal\s+)?(?:data|information|records?)\s+{_ABOUT_YOU}",
             rf"\bno\s+(?:personal\s+)?(?:data|information|records?)\s+{_ABOUT_YOU}",
@@ -398,8 +437,28 @@ _FAMILIES = (
             r"(?:zu ihrer person|über sie|zu ihnen|von ihnen)\b",
             rf"\b(?:zu ihrer person|über sie)\s+{_GAP}{{0,3}}?keine\s+(?:personenbezogenen\s+)?"
             r"(?:daten|informationen)\b",
+            # The broker searched and found nothing that belongs to the request.
+            rf"{_NOT_FOUND}(?=[^.!?;]*{_TIED}){_NO_CONDITION}{_GAP}{{0,5}}?{_RECORD}",
+            rf"{_NOT_FOUND}(?:your|that|this|the)\s+{_GAP}{{0,2}}?{_RECORD}\s+(?:in|on)\s+(?:any\s+of\s+)?our\b"
+            rf"{_NO_CONDITION}",
+            rf"{_HOLDING}no\s+(?=[^.!?;]*{_TIED}){_NO_CONDITION}"
+            rf"{_GAP}{{0,2}}?{_RECORD}",
+            rf"\bno\s+{_GAP}{{0,4}}?{_RECORD}\s+(?:(?:is|are|was|were)\s+)?"
+            rf"(?:found|located|matching|associated|linked)\b{_NO_CONDITION}",
+            r"\bsearch\b[^.!?;]*\bno\s+results\b",
+            r"\b(?:détenons|disposons|possédons)\s+(?:d['’]\s*)?aucune\s+(?:donnée|information)",
+            rf"\bnone\s+of\s+the\s+{_GAP}{{0,2}}?{_RECORD}\s+provided\b",
+            r"\bnot\s+process\s+(?:any\s+)?personal\s+data\s+(?:concerning|about|of)\s+"
+            r"(?:you|the\s+data\s+subject|this\s+(?:person|individual))\b",
+            rf"\bno\s+(?:personal\s+)?data\s+{_GAP}{{0,3}}?to\s+(?:erase|delete|apply)\b",
+            # Nothing about people abroad; "stored outside the EU" is a hosting statement.
+            r"\bnot\s+(?:maintain|collect|process|hold|store|retain|keep)\s+"
+            rf"{_GAP}{{0,6}}?(?:data|information|records)\b[^.!?;]*{_PEOPLE}[^.!?;]*"
+            r"\b(?:outside\s+(?:of\s+)?the\s+u(?:nited\s+states|s)?|in\s+the\s+eu)\b",
         ),
+        # "If we find no data …" beside a plain "we found none" takes nothing back.
         veto=_Veto(before=_NEGATORS | _CONDITIONALS, inside=None),
+        any_match=True,
     ),
     # Deleted needs a past or perfect form; "to have ... deleted" and "gelöscht werden"
     # are requests or plans, never a confirmation.
@@ -413,6 +472,18 @@ _FAMILIES = (
             r"\bgelöscht\s+(?:wurden|wurde|worden|sind|ist|haben|hat)\b",
         ),
         veto=_Veto(before=_NEGATORS | _CONDITIONALS, inside=_NEGATORS | _CONDITIONALS | {"to"}),
+    ),
+    # A completed deletion request; these phrases carry their own "to".
+    _Family(
+        reply_class=ReplyClass.DELETED,
+        patterns=_phrases(
+            r"\b(?:deletion|erasure)\s+(?:request\s+)?(?:has\s+been|was|is)\s+"
+            rf"{_GAP}{{0,2}}?(?:processed|completed|fulfilled)\b",
+            r"\bprocessed\s+your\s+request\s+to\s+(?:delete|erase|remove)\b",
+            rf"\b(?:have|has|been|we)\s+{_GAP}{{0,8}}?removed\s+{_GAP}{{0,3}}?"
+            r"(?:personal\s+(?:data|information)|your\s+(?:data|information|records?|details))\b",
+        ),
+        veto=_Veto(before=_NEGATORS | _CONDITIONALS, inside=_NEGATORS | _CONDITIONALS),
     ),
     _Family(
         reply_class=ReplyClass.RECEIPT,
@@ -435,7 +506,8 @@ _FAMILIES = (
 )
 """The families in priority order; refusal comes first, receipt last."""
 _DEMAND = next(family for family in _FAMILIES if family.reply_class is ReplyClass.DEMAND)
-"""The one family an auto-reply is read for."""
+_NO_DATA = next(family for family in _FAMILIES if family.reply_class is ReplyClass.NO_DATA)
+"""The two families an auto-reply is read for."""
 
 _A = _TOKEN_NUMBER.pattern
 _REDIRECTS = _phrases(

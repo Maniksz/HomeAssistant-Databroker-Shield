@@ -124,6 +124,14 @@ class AutoSubmittedTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(_classify(text, auto_submitted="auto-replied"), DEMAND)
 
+    def test_an_auto_reply_with_a_search_result_is_no_data(self) -> None:
+        text = "We searched our database for your details and did not find a matching record."
+
+        self.assertEqual(_classify(text, auto_submitted="auto-replied"), NO_DATA)
+        self.assertEqual(
+            _classify(f"{text} Please use our web form.", auto_submitted="auto-replied"), DEMAND
+        )
+
     def test_other_automated_mail_runs_the_full_rules(self) -> None:
         for value in ("auto-generated", "auto-notified", "no", "auto-replied-later"):
             with self.subTest(value=value):
@@ -268,6 +276,117 @@ class NearMissTest(unittest.TestCase):
         ):
             with self.subTest(text=text):
                 self.assertEqual(_classify(text), expected)
+
+
+class SearchedAndFoundNothingTest(unittest.TestCase):
+    """A broker that searched and found nothing holds no data, however it words it."""
+
+    def test_a_search_without_a_match_is_no_data(self) -> None:
+        for text in (
+            "We're unable to locate any data connected to the email provided.",
+            "We searched our systems for your data and found no matching records.",
+            "We did not find a profile linked to these addresses.",
+            "We looked and couldn't find any record matching the details you sent.",
+            "We were not able to find any data associated with the address you provided.",
+            "We have not been able to identify any records matching your details.",
+            "At this time, we were unable to locate personal information relating to the consumer.",
+            "We were unable to locate a matching consumer record in our database.",
+            "We currently do not hold any information associated with the identifiers provided.",
+            "We did not find your information in our records.",
+            "We do not have your details in our database.",
+            "We located no records associated with any of them.",
+            "We hold no personal information responsive to this request.",
+            "We have no record that we can associate with the information you provided.",
+            "No matching records were found.",
+            "No data found based on the identifiers you provided.",
+            "No records matching the information you have provided exist in our database.",
+            "A search based on your name and email has provided no results.",
+            "We have none of the personal data provided regarding this individual.",
+            "Example Ltd. does not process personal data concerning the data subject in question.",
+            "There is no personal data in our systems to erase.",
+            "We searched with the information you provided and could not find any data about you.",
+            "We used the details provided and did not find any record belonging to this person.",
+            "We found no matching record, so there is no source to report.",
+            "Our team is unable to find that information in our databases.",
+            "We are unable to locate any record of a business relationship with you.",
+            "Nous ne détenons aucune donnée personnelle vous concernant.",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(_classify(text), NO_DATA)
+
+    def test_holding_nothing_about_people_abroad_is_no_data(self) -> None:
+        for text in (
+            "We do not maintain, sell or process consumer data for individuals who reside"
+            " outside of the United States.",
+            "We do not collect or process any personal data of data subjects in the EU or UK.",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(_classify(text), NO_DATA)
+
+    def test_an_offer_to_search_again_takes_nothing_back(self) -> None:
+        text = (
+            "We could not find any records matching your details."
+            " If we have no data under another address either, we let you know."
+        )
+
+        self.assertEqual(_classify(text), NO_DATA)
+
+    def test_wording_that_only_resembles_it_is_not_no_data(self) -> None:
+        for text in (
+            "We have no data protection officer.",
+            "We do not have any information related to the source of the data provided.",
+            "We cannot locate a record matching your request without the link to your profile.",
+            "A general link is not enough to locate your listing.",
+            "If we find no matching records, we let you know.",
+            "We do not store data outside the EU.",
+            "We do not store your data outside the United States.",
+            "We found matching records.",
+            "Without this, we are unable to identify whether we hold data relating to you.",
+            "We cannot identify which data in our systems belongs to you.",
+        ):
+            with self.subTest(text=text):
+                self.assertNotEqual(_classify(text), NO_DATA)
+
+
+class CompletedDeletionTest(unittest.TestCase):
+    def test_a_completed_deletion_request_is_deleted(self) -> None:
+        for text in (
+            "We have processed your request and removed any personal information about you.",
+            "We have successfully processed your request to delete your personal information.",
+            "Your opt-out and/or deletion request has been processed.",
+            "We confirm that your right to erasure request has been completed.",
+            "Your request to exercise your Right to Erasure has been completed.",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(_classify(text), DELETED)
+
+    def test_another_or_an_open_request_is_not_deleted(self) -> None:
+        for text in (
+            "Your request to exercise your right to opt out has been completed.",
+            "Your deletion request has not been completed.",
+            "Once your deletion request has been processed, we write to you.",
+            "We have processed your request to opt out of the sale of your data.",
+            "Your name was removed from the waiting list.",
+            "Your deletion request has been received.",
+        ):
+            with self.subTest(text=text):
+                self.assertNotEqual(_classify(text), DELETED)
+
+
+class NegatedRefusalTest(unittest.TestCase):
+    def test_a_denied_refusal_is_none(self) -> None:
+        self.assertEqual(
+            _classify(
+                "We hold no records matching your details. No part of your request was denied."
+            ),
+            NO_DATA,
+        )
+        self.assertNotEqual(_classify("If we deny your request, we give the reason."), REFUSED)
+
+    def test_one_real_refusal_beside_a_negated_one_still_refuses(self) -> None:
+        text = "We are unable to fulfill your request. We may deny your request again later."
+
+        self.assertEqual(_classify(text), REFUSED)
 
 
 class PriorityTest(unittest.TestCase):
